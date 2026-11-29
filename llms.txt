@@ -1,13 +1,13 @@
 # kite
 
-> kite is a single-binary, dependency-free Kafka CLI (under 1 MB, written in Zig) that produces stdin lines to a topic and consumes a topic to stdout. It is built for scripts, containers, CI, and AI agents: no JVM, no librdkafka, no daemon, no prompts, and piped reads terminate on idle by default.
+> kite is a single-binary Kafka CLI written in Zig that produces from stdin and consumes to stdout. It is built for scripts, containers, CI, and AI agents: no JVM, no librdkafka, no daemon, and unbounded piped reads stop on idle by default unless --follow is set.
 
 Consumer groups (Kafka 4.0): `kite group list [--all] [--json]` lists consumer groups on every broker (`--all` includes classic groups), warning on partial results. `kite group describe GROUP [--json]` shows group/topic/partition/committed/end/lag/member_id/client_id; classic groups show offsets only, with empty member/client IDs. Both commands print aligned columns with a header on terminals, headerless TSV when piped, or unchanged JSON with `--json`. Missing commits or unavailable end/lag are `-` in human output, null in JSON. Lag is clamped to zero after truncation and measured against the high watermark (read_uncommitted). Both commands accept @CLUSTER and common flags. These commands do not modify group offsets.
 
 Repository: https://github.com/addisonhuddy/kite
 License: Apache-2.0
 Platforms: Linux x86_64/aarch64, macOS x86_64/arm64
-Brokers: any Kafka-protocol broker (Apache Kafka, Confluent Cloud, Redpanda, Amazon MSK with SASL/SCRAM, Aiven, WarpStream)
+Brokers: Apache Kafka 4.0+ or a compatible broker implementing the Kafka APIs the command uses
 Security: PLAINTEXT, SSL, SASL_SSL, SASL_PLAINTEXT; SASL PLAIN, SCRAM-SHA-256, SCRAM-SHA-512
 Scope: produce, consume, topic management (list/create/delete/update), consumer group consumption and inspection. kite does not reset/delete groups, manage ACLs, or administer clusters.
 
@@ -23,7 +23,7 @@ From source: zig build (Zig 0.16.x).
 
 ## Configure
 
-Precedence: flags > environment > properties file.
+Precedence: flags > selected cluster settings > environment > YAML defaults or properties file > built-in defaults.
 -b HOST:PORT[,HOST:PORT]        brokers
 BOOTSTRAP_SERVERS               brokers
 SECURITY_PROTOCOL               PLAINTEXT | SSL | SASL_SSL | SASL_PLAINTEXT
@@ -70,7 +70,7 @@ kite consume [OPTIONS] [@CLUSTER] TOPIC   records on stdout
 -f, --follow                    never stop on idle
 --read-uncommitted              include open and aborted transactional records
 --json                          UTF-8 JSON per record; invalid UTF-8 key/value/header bytes use sibling *_b64 fields (standard padded base64), safe for jq
-Default when stdout is a pipe or file: stop after 5 s idle, so scripts never hang.
+Default when stdout is a pipe or file and --max, --idle, and --follow are absent: stop after 5 s idle. Pair --max with --idle to bound empty reads.
 Without a start offset or a group commit, consume starts at the latest offset for the selected isolation level.
 Default isolation since v0.5.0, also with -g: read committed (stop at the last stable offset and skip aborted transactions). --read-uncommitted reads to the high watermark. Neither mode prints transaction markers.
 An open transaction can hold records behind the last stable offset even with -B: consume may exit 0 with no records and an (idle timeout) summary (suppressed by -q). Use --follow instead of --idle to keep waiting for the transaction to resolve.
@@ -78,8 +78,8 @@ An open transaction can hold records behind the last stable offset even with -B:
 ## Contract
 
 stdout: data only. stderr: diagnostics and end-of-run summary.
-Exit 0 success; 1 any error with one line "kite: MESSAGE"; 130 on Ctrl-C.
-No interactive prompts. No color unless a TTY (NO_COLOR / KITE_COLOR honored). No files written.
+Exit 0 success; 1 on errors; 130 on interrupted consume or transactional produce. Usage errors include a help hint.
+A missing topic can prompt during produce when stderr has a controlling terminal; piping stdin alone does not bypass it. Pre-create topics for unattended runs. Pass -y for topic delete. Cluster set/init and update write files. NO_COLOR and KITE_COLOR control styling.
 -q suppresses summaries; -v adds connection/retry diagnostics; KITE_DEBUG=1 adds frame/TLS traces.
 
 ## Schema Registry (wing)
