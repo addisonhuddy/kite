@@ -140,7 +140,7 @@ pub const Client = struct {
     /// a subsequent fence cannot prove the transaction was aborted.
     txn_commit_dispatched: bool = false,
     last_offset: ?i64 = null,
-    /// Highest acked offset per partition (sorted by pidx), for the summary.
+    /// Acked partitions (sorted by pidx), with their highest known offsets.
     last_offsets: std.ArrayListUnmanaged(PartOffset) = .empty,
     acked_records: u64 = 0,
     produce_requests: u64 = 0,
@@ -210,13 +210,16 @@ pub const Client = struct {
         return std.mem.sliceTo(&c.err_ctx, 0);
     }
 
-    pub const PartOffset = struct { pidx: i32, offset: i64 };
+    pub const PartOffset = struct { pidx: i32, offset: ?i64 };
 
-    fn noteLastOffset(c: *Client, pidx: i32, off: i64) !void {
+    fn notePartitionAck(c: *Client, pidx: i32, off: ?i64) !void {
         var i: usize = 0;
         while (i < c.last_offsets.items.len and c.last_offsets.items[i].pidx < pidx) i += 1;
         if (i < c.last_offsets.items.len and c.last_offsets.items[i].pidx == pidx) {
-            if (off > c.last_offsets.items[i].offset) c.last_offsets.items[i].offset = off;
+            const prev = &c.last_offsets.items[i].offset;
+            if (off) |last| {
+                if (prev.* == null or last > prev.*.?) prev.* = last;
+            }
             return;
         }
         try c.last_offsets.insert(c.alloc, i, .{ .pidx = pidx, .offset = off });
@@ -225,6 +228,7 @@ pub const Client = struct {
     const ProduceResult = struct {
         code: protocol.ErrorCode = .none,
         message: ?[]const u8 = null,
+        base_offset: i64 = -1,
     };
 
     fn produceErr(c: *Client, topic: []const u8, pidx: i32, result: ProduceResult, batch_len: usize) void {
@@ -2012,7 +2016,7 @@ pub const Client = struct {
             conn.setReadDeadline(deadline);
             var results: std.AutoHashMapUnmanaged(i32, ProduceResult) = .empty;
             defer results.deinit(c.alloc);
-            const frame = c.produceRecv(conn, o.corr, &results, null, null) catch {
+            const frame = c.produceRecv(conn, o.corr, &results, null) catch {
                 conn.setReadDeadline(null);
                 unsettled = true;
                 c.dropConn(o.ckey);
@@ -2037,6 +2041,7 @@ pub const Client = struct {
         corr: i32, // <0 = the send never completed; all parts retriable
         pidx: []i32,
         batches: [][]const u8,
+        /// Records not yet counted as acknowledged, per batch.
         counts: []u32,
         bytes: usize,
         /// When the send completed; valid only when corr >= 0.
@@ -2078,6 +2083,10 @@ pub const Client = struct {
             inf.n -= 1;
             if (inf.n == 0) _ = c.inflight.remove(pidx);
         }
+    }
+
+    fn advanceSequence(base_seq: i32, count: usize) i32 {
+        return @as(u31, @intCast(base_seq)) +% @as(u31, @truncate(count));
     }
 
     /// Encode `sets` into record batches and send one ProduceRequest per
@@ -2145,7 +2154,7 @@ pub const Client = struct {
                 return error.OutOfMemory;
             };
             if (base_seq >= 0)
-                try c.seqs.put(c.alloc, pidx, base_seq + @as(i32, @intCast(sets[i].len)));
+                try c.seqs.put(c.alloc, pidx, advanceSequence(base_seq, sets[i].len));
             try o.encoders.append(c.alloc, be);
             o.pidx[0] = pidx;
             o.batches[0] = be.written();
@@ -2235,7 +2244,10 @@ pub const Client = struct {
             if (o.corr >= 0 and c.conns.contains(o.ckey)) {
                 var results: std.AutoHashMapUnmanaged(i32, ProduceResult) = .empty;
                 defer results.deinit(c.alloc);
-                if (c.produceRecv(c.conns.get(o.ckey).?, o.corr, &results, o, null)) |frame| {
+                if (c.produceRecv(c.conns.get(o.ckey).?, o.corr, &results, .{
+                    .pidx = o.pidx[0],
+                    .count = &o.counts[0],
+                })) |frame| {
                     defer c.alloc.free(frame);
                     o.corr = -1;
                     c.recordAck(o.sent);
@@ -2274,7 +2286,7 @@ pub const Client = struct {
 
             const items = try retry.toOwnedSlice(c.alloc);
             defer c.alloc.free(items);
-            for (items) |pp| {
+            for (items) |*pp| {
                 // A later sequence must not pass an earlier failed batch.
                 var blocked = false;
                 for (retry.items) |pending| {
@@ -2284,33 +2296,36 @@ pub const Client = struct {
                     }
                 }
                 if (blocked) {
-                    try retry.append(c.alloc, pp);
+                    try retry.append(c.alloc, pp.*);
                     continue;
                 }
                 const claim = c.claimConn(pp.pidx) catch {
-                    try retry.append(c.alloc, pp);
+                    try retry.append(c.alloc, pp.*);
                     continue;
                 };
                 const conn = c.connFor(claim.node, claim.key) catch {
                     c.releaseConn(pp.pidx);
-                    try retry.append(c.alloc, pp);
+                    try retry.append(c.alloc, pp.*);
                     continue;
                 };
                 const corr = c.produceSend(conn, topic, &.{pp.pidx}, &.{pp.batch}) catch {
                     c.markProduceUnsettled();
                     c.dropConn(claim.key);
                     c.releaseConn(pp.pidx);
-                    try retry.append(c.alloc, pp);
+                    try retry.append(c.alloc, pp.*);
                     continue;
                 };
                 const sent = std.Io.Timestamp.now(c.io, .awake);
                 var results: std.AutoHashMapUnmanaged(i32, ProduceResult) = .empty;
                 defer results.deinit(c.alloc);
-                const frame = c.produceRecv(conn, corr, &results, null, pp.count) catch {
+                const frame = c.produceRecv(conn, corr, &results, .{
+                    .pidx = pp.pidx,
+                    .count = &pp.count,
+                }) catch {
                     c.markProduceUnsettled();
                     c.dropConn(claim.key);
                     c.releaseConn(pp.pidx);
-                    try retry.append(c.alloc, pp);
+                    try retry.append(c.alloc, pp.*);
                     continue;
                 };
                 defer c.alloc.free(frame);
@@ -2322,7 +2337,7 @@ pub const Client = struct {
                     else => if (code.retriable()) {
                         c.dropConn(claim.key);
                         c.releaseConn(pp.pidx);
-                        try retry.append(c.alloc, pp);
+                        try retry.append(c.alloc, pp.*);
                     } else {
                         c.produceErr(topic, pp.pidx, result, pp.batch.len);
                         return error.ProduceFailed;
@@ -2550,6 +2565,8 @@ pub const Client = struct {
         return protocol.lastCorrelationId();
     }
 
+    const ProduceAck = struct { pidx: i32, count: *u32 };
+
     /// Read the ProduceResponse for correlation id `corr`. The caller owns
     /// the returned frame, which holds the per-partition result messages.
     fn produceRecv(
@@ -2557,13 +2574,21 @@ pub const Client = struct {
         conn: *Conn,
         corr: i32,
         results: *std.AutoHashMapUnmanaged(i32, ProduceResult),
-        outstanding: ?*const Outstanding,
-        retry_count: ?u32,
+        ack: ?ProduceAck,
     ) ![]u8 {
         const resp = try transport.recv(conn, c.alloc, corr, true);
         errdefer c.alloc.free(resp.frame);
+        try c.parseProduceResponse(resp.body, results, ack);
+        return resp.frame;
+    }
 
-        var d = Decoder.init(resp.body);
+    fn parseProduceResponse(
+        c: *Client,
+        body: []const u8,
+        results: *std.AutoHashMapUnmanaged(i32, ProduceResult),
+        ack: ?ProduceAck,
+    ) !void {
+        var d = Decoder.init(body);
         const ntopics = try d.compactArrayLen();
         var t: i64 = 0;
         while (t < ntopics) : (t += 1) {
@@ -2585,20 +2610,8 @@ pub const Client = struct {
                 }
                 const message = try d.compactString();
                 try d.tagBuffer(); // partition tags
-                try results.put(c.alloc, pidx, .{ .code = code, .message = message });
+                try results.put(c.alloc, pidx, .{ .code = code, .message = message, .base_offset = base_offset });
                 c.recordFenced(code);
-                if (code == .none) {
-                    const count = if (outstanding) |o| blk: {
-                        for (o.pidx, o.counts) |op, oc| if (op == pidx) break :blk oc;
-                        break :blk 0;
-                    } else retry_count orelse 0;
-                    if (count > 0) {
-                        const last = base_offset + @as(i64, count) - 1;
-                        if (c.last_offset == null or last > c.last_offset.?) c.last_offset = last;
-                        try c.noteLastOffset(pidx, last);
-                        c.acked_records += count;
-                    }
-                }
             }
             try d.tagBuffer(); // topic tags
         }
@@ -2610,9 +2623,96 @@ pub const Client = struct {
                 std.debug.print("kite: broker throttled produce {d}ms\n", .{throttle});
         }
         try d.tagBuffer();
-        return resp.frame;
+
+        if (ack) |batch| {
+            const result = results.get(batch.pidx) orelse return;
+            const count = batch.count.*;
+            if (count == 0) return;
+            switch (result.code) {
+                .none, .duplicate_sequence_number => {
+                    const last: ?i64 = if (result.base_offset >= 0)
+                        std.math.add(i64, result.base_offset, @as(i64, count) - 1) catch null
+                    else
+                        null;
+                    try c.notePartitionAck(batch.pidx, last);
+                    if (last) |offset| {
+                        if (c.last_offset == null or offset > c.last_offset.?) c.last_offset = offset;
+                    }
+                    c.acked_records += count;
+                    batch.count.* = 0;
+                },
+                else => {},
+            }
+        }
     }
 };
+
+test "duplicate sequence retry acknowledges records and partitions once" {
+    const alloc = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+    var c = Client.init(alloc, std.testing.io, &env, &cfg);
+    defer c.deinit();
+    var results: std.AutoHashMapUnmanaged(i32, Client.ProduceResult) = .empty;
+    defer results.deinit(alloc);
+    var body = Encoder.init(alloc);
+    defer body.deinit();
+
+    const encodeResponse = struct {
+        fn encode(e: *Encoder, pidx: i32, code: protocol.ErrorCode, base_offset: i64) !void {
+            e.reset();
+            try e.compactArrayLen(1);
+            try e.compactString("topic");
+            try e.compactArrayLen(1);
+            try e.i32v(pidx);
+            try e.i16v(@intFromEnum(code));
+            try e.i64v(base_offset);
+            try e.i64v(-1); // log_append_time_ms
+            try e.i64v(-1); // log_start_offset
+            try e.compactArrayLen(0); // record_errors
+            try e.compactString(null);
+            try e.tagBuffer(); // partition tags
+            try e.tagBuffer(); // topic tags
+            try e.i32v(0); // throttle_time_ms
+            try e.tagBuffer(); // response tags
+        }
+    }.encode;
+
+    const total = 3;
+    var count: u32 = total;
+    const ack: Client.ProduceAck = .{ .pidx = 0, .count = &count };
+    try encodeResponse(&body, ack.pidx, .none, 10);
+    try std.testing.expectError(error.Truncated, c.parseProduceResponse(body.written()[0 .. body.written().len - 1], &results, ack));
+    try std.testing.expectEqual(0, c.acked_records);
+    try std.testing.expectEqual(0, c.last_offsets.items.len);
+    results.clearRetainingCapacity();
+
+    try encodeResponse(&body, ack.pidx, .duplicate_sequence_number, -1);
+    try c.parseProduceResponse(body.written(), &results, ack);
+    try std.testing.expectEqual(total, c.acked_records);
+    try std.testing.expectEqualSlices(Client.PartOffset, &.{.{ .pidx = 0, .offset = null }}, c.last_offsets.items);
+    try std.testing.expectEqual(null, c.last_offset);
+
+    results.clearRetainingCapacity();
+    try c.parseProduceResponse(body.written(), &results, ack);
+    try std.testing.expectEqual(total, c.acked_records);
+
+    count = total;
+    results.clearRetainingCapacity();
+    try encodeResponse(&body, ack.pidx, .duplicate_sequence_number, 20);
+    try c.parseProduceResponse(body.written(), &results, ack);
+    try std.testing.expectEqual(2 * total, c.acked_records);
+    try std.testing.expectEqualSlices(Client.PartOffset, &.{.{ .pidx = 0, .offset = 22 }}, c.last_offsets.items);
+    try std.testing.expectEqual(@as(?i64, 22), c.last_offset);
+}
+
+test "idempotent sequence advances modulo 2^31" {
+    const max = std.math.maxInt(i32);
+    try std.testing.expectEqual(max, Client.advanceSequence(max - 1, 1));
+    try std.testing.expectEqual(0, Client.advanceSequence(max, 1));
+    try std.testing.expectEqual(2, Client.advanceSequence(max - 1, 4));
+}
 
 test "classic describe uses the cached coordinator when consumer describe is unavailable" {
     const alloc = std.testing.allocator;
