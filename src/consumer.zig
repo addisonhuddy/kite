@@ -11,6 +11,7 @@ const format_mod = @import("format.zig");
 const Encoder = protocol.Encoder;
 const Decoder = protocol.Decoder;
 const round_arena_retain_limit: usize = 16 << 20;
+const default_follow_metadata_ms = 30_000;
 
 pub const Options = struct {
     pub const Start = enum { earliest, latest, offset };
@@ -76,28 +77,28 @@ const FetchPart = struct {
 
 pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     if (opts.group != null) return runGroup(c, opts, out);
-    var cursors = try c.alloc.alloc(Cursor, c.partitions.items.len);
-    defer c.alloc.free(cursors);
-    var cursor_count: usize = 0;
+    const discover = opts.follow and opts.partition == null;
+    const metadata_ms = if (discover) followMetadataInterval(c.env) else 0;
+    var cursors: std.ArrayList(Cursor) = .empty;
+    defer cursors.deinit(c.alloc);
     for (c.partitions.items) |p| {
         if (opts.partition) |wanted| if (wanted != p.index) continue;
-        cursors[cursor_count] = .{
+        try cursors.append(c.alloc, .{
             .pidx = p.index,
             .leader = p.leader,
             .offset = if (opts.start == .offset) opts.offset else -1,
-        };
-        cursor_count += 1;
+        });
     }
-    if (cursor_count == 0) return error.PartitionNotFound;
+    if (cursors.items.len == 0) return error.PartitionNotFound;
 
     var round_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer round_arena.deinit();
     var round_alloc = round_arena.allocator();
 
     if (opts.start != .offset) {
-        try listOffsets(c, &round_arena, opts.topic, cursors[0..cursor_count], opts.start, opts.isolation);
-        _ = round_arena.reset(.retain_capacity);
-        round_alloc = round_arena.allocator();
+        try listOffsets(c, &round_arena, opts.topic, cursors.items, opts.start, opts.isolation);
+        if (discover and c.partitions.items.len > cursors.items.len)
+            try reconcileFollowCursors(c.alloc, round_alloc, &cursors, c.partitions.items);
     }
 
     var scratch: std.Io.Writer.Allocating = .init(c.alloc);
@@ -105,6 +106,7 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
 
     var count: u64 = 0;
     var last_record = std.Io.Timestamp.now(c.io, .awake);
+    var last_metadata_refresh = last_record;
     var retry: client.Retry = .{};
     var fetch_round: usize = 0;
     while (true) {
@@ -120,16 +122,20 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
 
         _ = round_arena.reset(.{ .retain_with_limit = round_arena_retain_limit });
         round_alloc = round_arena.allocator();
+        if (discover and last_metadata_refresh.durationTo(.now(c.io, .awake)).toMilliseconds() >= metadata_ms) {
+            try refreshFollowMetadata(c, round_alloc, opts.topic, &cursors);
+            last_metadata_refresh = .now(c.io, .awake);
+        }
         var progress = false;
         var failed_leader: ?i32 = null;
         var idle_reached = false;
         var leader_seen: std.AutoHashMapUnmanaged(i32, void) = .empty;
-        broker_loop: for (cursors[0..cursor_count]) |*cursor| {
+        broker_loop: for (cursors.items) |*cursor| {
             if (leader_seen.contains(cursor.leader)) continue;
             try leader_seen.put(round_alloc, cursor.leader, {});
 
             var parts: std.ArrayListUnmanaged(FetchPart) = .empty;
-            for (cursors[0..cursor_count]) |*candidate|
+            for (cursors.items) |*candidate|
                 if (candidate.leader == cursor.leader)
                     try parts.append(round_alloc, .{ .pidx = candidate.pidx, .cursor = candidate });
             if (parts.items.len > 1) std.mem.rotate(FetchPart, parts.items, fetch_round % parts.items.len);
@@ -163,12 +169,78 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                 c.setErr("fetch to broker {d}: recovery timed out after 30s", .{node});
                 return error.FetchFailed;
             }
-            refreshLeaders(c, opts.topic, cursors[0..cursor_count]);
+            if (discover) {
+                try refreshFollowMetadata(c, round_alloc, opts.topic, &cursors);
+                last_metadata_refresh = .now(c.io, .awake);
+            } else {
+                refreshLeaders(c, opts.topic, cursors.items);
+            }
         } else {
             retry = .{};
         }
     }
     return count;
+}
+
+fn followMetadataInterval(env: *const std.process.Environ.Map) i64 {
+    const raw = env.get("KITE_FOLLOW_METADATA_MS") orelse return default_follow_metadata_ms;
+    const ms = std.fmt.parseInt(i64, raw, 10) catch return default_follow_metadata_ms;
+    return if (ms > 0) ms else default_follow_metadata_ms;
+}
+
+fn refreshFollowMetadata(c: *client.Client, scratch: std.mem.Allocator, topic: []const u8, cursors: *std.ArrayList(Cursor)) !void {
+    c.refreshMetadata(topic) catch return;
+    try reconcileFollowCursors(c.alloc, scratch, cursors, c.partitions.items);
+}
+
+fn reconcileFollowCursors(
+    alloc: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    cursors: *std.ArrayList(Cursor),
+    partitions: []const client.Partition,
+) !void {
+    var indices: std.AutoHashMapUnmanaged(i32, usize) = .empty;
+    defer indices.deinit(scratch);
+    for (cursors.items, 0..) |*cursor, i| {
+        try indices.put(scratch, cursor.pidx, i);
+        cursor.leader = -1;
+    }
+    for (partitions) |p| {
+        const entry = try indices.getOrPut(scratch, p.index);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = cursors.items.len;
+            try cursors.append(alloc, .{ .pidx = p.index, .leader = p.leader, .offset = 0 });
+        } else {
+            cursors.items[entry.value_ptr.*].leader = p.leader;
+        }
+    }
+}
+
+test "follow metadata adds new partitions at zero and preserves current offsets" {
+    const alloc = std.testing.allocator;
+    var cursors: std.ArrayList(Cursor) = .empty;
+    defer cursors.deinit(alloc);
+    try cursors.append(alloc, .{ .pidx = 0, .leader = 1, .offset = 42 });
+    const expanded: []const client.Partition = &.{
+        .{ .index = 2, .leader = 3 },
+        .{ .index = 0, .leader = 2 },
+        .{ .index = 1, .leader = 1 },
+    };
+
+    try reconcileFollowCursors(alloc, alloc, &cursors, expanded);
+    try std.testing.expectEqualSlices(Cursor, &.{
+        .{ .pidx = 0, .leader = 2, .offset = 42 },
+        .{ .pidx = 2, .leader = 3, .offset = 0 },
+        .{ .pidx = 1, .leader = 1, .offset = 0 },
+    }, cursors.items);
+
+    cursors.items[1].offset = 5;
+    try reconcileFollowCursors(alloc, alloc, &cursors, expanded[0..2]);
+    try std.testing.expectEqualSlices(Cursor, &.{
+        .{ .pidx = 0, .leader = 2, .offset = 42 },
+        .{ .pidx = 2, .leader = 3, .offset = 5 },
+        .{ .pidx = 1, .leader = -1, .offset = 0 },
+    }, cursors.items);
 }
 
 const group_rebalance_timeout_ms = 30000;
