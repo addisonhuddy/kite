@@ -552,14 +552,36 @@ pub const Client = struct {
     // -- SASL ----------------------------------------------------------------
 
     fn saslRenewalDue(c: *Client, conn: *const Conn) bool {
-        const renew_at = conn.sasl_renew_at orelse return false;
-        return !conn.closed and std.Io.Timestamp.now(c.io, .awake).nanoseconds >= renew_at.nanoseconds;
+        const renewal = conn.sasl_renewal orelse return false;
+        return !conn.closed and std.Io.Timestamp.now(c.io, .awake).nanoseconds >= renewal.due.nanoseconds;
     }
 
     fn renewSasl(c: *Client, conn: *Conn) !void {
         if (!c.saslRenewalDue(conn)) return;
         errdefer conn.close();
+        if (conn.sasl_renewal.?.not_before) |not_before| {
+            if (c.group_deadline) |deadline| {
+                if (deadline.nanoseconds <= not_before.nanoseconds) return error.GroupDeadlineExceeded;
+            }
+            // Kafka accepts a renewal handshake even after session expiration.
+            try not_before.withClock(.awake).wait(c.io);
+        }
         try c.saslAuth(conn, 1, conn.sasl_auth_version.?);
+    }
+
+    fn saslRenewalSchedule(handshake_received: std.Io.Timestamp, lifetime_ms: i64, reauthenticating: bool) ?Conn.SaslRenewal {
+        if (lifetime_ms <= 0) return null;
+        const half = @max(1, @divTrunc(lifetime_ms, 2));
+        const min_interval_ms = 1000;
+        if (!reauthenticating or half >= min_interval_ms) {
+            return .{ .due = handshake_received.addDuration(.fromMilliseconds(half)) };
+        }
+        // Measure from receipt of the handshake reply so the broker's one-second
+        // minimum between reauthentications has elapsed before the next handshake.
+        const earliest = handshake_received.addDuration(.fromMilliseconds(min_interval_ms));
+        const renew_by = lifetime_ms - @divTrunc(lifetime_ms, 10);
+        if (renew_by >= min_interval_ms) return .{ .due = earliest };
+        return .{ .due = handshake_received.addDuration(.fromMilliseconds(renew_by)), .not_before = earliest };
     }
 
     fn saslAuth(c: *Client, conn: *Conn, handshake_version: i16, auth_version: ?i16) !void {
@@ -580,17 +602,14 @@ pub const Client = struct {
             return error.SaslHandshakeFailed;
         }
 
-        const auth_started = std.Io.Timestamp.now(c.io, .awake);
+        const handshake_received = std.Io.Timestamp.now(c.io, .awake);
         const lifetime_ms = switch (c.cfg.sasl_mechanism.?) {
             .plain => try c.saslPlain(conn, auth_version),
             .scram_sha_256 => try c.saslScram(conn, auth_version, .sha256),
             .scram_sha_512 => try c.saslScram(conn, auth_version, .sha512),
         };
+        conn.sasl_renewal = saslRenewalSchedule(handshake_received, lifetime_ms, conn.sasl_auth_version != null);
         conn.sasl_auth_version = auth_version;
-        conn.sasl_renew_at = if (lifetime_ms > 0)
-            auth_started.addDuration(.fromMilliseconds(@max(1, @divTrunc(lifetime_ms, 2))))
-        else
-            null;
     }
 
     const SaslReply = struct {
@@ -2707,6 +2726,26 @@ pub const Client = struct {
     }
 };
 
+test "SASL renewal respects the broker minimum even when sessions are short" {
+    const received: std.Io.Timestamp = .fromNanoseconds(300000000);
+    const initial = Client.saslRenewalSchedule(received, 1200, false).?;
+    try std.testing.expectEqual(@as(i64, 600), received.durationTo(initial.due).toMilliseconds());
+    try std.testing.expectEqual(null, initial.not_before);
+
+    const renewed = Client.saslRenewalSchedule(received, 1200, true).?;
+    try std.testing.expectEqual(@as(i64, 1000), received.durationTo(renewed.due).toMilliseconds());
+    try std.testing.expectEqual(null, renewed.not_before);
+
+    const short = Client.saslRenewalSchedule(received, 500, true).?;
+    try std.testing.expectEqual(@as(i64, 450), received.durationTo(short.due).toMilliseconds());
+    try std.testing.expectEqual(@as(i64, 1000), received.durationTo(short.not_before.?).toMilliseconds());
+
+    const long = Client.saslRenewalSchedule(received, 5000, true).?;
+    try std.testing.expectEqual(@as(i64, 2500), received.durationTo(long.due).toMilliseconds());
+    try std.testing.expectEqual(null, long.not_before);
+    try std.testing.expectEqual(null, Client.saslRenewalSchedule(received, 0, true));
+}
+
 test "ApiVersions negotiates SASL framing and expiring sessions reauthenticate on the same socket" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -2847,7 +2886,7 @@ test "ApiVersions negotiates SASL framing and expiring sessions reauthenticate o
 
         try c.postConnect(conn);
         try std.testing.expectEqual(ca.auth, conn.sasl_auth_version);
-        try std.testing.expectEqual(ca.lifetime_ms != 0, conn.sasl_renew_at != null);
+        try std.testing.expectEqual(ca.lifetime_ms != 0, conn.sasl_renewal != null);
         try std.testing.expectEqual(ca.auth != null, c.checkVersion(keys.sasl_authenticate, 1));
         corr = start_corr + 1;
         var d = try Broker.read(&reader.interface, &frame_buf);
@@ -2855,7 +2894,7 @@ test "ApiVersions negotiates SASL framing and expiring sessions reauthenticate o
         try Broker.expectAuth(&reader.interface, &frame_buf, ca, &corr);
 
         if (ca.lifetime_ms != 0) {
-            conn.sasl_renew_at = .zero;
+            conn.sasl_renewal.?.due = .zero;
             try Broker.replyAuth(&writer.interface, &e, ca, &corr);
         }
         e.reset();

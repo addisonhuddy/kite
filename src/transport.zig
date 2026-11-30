@@ -222,7 +222,7 @@ pub const Conn = struct {
     timeout_ms: u64 = 15000,
     closed: bool = false,
     sasl_auth_version: ?i16 = null,
-    sasl_renew_at: ?std.Io.Timestamp = null,
+    sasl_renewal: ?SaslRenewal = null,
     ca_lock: std.Io.RwLock,
     tls_client: ?std.crypto.tls.Client,
     /// Set when the last send carried a SASL token; the matching response
@@ -232,6 +232,11 @@ pub const Conn = struct {
     output: *std.Io.Writer,
     host: []const u8,
     port: u16,
+
+    pub const SaslRenewal = struct {
+        due: std.Io.Timestamp,
+        not_before: ?std.Io.Timestamp = null,
+    };
 
     pub fn close(c: *Conn) void {
         if (!c.closed) c.stream.close(c.io);
