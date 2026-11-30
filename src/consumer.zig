@@ -58,10 +58,16 @@ pub const Cursor = struct {
     offsets_fetched: bool = false,
     position_attempted: bool = false,
     initial_fetch_pending: bool = false,
+    discovery_fetch_pending: bool = false,
     fetch_recovery_deadline: ?std.Io.Timestamp = null,
 
     fn fetchSucceeded(cursor: *Cursor) void {
         cursor.fetch_recovery_deadline = null;
+    }
+
+    fn offsetResetStart(cursor: *const Cursor, start: Options.Start) ?Options.Start {
+        if (cursor.discovery_fetch_pending) return .earliest;
+        return if (start == .offset) null else start;
     }
 };
 
@@ -209,7 +215,12 @@ fn reconcileFollowCursors(
         const entry = try indices.getOrPut(scratch, p.index);
         if (!entry.found_existing) {
             entry.value_ptr.* = cursors.items.len;
-            try cursors.append(alloc, .{ .pidx = p.index, .leader = p.leader, .offset = 0 });
+            try cursors.append(alloc, .{
+                .pidx = p.index,
+                .leader = p.leader,
+                .offset = 0,
+                .discovery_fetch_pending = true,
+            });
         } else {
             cursors.items[entry.value_ptr.*].leader = p.leader;
         }
@@ -230,17 +241,28 @@ test "follow metadata adds new partitions at zero and preserves current offsets"
     try reconcileFollowCursors(alloc, alloc, &cursors, expanded);
     try std.testing.expectEqualSlices(Cursor, &.{
         .{ .pidx = 0, .leader = 2, .offset = 42 },
-        .{ .pidx = 2, .leader = 3, .offset = 0 },
-        .{ .pidx = 1, .leader = 1, .offset = 0 },
+        .{ .pidx = 2, .leader = 3, .offset = 0, .discovery_fetch_pending = true },
+        .{ .pidx = 1, .leader = 1, .offset = 0, .discovery_fetch_pending = true },
     }, cursors.items);
 
     cursors.items[1].offset = 5;
+    cursors.items[1].discovery_fetch_pending = false;
     try reconcileFollowCursors(alloc, alloc, &cursors, expanded[0..2]);
     try std.testing.expectEqualSlices(Cursor, &.{
         .{ .pidx = 0, .leader = 2, .offset = 42 },
         .{ .pidx = 2, .leader = 3, .offset = 5 },
-        .{ .pidx = 1, .leader = -1, .offset = 0 },
+        .{ .pidx = 1, .leader = -1, .offset = 0, .discovery_fetch_pending = true },
     }, cursors.items);
+}
+
+test "retention before the first discovered fetch resets to earliest regardless of start" {
+    var cursor: Cursor = .{ .pidx = 1, .leader = 1, .offset = 0, .discovery_fetch_pending = true };
+    for ([_]Options.Start{ .earliest, .latest, .offset }) |start|
+        try std.testing.expectEqual(@as(?Options.Start, .earliest), cursor.offsetResetStart(start));
+
+    cursor.discovery_fetch_pending = false;
+    try std.testing.expectEqual(@as(?Options.Start, .latest), cursor.offsetResetStart(.latest));
+    try std.testing.expectEqual(@as(?Options.Start, null), cursor.offsetResetStart(.offset));
 }
 
 const group_rebalance_timeout_ms = 30000;
@@ -2071,11 +2093,11 @@ fn decodeFetch(
             } else continue;
             const part = parts[part_idx];
             if (code == .offset_out_of_range) {
-                if (opts.start == .offset) {
+                const start = part.cursor.offsetResetStart(opts.start) orelse {
                     try reportOffsetRange(c, alloc, opts, part.cursor);
                     return error.OffsetOutOfRange;
-                }
-                resetOffset(c, alloc, opts, part.cursor) catch |err| {
+                };
+                resetOffset(c, alloc, opts, part.cursor, start) catch |err| {
                     if (err != error.RetryFetch) return err;
                     continue;
                 };
@@ -2129,6 +2151,7 @@ fn decodeFetch(
                 }
             }
             if (opts.group != null and !limited) part.cursor.emitted = part.cursor.offset;
+            part.cursor.discovery_fetch_pending = false;
             outcomes[part_idx] = .success;
             const boundary = if (opts.isolation == .read_committed) "last stable offset" else "high watermark";
             if (range.first != null) {
@@ -2289,8 +2312,7 @@ fn onRecord(ctx: *RecordSink, offset: i64, timestamp_ms: i64, rec: protocol.Reco
     ctx.range.last = offset;
 }
 
-fn resetOffset(c: *client.Client, alloc: std.mem.Allocator, opts: Options, cursor: *Cursor) !void {
-    const start: Options.Start = if (opts.start == .offset) .earliest else opts.start;
+fn resetOffset(c: *client.Client, alloc: std.mem.Allocator, opts: Options, cursor: *Cursor, start: Options.Start) !void {
     const part = [_]ListPart{.{ .pidx = cursor.pidx, .cursor = cursor }};
     try listOffsetsLeader(c, alloc, opts.topic, &part, start, opts.isolation);
     c.vlog("partition {d}: offset out of range; reset to {d}", .{ cursor.pidx, cursor.offset });
