@@ -470,25 +470,33 @@ got=$(zig-out/bin/kite consume -B -n 7 --idle 3s --format value "$TXN_TOPIC" 2>/
 want=$(printf 'v1\nv2\nv3\nv4\nv5\nv6\nv7')
 [ "$got" = "$want" ] || fail "txn: second commit mismatch: got=[$got]"
 
+TXN_DRAIN_VALUE=kite-abort-fixture-drain
+printf 'batch.size=1\n' >"$TMP/txn-abort.properties"
 abort_after_records_visible() (
-    local mode=$1 topic=$2 tid=$3 input=$4 expected=$5
+    local mode=$1 topic=$2 tid=$3 input=$4 expected=$5 drain_line=$6
     local fifo="$TMP/$tid.stdin" log="$TMP/$tid.err" consume_log="$TMP/$tid.consume.err"
-    local pid= seen rc expected_rc
-    local args=(--txn "$tid")
+    local pid= seen rc expected_rc i
+    local args=(--config "$TMP/txn-abort.properties" --txn "$tid")
     if [ "$mode" = invalid ]; then
         args+=(--json)
     fi
+
     mkfifo "$fifo"
     trap 'if [ -n "$pid" ]; then kill -KILL "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi' EXIT
     zig-out/bin/kite produce "${args[@]}" "$topic" <"$fifo" 2>"$log" &
     pid=$!
     exec 3>"$fifo"
     printf '%s\n' "$input" >&3
+    # Five more batches on the second record's partition fill its in-flight
+    # window, forcing the producer to drain (and retry) both fixture batches.
+    for ((i = 0; i < 5; i++)); do
+        printf '%s\n' "$drain_line" >&3
+    done
 
-    # Neither a pause in the writer nor CompleteAbort proves that the
-    # producer sent both records. Check the broker before triggering abort.
+    # CompleteAbort alone does not prove the broker appended the records.
     if ! seen=$(timeout -s KILL 15s zig-out/bin/kite consume -B --read-uncommitted \
-        -n 2 --idle 12s --format value "$topic" 2>"$consume_log" | sort) || [ "$seen" != "$expected" ]; then
+        -n 7 --idle 3s --format value "$topic" 2>"$consume_log" \
+        | awk -v drain="$TXN_DRAIN_VALUE" '$0 != drain' | sort) || [ "$seen" != "$expected" ]; then
         cat "$log" "$consume_log" >&2
         fail "txn: $tid did not send both records before abort: [$seen]"
     fi
@@ -533,7 +541,7 @@ zig-out/bin/kite topic create -p 3 -r 1 "$TXN_ABORT" >/dev/null 2>&1 \
     || fail "txn: create $TXN_ABORT failed"
 abort_after_records_visible invalid "$TXN_ABORT" kite-e2e-abort \
     "$(printf '{"key":"a","value":"before-err-1"}\n{"key":"b","value":"before-err-2"}')" \
-    "$(printf 'before-err-1\nbefore-err-2')"
+    "$(printf 'before-err-1\nbefore-err-2')" "{\"key\":\"b\",\"value\":\"$TXN_DRAIN_VALUE\"}"
 wait_complete_abort() {
     local tid=$1
     local desc=""
@@ -560,7 +568,8 @@ printf '{"key":"a","value":"sentinel-a"}\n{"key":"b","value":"sentinel-b"}\n' \
 rc_out=$(zig-out/bin/kite consume -B -n 2 --idle 3s --format value "$TXN_ABORT" 2>/dev/null | sort)
 rc_want=$(printf 'sentinel-a\nsentinel-b')
 [ "$rc_out" = "$rc_want" ] || fail "txn: read_committed did not see only sentinels after abort: [$rc_out]"
-ru_out=$(zig-out/bin/kite consume -B --read-uncommitted -n 4 --idle 3s --format value "$TXN_ABORT" 2>/dev/null | sort)
+ru_out=$(zig-out/bin/kite consume -B --read-uncommitted -n 9 --idle 3s --format value "$TXN_ABORT" 2>/dev/null \
+    | awk -v drain="$TXN_DRAIN_VALUE" '$0 != drain' | sort)
 ru_want=$(printf 'before-err-1\nbefore-err-2\nsentinel-a\nsentinel-b')
 [ "$ru_out" = "$ru_want" ] || fail "txn: read_uncommitted did not see aborted + sentinel records: [$ru_out]"
 
@@ -591,7 +600,7 @@ zig-out/bin/kite topic create -p 3 -r 1 "$TXN_INT" >/dev/null 2>&1 \
     || fail "txn: create $TXN_INT failed"
 abort_after_records_visible sigint "$TXN_INT" kite-e2e-sigint \
     "$(printf 'k1\tbefore-int-1\nk2\tbefore-int-2')" \
-    "$(printf 'before-int-1\nbefore-int-2')"
+    "$(printf 'before-int-1\nbefore-int-2')" "$(printf 'k2\t%s' "$TXN_DRAIN_VALUE")"
 wait_complete_abort kite-e2e-sigint
 printf 'k1\tsentinel-int-1\nk2\tsentinel-int-2\n' \
     | zig-out/bin/kite produce --txn kite-e2e-sigint-sentinel "$TXN_INT" >/dev/null 2>&1 \
@@ -599,7 +608,8 @@ printf 'k1\tsentinel-int-1\nk2\tsentinel-int-2\n' \
 rc_out=$(zig-out/bin/kite consume -B -n 2 --idle 3s --format value "$TXN_INT" 2>/dev/null | sort)
 rc_want=$(printf 'sentinel-int-1\nsentinel-int-2')
 [ "$rc_out" = "$rc_want" ] || fail "txn: read_committed did not see only sentinels after SIGINT abort: [$rc_out]"
-ru_out=$(zig-out/bin/kite consume -B --read-uncommitted -n 4 --idle 3s --format value "$TXN_INT" 2>/dev/null | sort)
+ru_out=$(zig-out/bin/kite consume -B --read-uncommitted -n 9 --idle 3s --format value "$TXN_INT" 2>/dev/null \
+    | awk -v drain="$TXN_DRAIN_VALUE" '$0 != drain' | sort)
 ru_want=$(printf 'before-int-1\nbefore-int-2\nsentinel-int-1\nsentinel-int-2')
 [ "$ru_out" = "$ru_want" ] || fail "txn: read_uncommitted did not see SIGINT-aborted + sentinel records: [$ru_out]"
 
