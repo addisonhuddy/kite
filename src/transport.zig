@@ -221,6 +221,8 @@ pub const Conn = struct {
     net_writer: SocketWriter,
     timeout_ms: u64 = 15000,
     closed: bool = false,
+    sasl_auth_version: ?i16 = null,
+    sasl_renew_at: ?std.Io.Timestamp = null,
     ca_lock: std.Io.RwLock,
     tls_client: ?std.crypto.tls.Client,
     /// Set when the last send carried a SASL token; the matching response
@@ -548,20 +550,28 @@ pub fn send(c: *Conn, payload: []const u8) TransportError!void {
 /// of part lengths; parts are written back-to-back without copying into a
 /// contiguous buffer (avoids duplicating multi-MB record batches).
 pub fn sendv(c: *Conn, parts: []const []const u8) TransportError!void {
+    const first = parts[0];
+    const redact = first.len >= 2 and
+        std.mem.readInt(i16, first[0..2], .big) == protocol.api_key.sasl_authenticate;
+    return sendFrame(c, parts, redact);
+}
+
+pub fn sendSaslToken(c: *Conn, token: []const u8) TransportError!void {
+    return sendFrame(c, &.{token}, true);
+}
+
+fn sendFrame(c: *Conn, parts: []const []const u8, redact: bool) TransportError!void {
     if (c.closed) return error.IoFailed;
     errdefer c.close();
     var total: usize = 0;
     for (parts) |p| total += p.len;
     c.redact_next_recv = false;
     if (c.debug) {
-        const first = parts[0];
-        // The request header starts with the api key; never dump SASL tokens.
-        const redact = first.len >= 2 and
-            std.mem.readInt(i16, first[0..2], .big) == protocol.api_key.sasl_authenticate;
         if (redact) {
             c.redact_next_recv = true;
             std.debug.print("send {d}B: <SaslAuthenticate redacted>\n", .{total});
         } else {
+            const first = parts[0];
             std.debug.print("send {d}B: {x}\n", .{ total, first[0..@min(first.len, 200)] });
         }
     }
@@ -590,6 +600,21 @@ pub const Response = struct {
 /// `header_tags`: response header v1 carries a tag buffer — every flexible
 /// response except ApiVersions, which is always header v0.
 pub fn recv(c: *Conn, alloc: std.mem.Allocator, expect_corr: i32, header_tags: bool) TransportError!Response {
+    const frame = try recvFrame(c, alloc);
+    errdefer c.close();
+    errdefer alloc.free(frame);
+    var d = protocol.Decoder.init(frame);
+    const corr = d.i32v() catch return error.MalformedResponse;
+    if (corr != expect_corr) return error.CorrelationMismatch;
+    if (header_tags) d.tagBuffer() catch return error.MalformedResponse;
+    return .{ .frame = frame, .body = frame[d.pos..] };
+}
+
+pub fn recvSaslToken(c: *Conn, alloc: std.mem.Allocator) TransportError![]u8 {
+    return recvFrame(c, alloc);
+}
+
+fn recvFrame(c: *Conn, alloc: std.mem.Allocator) TransportError![]u8 {
     if (c.closed) return error.IoFailed;
     errdefer c.close();
     const hdr = c.input.takeArray(4) catch |err| {
@@ -615,11 +640,7 @@ pub fn recv(c: *Conn, alloc: std.mem.Allocator, expect_corr: i32, header_tags: b
             std.debug.print("recv {d}B: {x}\n", .{ frame.len, frame[0..n] });
         }
     }
-    var d = protocol.Decoder.init(frame);
-    const corr = d.i32v() catch return error.MalformedResponse;
-    if (corr != expect_corr) return error.CorrelationMismatch;
-    if (header_tags) d.tagBuffer() catch return error.MalformedResponse;
-    return .{ .frame = frame, .body = frame[d.pos..] };
+    return frame;
 }
 
 pub fn hasBuffered(c: *const Conn) bool {
