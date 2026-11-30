@@ -29,7 +29,7 @@ scripts/completion-check.sh
 
 For each of bash, zsh, and fish that is installed (others are skipped), the
 script installs the completion file into a temporary `HOME` as the
-[shell completion guide](docs/wiki/Installation.md#shell-completions) shows, then drives the shell's real
+[shell completion guide](https://github.com/addisonhuddy/kite/wiki/Installation#shell-completions) shows, then drives the shell's real
 completion machinery (`_kite` under bash, `compinit` + a zpty-driven widget
 under zsh, `complete -C` under fish) and asserts that `kite consume --fr` offers
 `--from-beginning`, `kite consume --read` offers `--read-uncommitted`, and

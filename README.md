@@ -40,13 +40,13 @@ kite --version
 
 The installer verifies release checksums. Binaries are available for Linux
 and macOS on x86_64 and arm64. See [Releases](https://github.com/addisonhuddy/kite/releases)
-and [installation options](docs/wiki/Installation.md) for pinned installs,
+and [installation options](https://github.com/addisonhuddy/kite/wiki/Installation) for pinned installs,
 source builds, updates, and shell completions.
 
 ## Quickstart
 
 Use a reachable Kafka 4.0+ broker and a fresh topic you can create, read, and
-write. If you don't have a broker, [run a local one with Docker](docs/wiki/Local-Kafka-and-Troubleshooting.md#run-a-local-broker).
+write. If you don't have a broker, [run a local one with Docker](https://github.com/addisonhuddy/kite/wiki/Local-Kafka-and-Troubleshooting#run-a-local-broker).
 
 ```sh
 export BOOTSTRAP_SERVERS=localhost:9092
@@ -79,8 +79,8 @@ or reset group offsets. For Confluent Schema Registry with JSON Schema, use
 
 ## Documentation
 
-- [Documentation home](docs/wiki/Home.md): setup, configuration, recipes, and troubleshooting.
-- [Architecture](docs/wiki/Architecture.md) and [code paths](docs/wiki/Code-Paths.md): how kite works.
+- [GitHub wiki](https://github.com/addisonhuddy/kite/wiki): setup, configuration, recipes, and troubleshooting.
+- [Architecture](https://github.com/addisonhuddy/kite/wiki/Architecture) and [code paths](https://github.com/addisonhuddy/kite/wiki/Code-Paths): how kite works.
 - [Agent reference](llms.txt): concise command and output contracts.
 - [Contributing](CONTRIBUTING.md) and [testing](TESTING.md): build and validate changes.
 
