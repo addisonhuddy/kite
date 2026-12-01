@@ -4,6 +4,7 @@
 #
 # Needs: docker, JDK 17+, a built zig-out/bin/kite (built here if missing).
 # Env: KITE_KAFKA_IMAGE (default apache/kafka:4.0.0),
+#      KITE_KAFKA_IMAGE_PRELOADED=1 to use an image already loaded into Docker,
 #      KITE_E2E_TIMEOUT (broker readiness deadline, seconds; default 120),
 #      KITE_E2E_KEEP=1 to keep the container running for debugging.
 set -euo pipefail
@@ -36,8 +37,10 @@ trap cleanup EXIT
 
 fail() { echo "FAIL $1"; exit 1; }
 
-echo "== pull $IMAGE =="
-docker pull "$IMAGE" >/dev/null || fail "image-pull: cannot pull $IMAGE"
+if [ "${KITE_KAFKA_IMAGE_PRELOADED:-0}" != 1 ]; then
+    echo "== pull $IMAGE =="
+    docker pull "$IMAGE" >/dev/null || fail "image-pull: cannot pull $IMAGE"
+fi
 
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 docker run -d --rm --name "$NAME" -p 127.0.0.1:9092:9092 -p 127.0.0.1:19092:19092 \
