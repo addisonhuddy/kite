@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Three-node KRaft fault tests. Needs docker, python3, timeout and zig.
 # KITE_KAFKA_IMAGE defaults to apache/kafka:4.0.0 (GCR mirror fallback).
+# KITE_KAFKA_IMAGE_PRELOADED=1 uses an image already loaded into Docker.
 # KITE_E2E_KEEP=1 retains containers; logs always survive in KITE_E2E_LOG_DIR.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -101,12 +102,14 @@ wait_records() {
         sleep 0.2
     done
 }
-echo "== pull $IMAGE =="
-if ! docker pull "$IMAGE" >"$LOG/pull.log" 2>&1; then
-    if [ "$IMAGE" = apache/kafka:4.0.0 ]; then
-        IMAGE=mirror.gcr.io/apache/kafka:4.0.0
-        docker pull "$IMAGE" >>"$LOG/pull.log" 2>&1 || { fail image-pull; exit 1; }
-    else fail image-pull; exit 1; fi
+if [ "${KITE_KAFKA_IMAGE_PRELOADED:-0}" != 1 ]; then
+    echo "== pull $IMAGE =="
+    if ! docker pull "$IMAGE" >"$LOG/pull.log" 2>&1; then
+        if [ "$IMAGE" = apache/kafka:4.0.0 ]; then
+            IMAGE=mirror.gcr.io/apache/kafka:4.0.0
+            docker pull "$IMAGE" >>"$LOG/pull.log" 2>&1 || { fail image-pull; exit 1; }
+        else fail image-pull; exit 1; fi
+    fi
 fi
 [ -x "$KITE" ] || zig build
 docker network create "$NAME" >/dev/null

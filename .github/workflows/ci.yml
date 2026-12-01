@@ -5,9 +5,16 @@ on:
     branches:
       - main
   pull_request:
+  merge_group:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  KITE_KAFKA_IMAGE: apache/kafka:4.0.0
 
 jobs:
   test:
@@ -35,9 +42,29 @@ jobs:
         with:
           version: 0.16.0
       - run: zig build
+      - &kafka-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: kafka-cache
+        with:
+          path: ${{ runner.temp }}/kafka-image.tar
+          key: kafka-image-${{ runner.os }}-${{ runner.arch }}-${{ env.KITE_KAFKA_IMAGE }}
+      - &kafka-load
+        name: Load cached Kafka image
+        if: steps.kafka-cache.outputs.cache-hit == 'true'
+        run: |
+          docker load -i "$RUNNER_TEMP/kafka-image.tar"
+          echo 'KITE_KAFKA_IMAGE_PRELOADED=1' >> "$GITHUB_ENV"
       - run: scripts/e2e-docker.sh
+      - &kafka-save
+        name: Archive Kafka image
+        if: steps.kafka-cache.outputs.cache-hit != 'true'
+        run: |
+          if docker image inspect "$KITE_KAFKA_IMAGE" >/dev/null 2>&1; then
+            docker save -o "$RUNNER_TEMP/kafka-image.tar" "$KITE_KAFKA_IMAGE"
+          fi
 
   e2e-multibroker:
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     needs: test
     timeout-minutes: 15
@@ -47,4 +74,7 @@ jobs:
         with:
           version: 0.16.0
       - run: zig build
+      - *kafka-cache
+      - *kafka-load
       - run: scripts/e2e-multibroker.sh
+      - *kafka-save
