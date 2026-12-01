@@ -1680,17 +1680,16 @@ fn listOffsetsLeader(
         }
     }.f;
     const leader = parts[0].cursor.leader;
-    const conn = c.connFor(leader, client.Client.connKey(leader, 0)) catch return error.RetryFetch;
+    const key = client.Client.connKey(leader, 0);
+    const conn = c.connFor(leader, key) catch return error.RetryFetch;
     const resp = c.sendRequestAlloc(alloc, conn, protocol.api_key.list_offsets, protocol.version.list_offsets, Ctx{
         .topic = topic,
         .parts = parts,
         .start = start,
         .isolation = isolation,
     }, body) catch |err| {
-        if (err == error.WaitHookAborted) {
-            c.dropConn(client.Client.connKey(leader, 0));
-            return err;
-        }
+        c.dropConn(key);
+        if (err == error.WaitHookAborted) return err;
         return error.RetryFetch;
     };
     var d = Decoder.init(resp.body);
@@ -2316,6 +2315,115 @@ fn resetOffset(c: *client.Client, alloc: std.mem.Allocator, opts: Options, curso
     const part = [_]ListPart{.{ .pidx = cursor.pidx, .cursor = cursor }};
     try listOffsetsLeader(c, alloc, opts.topic, &part, start, opts.isolation);
     c.vlog("partition {d}: offset out of range; reset to {d}", .{ cursor.pidx, cursor.offset });
+}
+
+test "offset reset evicts the ListOffsets socket after timeout or EOF and reconnects" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const host = "127.0.0.1";
+    const broker = 1;
+    const key = client.Client.connKey(broker, 0);
+    const opts: Options = .{ .topic = "t", .start = .earliest };
+    const reset_offset = 7;
+    const MockBroker = struct {
+        fn readRequest(r: *std.Io.Reader, api: i16, version: i16) !i32 {
+            const len = try r.takeInt(u32, .big);
+            try std.testing.expect(len >= 8);
+            try std.testing.expectEqual(api, try r.takeInt(i16, .big));
+            try std.testing.expectEqual(version, try r.takeInt(i16, .big));
+            const corr = try r.takeInt(i32, .big);
+            try r.discardAll(len - 8);
+            return corr;
+        }
+
+        fn writeResponse(w: *std.Io.Writer, e: *Encoder) !void {
+            try w.writeInt(u32, @intCast(e.written().len), .big);
+            try w.writeAll(e.written());
+            try w.flush();
+        }
+
+        fn serveRetry(server: *std.Io.net.Server) !void {
+            const peer = try server.accept(io);
+            defer peer.close(io);
+            var rbuf: [128]u8 = undefined;
+            var wbuf: [128]u8 = undefined;
+            var r = peer.reader(io, &rbuf);
+            var w = peer.writer(io, &wbuf);
+            var e = Encoder.init(alloc);
+            defer e.deinit();
+
+            try e.i32v(try readRequest(&r.interface, protocol.api_key.api_versions, protocol.version.api_versions));
+            try e.i16v(0);
+            try e.compactArrayLen(4);
+            for ([_][2]i16{
+                .{ protocol.api_key.produce, protocol.version.produce },
+                .{ protocol.api_key.metadata, protocol.version.metadata },
+                .{ protocol.api_key.fetch, protocol.version.fetch },
+                .{ protocol.api_key.list_offsets, protocol.version.list_offsets },
+            }) |api| {
+                try e.i16v(api[0]);
+                try e.i16v(api[1]);
+                try e.i16v(api[1]);
+                try e.tagBuffer();
+            }
+            try e.i32v(0);
+            try e.tagBuffer();
+            try writeResponse(&w.interface, &e);
+
+            e.reset();
+            try e.i32v(try readRequest(&r.interface, protocol.api_key.list_offsets, protocol.version.list_offsets));
+            try e.tagBuffer();
+            try e.i32v(0);
+            try e.compactArrayLen(1);
+            try e.compactString(opts.topic);
+            try e.compactArrayLen(1);
+            try e.i32v(0);
+            try e.i16v(0);
+            try e.i64v(0);
+            try e.i64v(reset_offset);
+            try e.i32v(0);
+            try e.tagBuffer();
+            try e.tagBuffer();
+            try e.tagBuffer();
+            try writeResponse(&w.interface, &e);
+        }
+    };
+
+    for ([_]enum { timeout, eof }{ .timeout, .eof }) |fault| {
+        var env: std.process.Environ.Map = .init(alloc);
+        defer env.deinit();
+        const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+        var c = client.Client.init(alloc, io, &env, &cfg);
+        defer c.deinit();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const addr = try std.Io.net.IpAddress.parseIp4(host, 0);
+        var server = try addr.listen(io, .{});
+        defer server.deinit(io);
+        const port = server.socket.address.getPort();
+        try c.brokers.ensureUnusedCapacity(alloc, 1);
+        c.brokers.putAssumeCapacity(broker, .{ .host = try alloc.dupe(u8, host), .port = port });
+        try c.conns.ensureUnusedCapacity(alloc, 1);
+        const conn = try transport.connect(io, alloc, &env, host, port, null, null);
+        c.conns.putAssumeCapacity(key, conn);
+        const peer = try server.accept(io);
+        defer peer.close(io);
+        switch (fault) {
+            .timeout => conn.setReadDeadline(std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(20))),
+            .eof => try peer.shutdown(io, .send),
+        }
+
+        var cursor: Cursor = .{ .pidx = 0, .leader = broker, .offset = 0 };
+        try std.testing.expectError(error.RetryFetch, resetOffset(&c, arena.allocator(), opts, &cursor));
+        try std.testing.expect(!c.conns.contains(key));
+        try std.testing.expectEqual(@as(i64, 0), cursor.offset);
+
+        var retry = try io.concurrent(MockBroker.serveRetry, .{&server});
+        defer retry.cancel(io) catch {};
+        try resetOffset(&c, arena.allocator(), opts, &cursor);
+        try retry.await(io);
+        try std.testing.expectEqual(@as(i64, reset_offset), cursor.offset);
+    }
 }
 
 fn reportOffsetRange(c: *client.Client, alloc: std.mem.Allocator, opts: Options, cursor: *Cursor) !void {

@@ -416,7 +416,9 @@ pub fn main(init: std.process.Init) !void {
             else => produceFatal(&cli, err),
         };
     }
-    for (cli.last_offsets.items) |po| stats.noteOffset(po.pidx, po.offset);
+    for (cli.last_offsets.items) |po| {
+        if (po.offset) |offset| stats.noteOffset(po.pidx, offset);
+    }
     if (timing) std.debug.print("read {d}ms send {d}ms drain {d}ms conns {d}\n", .{ t_read / 1_000_000, t_flush / 1_000_000, (t_drain + timer.lap()) / 1_000_000, cli.conns.count() });
 
     produceSummary(&cli, &stats, total, nparts, quiet);
