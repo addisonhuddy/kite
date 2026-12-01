@@ -399,8 +399,17 @@ zig-out/bin/kite topic create --if-not-exists "$TT" 2>/dev/null \
 
 zig-out/bin/kite topic update --partitions 5 "$TT" 2>/dev/null \
     || fail "topic: update --partitions 5 failed"
-zig-out/bin/kite topic list --json | grep "\"name\":\"$TT\"" | grep -q '"partitions":5' \
-    || fail "topic: partitions not 5 after update"
+# CreatePartitions can succeed before the broker publishes the new metadata.
+deadline=$((SECONDS + 15))
+line=
+while (( (remaining = deadline - SECONDS) > 0 )); do
+    line=$(timeout -s KILL "${remaining}s" zig-out/bin/kite topic list --json | grep -F "\"name\":\"$TT\"") || true
+    if grep -q '"partitions":5,' <<<"$line"; then
+        break
+    fi
+    sleep 0.1
+done
+grep -q '"partitions":5,' <<<"$line" || fail "topic: partitions not 5 after update: [$line]"
 
 zig-out/bin/kite topic update --set retention.ms=7200000 "$TT" 2>/dev/null \
     || fail "topic: update --set failed"
@@ -482,20 +491,97 @@ got=$(zig-out/bin/kite consume -B -n 7 --idle 3s --format value "$TXN_TOPIC" 2>/
 want=$(printf 'v1\nv2\nv3\nv4\nv5\nv6\nv7')
 [ "$got" = "$want" ] || fail "txn: second commit mismatch: got=[$got]"
 
-# Aborted run (mid-stream parse error after linger flushes first batch):
+TXN_DRAIN_VALUE=kite-abort-fixture-drain
+printf 'batch.size=1\n' >"$TMP/txn-abort.properties"
+abort_after_records_visible() (
+    local mode=$1 topic=$2 tid=$3 input=$4 expected=$5 drain_line=${6-}
+    local fifo="$TMP/$tid.stdin" log="$TMP/$tid.err" consume_log="$TMP/$tid.consume.err"
+    local pid= seen rc expected_rc i count=1
+    local args=(--config "$TMP/txn-abort.properties" --txn "$tid")
+    if [ "$mode" != sigint ]; then
+        args+=(--json)
+    fi
+
+    mkfifo "$fifo" || fail "txn: could not create stdin for $tid"
+    trap 'if [ -n "$pid" ]; then kill -KILL "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi' EXIT
+    zig-out/bin/kite produce "${args[@]}" "$topic" <"$fifo" 2>"$log" &
+    pid=$!
+    exec 3>"$fifo" || fail "txn: could not open stdin for $tid"
+    printf '%s\n' "$input" >&3 || fail "txn: could not send input to $tid"
+    if [ -n "$drain_line" ]; then
+        # Five more batches on the second record's partition fill its in-flight
+        # window, forcing the producer to drain (and retry) both fixture batches.
+        for ((i = 0; i < 5; i++)); do
+            printf '%s\n' "$drain_line" >&3
+        done
+        count=7
+    fi
+
+    # CompleteAbort alone does not prove the broker appended the records.
+    if ! seen=$(timeout -s KILL 15s zig-out/bin/kite consume -B --read-uncommitted \
+        -n "$count" --idle 3s --format value "$topic" 2>"$consume_log" \
+        | awk -v count="$count" -v drain="$TXN_DRAIN_VALUE" 'count == 1 || $0 != drain' | sort); then
+        cat "$log" "$consume_log" >&2
+        fail "txn: could not read the pre-abort records of $tid"
+    fi
+    if [ "$seen" != "$expected" ]; then
+        if [ "$mode" = malformed ] && [ -z "$seen" ] && kill -0 "$pid" 2>/dev/null; then
+            # Line 2 must be malformed, so no filler can trigger a drain.
+            # Retry only this unconfirmed setup, never the parse/abort checks.
+            echo "txn: $tid's valid record was not visible; retrying setup" >&2
+            return 75
+        fi
+        cat "$log" "$consume_log" >&2
+        fail "txn: $tid did not send the expected records before abort: [$seen]"
+    fi
+
+    if [ "$mode" = invalid ]; then
+        printf 'not-valid-json\n' >&3
+        expected_rc=1
+    elif [ "$mode" = malformed ]; then
+        # Send both malformed lines together before the producer can close stdin.
+        python3 -c 'import os, sys; os.write(3, ("\n".join(sys.argv[1:]) + "\n").encode())' \
+            '{"value":tru}' '{"value":{"x":}}' \
+            || fail "txn: could not send malformed input to $tid"
+        expected_rc=1
+    else
+        printf 'k3\tpartial-without-newline' >&3
+        # Exercise an interrupted mid-line read, not just an idle pipe.
+        timeout 5s python3 - <<'PY' || fail "txn: $tid did not read the partial line"
+import array
+import fcntl
+import termios
+import time
+
+pending = array.array("i", [0])
+while True:
+    fcntl.ioctl(3, termios.FIONREAD, pending)
+    if pending[0] == 0:
+        break
+    time.sleep(0.01)
+PY
+        kill -INT "$pid" || fail "txn: could not signal $tid"
+        expected_rc=130
+    fi
+    # Keep stdin open so EOF cannot commit the transaction.
+    rc=0
+    wait "$pid" || rc=$?
+    pid=
+    if [ "$rc" -ne "$expected_rc" ]; then
+        cat "$log" >&2
+        fail "txn: $tid produce exited $rc, want $expected_rc"
+    fi
+)
+
+# Aborted run (mid-stream parse error after both records are visible):
 # read_committed sees nothing; --read-uncommitted sees the flushed records.
 TXN_ABORT=kite-txn-abort-e2e
 zig-out/bin/kite topic delete -y --if-exists "$TXN_ABORT" >/dev/null 2>&1 || true
 zig-out/bin/kite topic create -p 3 -r 1 "$TXN_ABORT" >/dev/null 2>&1 \
     || fail "txn: create $TXN_ABORT failed"
-set +e
-(
-    printf '{"key":"a","value":"before-err-1"}\n{"key":"b","value":"before-err-2"}\n'
-    sleep 0.3
-    printf 'not-valid-json\n'
-) | zig-out/bin/kite produce --txn kite-e2e-abort --json "$TXN_ABORT" 2>/dev/null
-rc=$?
-set -e
+abort_after_records_visible invalid "$TXN_ABORT" kite-e2e-abort \
+    "$(printf '{"key":"a","value":"before-err-1"}\n{"key":"b","value":"before-err-2"}')" \
+    "$(printf 'before-err-1\nbefore-err-2')" "{\"key\":\"b\",\"value\":\"$TXN_DRAIN_VALUE\"}"
 wait_complete_abort() {
     local tid=$1
     local desc=""
@@ -515,7 +601,6 @@ wait_complete_abort() {
     fail "txn: $tid did not reach CompleteAbort: [$desc]"
 }
 
-[ "$rc" -eq 1 ] || fail "txn: aborted produce exited $rc, want 1"
 wait_complete_abort kite-e2e-abort
 printf '{"key":"a","value":"sentinel-a"}\n{"key":"b","value":"sentinel-b"}\n' \
     | zig-out/bin/kite produce --txn kite-e2e-abort-sentinel --json "$TXN_ABORT" >/dev/null 2>&1 \
@@ -523,22 +608,24 @@ printf '{"key":"a","value":"sentinel-a"}\n{"key":"b","value":"sentinel-b"}\n' \
 rc_out=$(zig-out/bin/kite consume -B -n 2 --idle 3s --format value "$TXN_ABORT" 2>/dev/null | sort)
 rc_want=$(printf 'sentinel-a\nsentinel-b')
 [ "$rc_out" = "$rc_want" ] || fail "txn: read_committed did not see only sentinels after abort: [$rc_out]"
-ru_out=$(zig-out/bin/kite consume -B --read-uncommitted -n 4 --idle 3s --format value "$TXN_ABORT" 2>/dev/null | sort)
+ru_out=$(zig-out/bin/kite consume -B --read-uncommitted -n 9 --idle 3s --format value "$TXN_ABORT" 2>/dev/null \
+    | awk -v drain="$TXN_DRAIN_VALUE" '$0 != drain' | sort)
 ru_want=$(printf 'before-err-1\nbefore-err-2\nsentinel-a\nsentinel-b')
 [ "$ru_out" = "$ru_want" ] || fail "txn: read_uncommitted did not see aborted + sentinel records: [$ru_out]"
 
-TXN_INVALID_JSON="kite-txn-invalid-json-$(date +%s)-$RANDOM"
-TXN_INVALID_ID="kite-e2e-invalid-json-$RANDOM"
-zig-out/bin/kite topic create "$TXN_INVALID_JSON" >/dev/null
-printf 'bootstrap.servers=%s\nbatch.size=1\n' "$BOOTSTRAP_SERVERS" >"$TMP/txn-invalid-json.properties"
-set +e
-printf '%s\n' '{"value":42}' '{"value":tru}' '{"value":{"x":}}' \
-    | zig-out/bin/kite produce --config "$TMP/txn-invalid-json.properties" \
-        --txn "$TXN_INVALID_ID" --json "$TXN_INVALID_JSON" 2>"$TMP/txn-invalid-json.err"
-rc=$?
-set -e
-[ "$rc" -eq 1 ] || fail "txn: malformed JSON produce exited $rc, want 1"
-grep -Fq 'kite: line 2: invalid JSON' "$TMP/txn-invalid-json.err" \
+for attempt in 1 2 3; do
+    TXN_INVALID_JSON="kite-txn-invalid-json-$(date +%s)-$RANDOM-$attempt"
+    TXN_INVALID_ID="kite-e2e-invalid-json-$RANDOM-$attempt"
+    zig-out/bin/kite topic create "$TXN_INVALID_JSON" >/dev/null
+    if abort_after_records_visible malformed "$TXN_INVALID_JSON" "$TXN_INVALID_ID" '{"value":42}' 42; then
+        break
+    else
+        rc=$?
+    fi
+    [ "$rc" -eq 75 ] || exit "$rc"
+    [ "$attempt" -lt 3 ] || fail "txn: valid record not visible in any malformed JSON setup"
+done
+grep -Fq 'kite: line 2: invalid JSON' "$TMP/$TXN_INVALID_ID.err" \
     || fail "txn: malformed JSON produce did not report the invalid line"
 wait_complete_abort "$TXN_INVALID_ID"
 got=$(zig-out/bin/kite consume -B --read-uncommitted -n 2 --idle 1s --format value "$TXN_INVALID_JSON")
@@ -552,23 +639,9 @@ TXN_INT=kite-txn-sigint-e2e
 zig-out/bin/kite topic delete -y --if-exists "$TXN_INT" >/dev/null 2>&1 || true
 zig-out/bin/kite topic create -p 3 -r 1 "$TXN_INT" >/dev/null 2>&1 \
     || fail "txn: create $TXN_INT failed"
-TXN_FIFO=$(mktemp -u)
-mkfifo "$TXN_FIFO"
-zig-out/bin/kite produce --txn kite-e2e-sigint "$TXN_INT" <"$TXN_FIFO" 2>/dev/null &
-TXN_PID=$!
-exec 3>"$TXN_FIFO"
-printf 'k1\tbefore-int-1\nk2\tbefore-int-2\n' >&3
-sleep 0.3
-printf 'k3\tpartial-without-newline' >&3
-sleep 0.1
-kill -INT "$TXN_PID" 2>/dev/null || true
-set +e
-wait "$TXN_PID"
-rc=$?
-set -e
-exec 3>&-
-rm -f "$TXN_FIFO"
-[ "$rc" -eq 130 ] || fail "txn: SIGINT produce exited $rc, want 130"
+abort_after_records_visible sigint "$TXN_INT" kite-e2e-sigint \
+    "$(printf 'k1\tbefore-int-1\nk2\tbefore-int-2')" \
+    "$(printf 'before-int-1\nbefore-int-2')" "$(printf 'k2\t%s' "$TXN_DRAIN_VALUE")"
 wait_complete_abort kite-e2e-sigint
 printf 'k1\tsentinel-int-1\nk2\tsentinel-int-2\n' \
     | zig-out/bin/kite produce --txn kite-e2e-sigint-sentinel "$TXN_INT" >/dev/null 2>&1 \
@@ -576,7 +649,8 @@ printf 'k1\tsentinel-int-1\nk2\tsentinel-int-2\n' \
 rc_out=$(zig-out/bin/kite consume -B -n 2 --idle 3s --format value "$TXN_INT" 2>/dev/null | sort)
 rc_want=$(printf 'sentinel-int-1\nsentinel-int-2')
 [ "$rc_out" = "$rc_want" ] || fail "txn: read_committed did not see only sentinels after SIGINT abort: [$rc_out]"
-ru_out=$(zig-out/bin/kite consume -B --read-uncommitted -n 4 --idle 3s --format value "$TXN_INT" 2>/dev/null | sort)
+ru_out=$(zig-out/bin/kite consume -B --read-uncommitted -n 9 --idle 3s --format value "$TXN_INT" 2>/dev/null \
+    | awk -v drain="$TXN_DRAIN_VALUE" '$0 != drain' | sort)
 ru_want=$(printf 'before-int-1\nbefore-int-2\nsentinel-int-1\nsentinel-int-2')
 [ "$ru_out" = "$ru_want" ] || fail "txn: read_uncommitted did not see SIGINT-aborted + sentinel records: [$ru_out]"
 
