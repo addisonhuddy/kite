@@ -416,7 +416,9 @@ pub fn main(init: std.process.Init) !void {
             else => produceFatal(&cli, err),
         };
     }
-    for (cli.last_offsets.items) |po| stats.noteOffset(po.pidx, po.offset);
+    for (cli.last_offsets.items) |po| {
+        if (po.offset) |offset| stats.noteOffset(po.pidx, offset);
+    }
     if (timing) std.debug.print("read {d}ms send {d}ms drain {d}ms conns {d}\n", .{ t_read / 1_000_000, t_flush / 1_000_000, (t_drain + timer.lap()) / 1_000_000, cli.conns.count() });
 
     produceSummary(&cli, &stats, total, nparts, quiet);
@@ -901,7 +903,12 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     const quiet = consume.common.quiet;
 
     var cfg = loadConfig(init, alloc, consume.common, &dummy_source);
-    var cli = client.Client.init(alloc, init.io, init.environ_map, &cfg);
+    // Periodic metadata replaces broker and partition allocations out of arena order.
+    const client_alloc = if (consume.follow and consume.group == null and consume.partition == null)
+        std.heap.page_allocator
+    else
+        alloc;
+    var cli = client.Client.init(client_alloc, init.io, init.environ_map, &cfg);
     connectAndResolve(&cli, topic_name, "read", quiet, false);
 
     const stdout_tty = std.Io.File.stdout().isTty(init.io) catch false;
