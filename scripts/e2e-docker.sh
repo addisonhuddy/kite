@@ -17,6 +17,10 @@ TMP=$(mktemp -d)
 status=1
 
 cleanup() {
+    if [ -n "${FOLLOW_PID:-}" ]; then
+        kill "$FOLLOW_PID" 2>/dev/null || true
+        wait "$FOLLOW_PID" 2>/dev/null || true
+    fi
     rm -rf "$TMP"
     if [ "${KITE_E2E_KEEP:-0}" = 1 ]; then
         echo "keeping container $NAME (KITE_E2E_KEEP=1)"
@@ -296,6 +300,30 @@ rc=$?
 set -e
 [ "$rc" -eq 0 ] || fail "bounds: 'kite consume -n 1 --idle 500ms' on an empty topic exited $rc; expected a clean idle stop"
 echo "PASS bounds"
+
+FOLLOW_TOPIC="kite-follow-$(date +%s)-$RANDOM"
+zig-out/bin/kite topic create -p 1 -r 1 "$FOLLOW_TOPIC" >/dev/null
+KITE_FOLLOW_METADATA_MS=250 timeout -k 2s 20s zig-out/bin/kite consume \
+    -B --follow -n 6 --format json "$FOLLOW_TOPIC" >"$TMP/follow.json" 2>"$TMP/follow.err" &
+FOLLOW_PID=$!
+printf '%s\n' before-0 before-1 | zig-out/bin/kite produce --format value "$FOLLOW_TOPIC"
+deadline=$((SECONDS + 8))
+until grep -q '"value":"before-1"' "$TMP/follow.json"; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "follow: did not read the initial partition: $(<"$TMP/follow.err")"
+    sleep 0.1
+done
+zig-out/bin/kite topic update --partitions 4 "$FOLLOW_TOPIC" >/dev/null
+# Unkeyed records round-robin, so all four partitions receive one record.
+printf '%s\n' after-0 after-1 after-2 after-3 | zig-out/bin/kite produce --format value "$FOLLOW_TOPIC"
+wait "$FOLLOW_PID" || fail "follow: did not read all records after expansion: $(<"$TMP/follow.err")"
+unset FOLLOW_PID
+for p in 0 1 2 3; do
+    offset=0
+    if [ "$p" -eq 0 ]; then offset=2; fi
+    grep -F "\"partition\":$p,\"offset\":$offset," "$TMP/follow.json" | grep -Fq '"value":"after-' \
+        || fail "follow: missing record at partition $p offset $offset"
+done
+echo "PASS follow discovers new partitions and preserves existing offsets"
 
 # CSV over a pipe must yield the same records as file redirection (a pipe's
 # first read is not seekable and used to be mistaken for EOF), including
