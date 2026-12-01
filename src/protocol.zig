@@ -1269,7 +1269,7 @@ pub fn decodeBatches(
         const attributes = try d.i16v();
         const last_offset_delta = try d.i32v();
         const base_timestamp = try d.i64v();
-        _ = try d.i64v(); // max timestamp
+        const max_timestamp = try d.i64v();
         const producer_id = try d.i64v();
         _ = try d.i16v(); // producer epoch
         _ = try d.i32v(); // base sequence
@@ -1282,6 +1282,7 @@ pub fn decodeBatches(
             try active.put(alloc, pending[0].producer_id, {});
             pending = pending[1..];
         }
+        const log_append_time = attributes & (1 << 3) != 0;
         const transactional = attributes & (1 << 4) != 0;
         const control = attributes & (1 << 5) != 0;
         const aborted = active.contains(producer_id);
@@ -1350,7 +1351,8 @@ pub fn decodeBatches(
                 }
                 const offset = base_offset + offset_delta;
                 if (visibility.end_offset) |end| if (offset >= end) break;
-                try on_record(ctx, offset, base_timestamp + timestamp_delta, .{
+                const timestamp = if (log_append_time) max_timestamp else base_timestamp + timestamp_delta;
+                try on_record(ctx, offset, timestamp, .{
                     .key = key,
                     .value = value,
                     .headers = headers.items,
@@ -1500,6 +1502,38 @@ test "decodes record batch v2" {
     try std.testing.expectEqual(@as(usize, 2), sink.count);
     try std.testing.expectEqual(@as(i64, 1), sink.offset);
     try std.testing.expectEqual(@as(i64, 1000), sink.timestamp);
+}
+
+test "record batch v2 uses max timestamp for LogAppendTime" {
+    const alloc = std.testing.allocator;
+    const input = [_]Record{ .{ .value = "first" }, .{ .value = "second" } };
+    var e = Encoder.init(alloc);
+    defer e.deinit();
+    try encodeRecordBatch(&e, &input, 1000, -1, -1, -1, false);
+    const batch = e.written();
+    std.mem.writeInt(i64, batch[35..43], 2000, .big);
+
+    const encoded_records = batch[61..];
+    var wire = Decoder.init(encoded_records);
+    const first_len: usize = @intCast(try wire.varint());
+    try wire.skip(first_len);
+    _ = try wire.varint(); // second record length
+    encoded_records[wire.pos + 1] = 20; // zigzag-encoded timestamp delta of 10
+
+    const Check = struct {
+        fn record(remaining: *[]const i64, _: i64, timestamp: i64, _: Record) !void {
+            try std.testing.expect(remaining.len > 0);
+            try std.testing.expectEqual(remaining.*[0], timestamp);
+            remaining.* = remaining.*[1..];
+        }
+    };
+    for ([_]i16{ 0, 1 << 3 }, [_][2]i64{ .{ 1000, 1010 }, .{ 2000, 2000 } }) |attributes, expected| {
+        std.mem.writeInt(i16, batch[21..23], attributes, .big);
+        std.mem.writeInt(u32, batch[17..21], crc32c(batch[21..]), .big);
+        var remaining: []const i64 = &expected;
+        try std.testing.expectEqual(@as(?i64, 2), try decodeBatches(alloc, batch, .{}, &remaining, Check.record));
+        try std.testing.expectEqual(@as(usize, 0), remaining.len);
+    }
 }
 
 test "record batch v2 distinguishes tombstone and empty values" {
