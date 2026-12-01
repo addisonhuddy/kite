@@ -151,8 +151,8 @@ pub const Client = struct {
     /// responses on the same connection.
     produce_ack_ns: u64 = 0,
     produce_acked: u64 = 0,
-    /// pidx -> next base sequence number (idempotent produce only).
-    seqs: std.AutoHashMapUnmanaged(i32, i32),
+    /// pidx -> idempotent sequence state.
+    seqs: std.AutoHashMapUnmanaged(i32, ProduceSequence),
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, cfg: *const config.Config) Client {
         return .{
@@ -2089,6 +2089,18 @@ pub const Client = struct {
         return @as(u31, @intCast(base_seq)) +% @as(u31, @truncate(count));
     }
 
+    const ProduceSequence = struct {
+        next: i32 = 0,
+        established: bool = false,
+    };
+
+    fn produceInflightLimit(c: *const Client, pidx: i32) usize {
+        // Kafka can accept a nonzero sequence for a producer it has not seen.
+        // Wait for the first batch's ack before a later batch can overtake it.
+        const seq = c.seqs.get(pidx) orelse return 1;
+        return if (seq.established) max_inflight else 1;
+    }
+
     /// Encode `sets` into record batches and send one ProduceRequest per
     /// partition on that partition's own connection — all in flight at once.
     /// Returns after the sends complete; call produceDrain() to collect
@@ -2120,11 +2132,12 @@ pub const Client = struct {
             const pidx: i32 = @intCast(pi);
             // Drain before allocating a sequence and queuing another batch.
             if (c.producer_inited) {
+                const limit = c.produceInflightLimit(pidx);
                 if (c.inflight.get(pidx)) |inf| {
-                    if (inf.n >= max_inflight)
+                    if (inf.n >= limit)
                         c.vlog("partition {d}: {d} in flight — draining for a slot", .{ pidx, inf.n });
                 }
-                try c.produceDrainStop(topic, .{ .partition_inflight = .{ .pidx = pidx, .max = max_inflight - 1 } });
+                try c.produceDrainStop(topic, .{ .partition_inflight = .{ .pidx = pidx, .max = limit - 1 } });
             }
             var o: Outstanding = .{
                 .ckey = 0,
@@ -2136,10 +2149,12 @@ pub const Client = struct {
             };
             // Assign the batch's base sequence up front; the counter advances
             // at encode time so a retried batch keeps its original sequence.
-            const base_seq: i32 = if (c.producer_inited)
-                c.seqs.get(pidx) orelse 0
-            else
-                -1;
+            const sequence = if (c.producer_inited) blk: {
+                const entry = try c.seqs.getOrPut(c.alloc, pidx);
+                if (!entry.found_existing) entry.value_ptr.* = .{};
+                break :blk entry.value_ptr;
+            } else null;
+            const base_seq = if (sequence) |seq| seq.next else -1;
             var be = Encoder.init(c.alloc);
             protocol.encodeRecordBatch(
                 &be,
@@ -2153,8 +2168,7 @@ pub const Client = struct {
                 be.deinit();
                 return error.OutOfMemory;
             };
-            if (base_seq >= 0)
-                try c.seqs.put(c.alloc, pidx, advanceSequence(base_seq, sets[i].len));
+            if (sequence) |seq| seq.next = advanceSequence(base_seq, sets[i].len);
             try o.encoders.append(c.alloc, be);
             o.pidx[0] = pidx;
             o.batches[0] = be.written();
@@ -2635,6 +2649,7 @@ pub const Client = struct {
                     else
                         null;
                     try c.notePartitionAck(batch.pidx, last);
+                    if (c.seqs.getPtr(batch.pidx)) |seq| seq.established = true;
                     if (last) |offset| {
                         if (c.last_offset == null or offset > c.last_offset.?) c.last_offset = offset;
                     }
@@ -2646,6 +2661,73 @@ pub const Client = struct {
         }
     }
 };
+
+fn encodeProduceResponse(e: *Encoder, pidx: i32, code: protocol.ErrorCode, base_offset: i64) !void {
+    try e.compactArrayLen(1);
+    try e.compactString("topic");
+    try e.compactArrayLen(1);
+    try e.i32v(pidx);
+    try e.i16v(@intFromEnum(code));
+    try e.i64v(base_offset);
+    try e.i64v(-1); // log_append_time_ms
+    try e.i64v(-1); // log_start_offset
+    try e.compactArrayLen(0); // record_errors
+    try e.compactString(null);
+    try e.tagBuffer(); // partition tags
+    try e.tagBuffer(); // topic tags
+    try e.i32v(0); // throttle_time_ms
+    try e.tagBuffer(); // response tags
+}
+
+test "idempotent produce waits for the first ack before pipelining a partition" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+    var c = Client.init(alloc, io, &env, &cfg);
+    defer c.deinit();
+    c.producer_id = 1;
+    c.producer_epoch = 0;
+    c.producer_inited = true;
+    try c.partitions.append(alloc, .{ .index = 0, .leader = 1 });
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    for (0..2) |slot| {
+        const conn = try transport.connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), null, null);
+        try c.conns.put(alloc, Client.connKey(1, @intCast(slot)), conn);
+    }
+    const peer = try server.accept(io);
+    defer peer.close(io);
+    const next_peer = try server.accept(io);
+    defer next_peer.close(io);
+
+    const records: []const []const protocol.Record = &.{&.{.{ .value = "value" }}};
+    try c.produceEnqueue("topic", &.{0}, records);
+    try std.testing.expectEqual(0, c.acked_records);
+
+    var body = Encoder.init(alloc);
+    defer body.deinit();
+    try body.i32v(c.outstanding.items[0].corr);
+    try body.tagBuffer();
+    try encodeProduceResponse(&body, 0, .none, 0);
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, @intCast(body.written().len), .big);
+    var wbuf: [256]u8 = undefined;
+    var writer = peer.writer(io, &wbuf);
+    try writer.interface.writeAll(&len);
+    try writer.interface.writeAll(body.written());
+    try writer.interface.flush();
+
+    try c.produceEnqueue("topic", &.{0}, records);
+    try std.testing.expectEqual(1, c.acked_records);
+    try std.testing.expectEqual(1, c.outstanding.items.len);
+    try c.produceEnqueue("topic", &.{0}, records);
+    try std.testing.expectEqual(2, c.outstanding.items.len);
+    try std.testing.expectEqual(3, c.seqs.get(0).?.next);
+}
 
 test "duplicate sequence retry acknowledges records and partitions once" {
     const alloc = std.testing.allocator;
@@ -2662,35 +2744,25 @@ test "duplicate sequence retry acknowledges records and partitions once" {
     const encodeResponse = struct {
         fn encode(e: *Encoder, pidx: i32, code: protocol.ErrorCode, base_offset: i64) !void {
             e.reset();
-            try e.compactArrayLen(1);
-            try e.compactString("topic");
-            try e.compactArrayLen(1);
-            try e.i32v(pidx);
-            try e.i16v(@intFromEnum(code));
-            try e.i64v(base_offset);
-            try e.i64v(-1); // log_append_time_ms
-            try e.i64v(-1); // log_start_offset
-            try e.compactArrayLen(0); // record_errors
-            try e.compactString(null);
-            try e.tagBuffer(); // partition tags
-            try e.tagBuffer(); // topic tags
-            try e.i32v(0); // throttle_time_ms
-            try e.tagBuffer(); // response tags
+            try encodeProduceResponse(e, pidx, code, base_offset);
         }
     }.encode;
 
     const total = 3;
     var count: u32 = total;
     const ack: Client.ProduceAck = .{ .pidx = 0, .count = &count };
+    try c.seqs.put(alloc, ack.pidx, .{ .next = total });
     try encodeResponse(&body, ack.pidx, .none, 10);
     try std.testing.expectError(error.Truncated, c.parseProduceResponse(body.written()[0 .. body.written().len - 1], &results, ack));
     try std.testing.expectEqual(0, c.acked_records);
     try std.testing.expectEqual(0, c.last_offsets.items.len);
+    try std.testing.expectEqual(1, c.produceInflightLimit(ack.pidx));
     results.clearRetainingCapacity();
 
     try encodeResponse(&body, ack.pidx, .duplicate_sequence_number, -1);
     try c.parseProduceResponse(body.written(), &results, ack);
     try std.testing.expectEqual(total, c.acked_records);
+    try std.testing.expectEqual(Client.max_inflight, c.produceInflightLimit(ack.pidx));
     try std.testing.expectEqualSlices(Client.PartOffset, &.{.{ .pidx = 0, .offset = null }}, c.last_offsets.items);
     try std.testing.expectEqual(null, c.last_offset);
 
