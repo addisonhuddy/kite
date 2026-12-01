@@ -2414,13 +2414,13 @@ test "offset reset evicts the ListOffsets socket after timeout or EOF and reconn
         }
 
         var cursor: Cursor = .{ .pidx = 0, .leader = broker, .offset = 0 };
-        try std.testing.expectError(error.RetryFetch, resetOffset(&c, arena.allocator(), opts, &cursor));
+        try std.testing.expectError(error.RetryFetch, resetOffset(&c, arena.allocator(), opts, &cursor, opts.start));
         try std.testing.expect(!c.conns.contains(key));
         try std.testing.expectEqual(@as(i64, 0), cursor.offset);
 
         var retry = try io.concurrent(MockBroker.serveRetry, .{&server});
         defer retry.cancel(io) catch {};
-        try resetOffset(&c, arena.allocator(), opts, &cursor);
+        try resetOffset(&c, arena.allocator(), opts, &cursor, opts.start);
         try retry.await(io);
         try std.testing.expectEqual(@as(i64, reset_offset), cursor.offset);
     }
