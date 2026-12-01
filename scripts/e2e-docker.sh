@@ -46,6 +46,7 @@ docker run -d --rm --name "$NAME" -p 127.0.0.1:9092:9092 -p 127.0.0.1:19092:1909
     -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093,OBSERVER://:19092 \
     -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092,OBSERVER://localhost:19092 \
     -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,OBSERVER:SASL_PLAINTEXT \
+    -e KAFKA_CONNECTIONS_MAX_REAUTH_MS=5000 \
     -e KAFKA_SASL_ENABLED_MECHANISMS=PLAIN \
     -e 'KAFKA_LISTENER_NAME_OBSERVER_PLAIN_SASL_JAAS_CONFIG=org.apache.kafka.common.security.plain.PlainLoginModule required user_kite_observer="kite-e2e";' \
     -e KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
@@ -74,6 +75,26 @@ docker exec "$NAME" /opt/kafka/bin/kafka-topics.sh \
 
 export BOOTSTRAP_SERVERS=127.0.0.1:9092
 [ -x zig-out/bin/kite ] || zig build
+
+SASL_TOPIC="kite-sasl-$(date +%s)-$RANDOM"
+printf 'before\n' | zig-out/bin/kite produce "$SASL_TOPIC"
+(
+    sleep 7
+    printf 'after\n' | zig-out/bin/kite produce "$SASL_TOPIC"
+) &
+sasl_writer=$!
+KITE_DEBUG=1 SECURITY_PROTOCOL=SASL_PLAINTEXT SASL_MECHANISM=PLAIN \
+    SASL_USERNAME=kite_observer SASL_PASSWORD=kite-e2e \
+    timeout 20s zig-out/bin/kite consume --bootstrap 127.0.0.1:19092 \
+    --follow -B -n 2 --format value "$SASL_TOPIC" >"$TMP/sasl.out" 2>"$TMP/sasl.log" \
+    || { cat "$TMP/sasl.log" >&2; fail "SASL follow failed"; }
+wait "$sasl_writer"
+cmp "$TMP/sasl.out" <(printf 'before\nafter\n') || fail "SASL follow lost records"
+awk '/^send [0-9]+B: 00110001/ { handshake++ }
+     /^send [0-9]+B: 00120003/ { versions++ }
+     END { exit !(versions > 0 && handshake > versions) }' "$TMP/sasl.log" \
+    || fail "SASL did not reauthenticate on a live socket"
+echo "PASS SASL follow reauthenticates without reconnecting"
 
 echo "== smoke.sh =="
 scripts/smoke.sh "$TOPIC"

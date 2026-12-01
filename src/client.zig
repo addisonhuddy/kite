@@ -361,7 +361,7 @@ pub const Client = struct {
     }
 
     /// Establish the control connection: try each bootstrap server until one
-    /// fully connects (TCP + TLS + SASL + ApiVersions).
+    /// fully connects (TCP + TLS + ApiVersions + SASL).
     pub fn bootstrap(c: *Client) !void {
         var first_err_ctx: [512]u8 = undefined;
         var have_err = false;
@@ -390,18 +390,30 @@ pub const Client = struct {
         return error.AllBootstrapFailed;
     }
 
-    /// TLS + SASL auth + ApiVersions on a fresh connection.
+    /// Negotiate APIs before SASL on every fresh connection.
     fn postConnect(c: *Client, conn: *Conn) !void {
-        if (c.cfg.needsSasl()) try c.saslAuth(conn);
-        try c.apiVersions(conn);
+        var ranges = try c.apiVersions(conn);
+        defer ranges.deinit(c.alloc);
+        if (c.cfg.needsSasl()) {
+            const auth = preferredVersion(ranges.get(protocol.api_key.sasl_authenticate), 1, protocol.version.sasl_authenticate);
+            const handshake = ranges.get(protocol.api_key.sasl_handshake);
+            if (auth != null and preferredVersion(handshake, 1, protocol.version.sasl_handshake) != null) {
+                try c.saslAuth(conn, 1, auth);
+            } else if (preferredVersion(handshake, 0, 0) != null) {
+                try c.saslAuth(conn, 0, null);
+            } else {
+                c.setErr("broker does not support a compatible SASL handshake and token exchange", .{});
+                return error.SaslHandshakeFailed;
+            }
+        }
         for ([_][2]i16{
             .{ protocol.api_key.produce, protocol.version.produce },
             .{ protocol.api_key.metadata, protocol.version.metadata },
             .{ protocol.api_key.fetch, protocol.version.fetch },
             .{ protocol.api_key.list_offsets, protocol.version.list_offsets },
         }) |kv| {
-            if (!c.checkVersion(kv[0], kv[1])) {
-                const r = c.api_ranges.get(kv[0]);
+            const r = ranges.get(kv[0]);
+            if (preferredVersion(r, kv[1], kv[1]) == null) {
                 c.setErr(
                     "broker does not support api_key {d} v{d} (range {d}..{d}) — Kafka 4.0+ required",
                     .{ kv[0], kv[1], if (r) |x| x.min else -1, if (r) |x| x.max else -1 },
@@ -409,6 +421,7 @@ pub const Client = struct {
                 return error.MalformedResponse;
             }
         }
+        std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
     }
 
     const Resp = transport.Response;
@@ -433,6 +446,19 @@ pub const Client = struct {
         ctx: anytype,
         comptime body_fn: fn (*Encoder, @TypeOf(ctx)) protocol.ProtoError!void,
     ) !Resp {
+        try c.renewSasl(conn);
+        return c.sendRequestWire(alloc, conn, key, ver, ctx, body_fn);
+    }
+
+    fn sendRequestWire(
+        c: *Client,
+        alloc: std.mem.Allocator,
+        conn: *Conn,
+        key: i16,
+        ver: i16,
+        ctx: anytype,
+        comptime body_fn: fn (*Encoder, @TypeOf(ctx)) protocol.ProtoError!void,
+    ) !Resp {
         const server_wait: u64 = switch (key) {
             protocol.api_key.create_topics, protocol.api_key.delete_topics, protocol.api_key.create_partitions => 30000,
             else => if (comptime @typeInfo(@TypeOf(ctx)) == .@"struct" and @hasField(@TypeOf(ctx), "max_wait_ms")) ctx.max_wait_ms else 0,
@@ -441,11 +467,9 @@ pub const Client = struct {
         transport.setTimeout(conn, timeout);
         var e = Encoder.init(alloc);
         defer e.deinit();
-        // ApiVersions and SaslHandshake are the non-/semi-flexible oddballs:
-        // ApiVersions answers header v0; SaslHandshake v1 is not flexible at
-        // all (header v1 request, header v0 response, legacy string types).
-        const flexible = key != protocol.api_key.sasl_handshake;
-        const resp_tags = key != protocol.api_key.api_versions and key != protocol.api_key.sasl_handshake;
+        const flexible = key != protocol.api_key.sasl_handshake and
+            !(key == protocol.api_key.sasl_authenticate and ver < 2);
+        const resp_tags = flexible and key != protocol.api_key.api_versions;
         try protocol.encodeRequest(&e, key, ver, flexible, "kite", ctx, body_fn);
         try transport.send(conn, e.written());
         const on_control = c.control != null and conn == c.control.?;
@@ -455,7 +479,8 @@ pub const Client = struct {
             c.control_busy = prev_control_busy;
         };
         const active_hook: ?transport.WaitHook =
-            if (c.wait_hook != null and key != protocol.api_key.consumer_group_heartbeat and key != protocol.api_key.find_coordinator and key != protocol.api_key.api_versions)
+            if (c.wait_hook != null and key != protocol.api_key.consumer_group_heartbeat and key != protocol.api_key.find_coordinator and
+            key != protocol.api_key.api_versions and key != protocol.api_key.sasl_handshake and key != protocol.api_key.sasl_authenticate)
                 c.wait_hook
             else
                 null;
@@ -485,7 +510,7 @@ pub const Client = struct {
 
     // -- ApiVersions ---------------------------------------------------------
 
-    fn apiVersions(c: *Client, conn: *Conn) !void {
+    fn apiVersions(c: *Client, conn: *Conn) !std.AutoHashMapUnmanaged(i16, ApiRange) {
         const Ctx = struct {};
         const body = struct {
             fn f(e: *Encoder, _: Ctx) protocol.ProtoError!void {
@@ -494,7 +519,7 @@ pub const Client = struct {
                 try e.tagBuffer();
             }
         }.f;
-        const resp = try c.sendRequest(conn, protocol.api_key.api_versions, protocol.version.api_versions, Ctx{}, body);
+        const resp = try c.sendRequestWire(c.alloc, conn, protocol.api_key.api_versions, protocol.version.api_versions, Ctx{}, body);
         defer c.alloc.free(resp.frame);
 
         var d = Decoder.init(resp.body);
@@ -504,32 +529,74 @@ pub const Client = struct {
             return error.MalformedResponse;
         }
         const n = try d.compactArrayLen();
+        if (n < 0) return error.MalformedResponse;
+        var ranges: std.AutoHashMapUnmanaged(i16, ApiRange) = .empty;
+        errdefer ranges.deinit(c.alloc);
         var i: i64 = 0;
         while (i < n) : (i += 1) {
             const k = try d.i16v();
             const mn = try d.i16v();
             const mx = try d.i16v();
             try d.tagBuffer();
-            try c.api_ranges.put(c.alloc, k, .{ .min = mn, .max = mx });
+            try ranges.put(c.alloc, k, .{ .min = mn, .max = mx });
         }
+        return ranges;
     }
 
     pub fn checkVersion(c: *Client, key: i16, want: i16) bool {
-        const r = c.api_ranges.get(key) orelse return false;
-        return want >= r.min and want <= r.max;
+        return preferredVersion(c.api_ranges.get(key), want, want) != null;
+    }
+
+    fn preferredVersion(range: ?ApiRange, min: i16, max: i16) ?i16 {
+        const r = range orelse return null;
+        const upper = @min(max, r.max);
+        return if (upper >= @max(min, r.min)) upper else null;
     }
 
     // -- SASL ----------------------------------------------------------------
 
-    fn saslAuth(c: *Client, conn: *Conn) !void {
+    fn saslRenewalDue(c: *Client, conn: *const Conn) bool {
+        const renewal = conn.sasl_renewal orelse return false;
+        return !conn.closed and std.Io.Timestamp.now(c.io, .awake).nanoseconds >= renewal.due.nanoseconds;
+    }
+
+    fn renewSasl(c: *Client, conn: *Conn) !void {
+        if (!c.saslRenewalDue(conn)) return;
+        errdefer conn.close();
+        if (conn.sasl_renewal.?.not_before) |not_before| {
+            if (c.group_deadline) |deadline| {
+                if (deadline.nanoseconds <= not_before.nanoseconds) return error.GroupDeadlineExceeded;
+            }
+            // Kafka accepts a renewal handshake even after session expiration.
+            try not_before.withClock(.awake).wait(c.io);
+        }
+        try c.saslAuth(conn, 1, conn.sasl_auth_version.?);
+    }
+
+    fn saslRenewalSchedule(handshake_received: std.Io.Timestamp, lifetime_ms: i64, reauthenticating: bool) ?Conn.SaslRenewal {
+        if (lifetime_ms <= 0) return null;
+        const half = @max(1, @divTrunc(lifetime_ms, 2));
+        const min_interval_ms = 1000;
+        if (!reauthenticating or half >= min_interval_ms) {
+            return .{ .due = handshake_received.addDuration(.fromMilliseconds(half)) };
+        }
+        // Measure from receipt of the handshake reply so the broker's one-second
+        // minimum between reauthentications has elapsed before the next handshake.
+        const earliest = handshake_received.addDuration(.fromMilliseconds(min_interval_ms));
+        const renew_by = lifetime_ms - @divTrunc(lifetime_ms, 10);
+        if (renew_by >= min_interval_ms) return .{ .due = earliest };
+        return .{ .due = handshake_received.addDuration(.fromMilliseconds(renew_by)), .not_before = earliest };
+    }
+
+    fn saslAuth(c: *Client, conn: *Conn, handshake_version: i16, auth_version: ?i16) !void {
         const mech = config.mechName(c.cfg.sasl_mechanism.?);
 
         const hs = struct {
             fn f(e: *Encoder, m: []const u8) protocol.ProtoError!void {
-                try e.string(m); // SaslHandshake v1 is not a flexible version
+                try e.string(m);
             }
         }.f;
-        const resp = try c.sendRequest(conn, protocol.api_key.sasl_handshake, protocol.version.sasl_handshake, mech, hs);
+        const resp = try c.sendRequestWire(c.alloc, conn, protocol.api_key.sasl_handshake, handshake_version, mech, hs);
         defer c.alloc.free(resp.frame);
         var d = Decoder.init(resp.body);
         const err_code = try d.i16v();
@@ -539,11 +606,14 @@ pub const Client = struct {
             return error.SaslHandshakeFailed;
         }
 
-        switch (c.cfg.sasl_mechanism.?) {
-            .plain => try c.saslPlain(conn),
-            .scram_sha_256 => try c.saslScram(conn, .sha256),
-            .scram_sha_512 => try c.saslScram(conn, .sha512),
-        }
+        const handshake_received = std.Io.Timestamp.now(c.io, .awake);
+        const lifetime_ms = switch (c.cfg.sasl_mechanism.?) {
+            .plain => try c.saslPlain(conn, auth_version),
+            .scram_sha_256 => try c.saslScram(conn, auth_version, .sha256),
+            .scram_sha_512 => try c.saslScram(conn, auth_version, .sha512),
+        };
+        conn.sasl_renewal = saslRenewalSchedule(handshake_received, lifetime_ms, conn.sasl_auth_version != null);
+        conn.sasl_auth_version = auth_version;
     }
 
     const SaslReply = struct {
@@ -551,46 +621,75 @@ pub const Client = struct {
         auth_bytes: []const u8,
         err_code: i16,
         err_msg: ?[]const u8,
+        lifetime_ms: i64 = 0,
     };
 
     /// One SaslAuthenticate round. Caller frees `reply.frame` after consuming
     /// auth_bytes / err_msg (both slice into it).
-    fn saslToken(c: *Client, conn: *Conn, token: []const u8) !SaslReply {
+    fn saslToken(c: *Client, conn: *Conn, auth_version: ?i16, token: []const u8) !SaslReply {
+        const ver = auth_version orelse {
+            try transport.sendSaslToken(conn, token);
+            const frame = try transport.recvSaslToken(conn, c.alloc);
+            return .{ .frame = frame, .auth_bytes = frame, .err_code = 0, .err_msg = null };
+        };
+        const Token = struct { ver: i16, bytes: []const u8 };
         const body = struct {
-            fn f(e: *Encoder, t: []const u8) protocol.ProtoError!void {
-                try e.compactBytes(t);
-                try e.tagBuffer();
+            fn f(e: *Encoder, t: Token) protocol.ProtoError!void {
+                if (t.ver >= 2) {
+                    try e.compactBytes(t.bytes);
+                    try e.tagBuffer();
+                } else {
+                    try e.i32v(std.math.cast(i32, t.bytes.len) orelse return error.Overflow);
+                    try e.raw(t.bytes);
+                }
             }
         }.f;
-        const resp = try c.sendRequest(conn, protocol.api_key.sasl_authenticate, protocol.version.sasl_authenticate, token, body);
+        const resp = try c.sendRequestWire(c.alloc, conn, protocol.api_key.sasl_authenticate, ver, Token{ .ver = ver, .bytes = token }, body);
+        errdefer c.alloc.free(resp.frame);
         var d = Decoder.init(resp.body);
         const code = try d.i16v();
-        const msg = try d.compactString();
-        const auth_bytes = try d.compactBytes();
-        return .{ .frame = resp.frame, .auth_bytes = auth_bytes orelse "", .err_code = code, .err_msg = msg };
+        const msg = if (ver >= 2) try d.compactString() else blk: {
+            const n = try d.i16v();
+            if (n == -1) break :blk null;
+            if (n < 0) return error.MalformedResponse;
+            const start = d.pos;
+            try d.skip(@intCast(n));
+            break :blk d.data[start..d.pos];
+        };
+        const auth_bytes = if (ver >= 2) (try d.compactBytes()) orelse "" else blk: {
+            const n = try d.i32v();
+            if (n < 0) return error.MalformedResponse;
+            const start = d.pos;
+            try d.skip(@intCast(n));
+            break :blk d.data[start..d.pos];
+        };
+        const lifetime_ms = try d.i64v();
+        if (ver >= 2) try d.tagBuffer();
+        return .{ .frame = resp.frame, .auth_bytes = auth_bytes, .err_code = code, .err_msg = msg, .lifetime_ms = lifetime_ms };
     }
 
-    fn saslPlain(c: *Client, conn: *Conn) !void {
+    fn saslPlain(c: *Client, conn: *Conn, auth_version: ?i16) !i64 {
         const user = c.cfg.sasl_username.?;
         const pass = c.cfg.sasl_password.?;
         const token = try std.fmt.allocPrint(c.alloc, "\x00{s}\x00{s}", .{ user, pass });
         defer c.alloc.free(token);
-        const r = try c.saslToken(conn, token);
+        const r = try c.saslToken(conn, auth_version, token);
         defer c.alloc.free(r.frame);
         if (r.err_code != 0) {
             c.setErr("SASL PLAIN auth failed: {s}", .{r.err_msg orelse protocol.ErrorCode.name(@enumFromInt(r.err_code))});
             return error.SaslAuthFailed;
         }
+        return r.lifetime_ms;
     }
 
-    fn saslScram(c: *Client, conn: *Conn, comptime sha: scram.Sha) !void {
+    fn saslScram(c: *Client, conn: *Conn, auth_version: ?i16, comptime sha: scram.Sha) !i64 {
         const S = scram.Scram(sha);
         const first = try S.clientFirst(c.io, c.alloc, c.cfg.sasl_username.?);
         defer c.alloc.free(first.msg);
         defer c.alloc.free(first.state.client_first_bare);
         var st = first.state;
 
-        const r = try c.saslToken(conn, first.msg);
+        const r = try c.saslToken(conn, auth_version, first.msg);
         defer c.alloc.free(r.frame);
         if (r.err_code != 0) {
             c.setErr("SCRAM client-first rejected: {s}", .{r.err_msg orelse ""});
@@ -603,7 +702,7 @@ pub const Client = struct {
         };
         defer c.alloc.free(final_msg);
 
-        const r2 = try c.saslToken(conn, final_msg);
+        const r2 = try c.saslToken(conn, auth_version, final_msg);
         defer c.alloc.free(r2.frame);
         if (r2.err_code != 0) {
             c.setErr("SCRAM client-final rejected: {s}", .{r2.err_msg orelse ""});
@@ -613,6 +712,7 @@ pub const Client = struct {
             c.setErr("SCRAM server signature verification failed", .{});
             return error.SaslAuthFailed;
         };
+        return r2.lifetime_ms;
     }
 
     // -- Metadata ------------------------------------------------------------
@@ -890,6 +990,10 @@ pub const Client = struct {
         defer c.group_deadline = prev_deadline;
         const node = try c.findCoordinator(req.group);
         const conn = c.connFor(node, connKey(node, 0xFFFF_FFFD)) catch |err| {
+            c.invalidateCoordinatorEndpoint(node, 0xFFFF_FFFD);
+            return err;
+        };
+        c.renewSasl(conn) catch |err| {
             c.invalidateCoordinatorEndpoint(node, 0xFFFF_FFFD);
             return err;
         };
@@ -2130,6 +2234,13 @@ pub const Client = struct {
         }
         for (parts, 0..) |pi, i| {
             const pidx: i32 = @intCast(pi);
+            // The SASL exchange must not read outstanding Produce responses.
+            if (c.inflight.get(pidx)) |inf| {
+                if (c.conns.get(inf.key)) |conn| {
+                    if (c.saslRenewalDue(conn))
+                        try c.produceDrainStop(topic, .{ .partition_inflight = .{ .pidx = pidx, .max = 0 } });
+                }
+            }
             // Drain before allocating a sequence and queuing another batch.
             if (c.producer_inited) {
                 const limit = c.produceInflightLimit(pidx);
@@ -2536,6 +2647,7 @@ pub const Client = struct {
         pidx: []const i32,
         batches: []const []const u8,
     ) !i32 {
+        if (c.inflight.get(pidx[0]).?.n == 1) try c.renewSasl(conn);
         transport.setTimeout(conn, produce_timeout_ms + 1000);
         c.produce_requests += 1;
         var parts: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -2727,6 +2839,198 @@ test "idempotent produce waits for the first ack before pipelining a partition" 
     try c.produceEnqueue("topic", &.{0}, records);
     try std.testing.expectEqual(2, c.outstanding.items.len);
     try std.testing.expectEqual(3, c.seqs.get(0).?.next);
+}
+
+test "SASL renewal respects the broker minimum even when sessions are short" {
+    const received: std.Io.Timestamp = .fromNanoseconds(300000000);
+    const initial = Client.saslRenewalSchedule(received, 1200, false).?;
+    try std.testing.expectEqual(@as(i64, 600), received.durationTo(initial.due).toMilliseconds());
+    try std.testing.expectEqual(null, initial.not_before);
+
+    const renewed = Client.saslRenewalSchedule(received, 1200, true).?;
+    try std.testing.expectEqual(@as(i64, 1000), received.durationTo(renewed.due).toMilliseconds());
+    try std.testing.expectEqual(null, renewed.not_before);
+
+    const short = Client.saslRenewalSchedule(received, 500, true).?;
+    try std.testing.expectEqual(@as(i64, 450), received.durationTo(short.due).toMilliseconds());
+    try std.testing.expectEqual(@as(i64, 1000), received.durationTo(short.not_before.?).toMilliseconds());
+
+    const long = Client.saslRenewalSchedule(received, 5000, true).?;
+    try std.testing.expectEqual(@as(i64, 2500), received.durationTo(long.due).toMilliseconds());
+    try std.testing.expectEqual(null, long.not_before);
+    try std.testing.expectEqual(null, Client.saslRenewalSchedule(received, 0, true));
+}
+
+test "ApiVersions negotiates SASL framing and expiring sessions reauthenticate on the same socket" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const keys = protocol.api_key;
+    const versions = protocol.version;
+    const plain_token = "\x00user\x00password";
+    const Case = struct { handshake: i16, auth: ?i16, lifetime_ms: i64 };
+    const Broker = struct {
+        fn write(w: *std.Io.Writer, body: []const u8) !void {
+            var length: [4]u8 = undefined;
+            std.mem.writeInt(u32, &length, @intCast(body.len), .big);
+            try w.writeAll(&length);
+            try w.writeAll(body);
+            try w.flush();
+        }
+
+        fn read(r: *std.Io.Reader, buf: []u8) !Decoder {
+            const n = std.mem.readInt(u32, try r.takeArray(4), .big);
+            if (n > buf.len) return error.ResponseTooLarge;
+            try r.readSliceAll(buf[0..n]);
+            return Decoder.init(buf[0..n]);
+        }
+
+        fn header(d: *Decoder, key: i16, ver: i16, corr: i32, flexible: bool) !void {
+            try std.testing.expectEqual(key, try d.i16v());
+            try std.testing.expectEqual(ver, try d.i16v());
+            try std.testing.expectEqual(corr, try d.i32v());
+            const client_id_len = try d.i16v();
+            try std.testing.expectEqual(@as(i16, 4), client_id_len);
+            try d.skip(4);
+            if (flexible) try d.tagBuffer();
+        }
+
+        fn replyAuth(w: *std.Io.Writer, e: *Encoder, ca: Case, corr: *i32) !void {
+            e.reset();
+            corr.* += 1;
+            try e.i32v(corr.*);
+            try e.i16v(0);
+            try e.i32v(1);
+            try e.string("PLAIN");
+            try write(w, e.written());
+
+            e.reset();
+            if (ca.auth) |ver| {
+                corr.* += 1;
+                try e.i32v(corr.*);
+                if (ver == 2) try e.tagBuffer();
+                try e.i16v(0);
+                if (ver == 2) {
+                    try e.compactString(null);
+                    try e.compactBytes("");
+                } else {
+                    try e.nullableString(null);
+                    try e.i32v(0);
+                }
+                try e.i64v(ca.lifetime_ms);
+                if (ver == 2) try e.tagBuffer();
+            }
+            try write(w, e.written());
+        }
+
+        fn expectAuth(r: *std.Io.Reader, buf: []u8, ca: Case, corr: *i32) !void {
+            var d = try read(r, buf);
+            corr.* += 1;
+            try header(&d, keys.sasl_handshake, ca.handshake, corr.*, false);
+            try std.testing.expectEqualStrings("\x00\x05PLAIN", d.data[d.pos..]);
+            d = try read(r, buf);
+            if (ca.auth) |ver| {
+                corr.* += 1;
+                try header(&d, keys.sasl_authenticate, ver, corr.*, ver == 2);
+                if (ver == 2) {
+                    try std.testing.expectEqualStrings(plain_token, (try d.compactBytes()).?);
+                    try d.tagBuffer();
+                    try std.testing.expectEqual(d.data.len, d.pos);
+                } else {
+                    try std.testing.expectEqual(@as(i32, plain_token.len), try d.i32v());
+                    try std.testing.expectEqualStrings(plain_token, d.data[d.pos..]);
+                }
+            } else {
+                try std.testing.expectEqualStrings(plain_token, d.data);
+            }
+        }
+    };
+
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{
+        .bootstrap_servers = &.{},
+        .security_protocol = .sasl_plaintext,
+        .sasl_mechanism = .plain,
+        .sasl_username = "user",
+        .sasl_password = "password",
+    };
+    var c = Client.init(alloc, io, &env, &cfg);
+    defer c.deinit();
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    for ([_]Case{
+        .{ .handshake = 1, .auth = 2, .lifetime_ms = 0 },
+        .{ .handshake = 1, .auth = 1, .lifetime_ms = 60000 },
+        .{ .handshake = 1, .auth = 2, .lifetime_ms = 60000 },
+        .{ .handshake = 0, .auth = null, .lifetime_ms = 0 },
+    }) |ca| {
+        const conn = try transport.connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), null, null);
+        defer alloc.destroy(conn);
+        defer conn.close();
+        const peer = try server.accept(io);
+        defer peer.close(io);
+        var writer_buf: [128]u8 = undefined;
+        var writer = peer.writer(io, &writer_buf);
+        var reader_buf: [128]u8 = undefined;
+        var reader = peer.reader(io, &reader_buf);
+        var frame_buf: [128]u8 = undefined;
+        var e = Encoder.init(alloc);
+        defer e.deinit();
+        const start_corr = protocol.lastCorrelationId();
+        var corr = start_corr + 1;
+        try e.i32v(corr);
+        try e.i16v(0);
+        try e.compactArrayLen(if (ca.auth == null) 5 else 6);
+        const ranges = [_][3]i16{
+            .{ keys.produce, 0, versions.produce },
+            .{ keys.metadata, 0, versions.metadata },
+            .{ keys.fetch, 0, versions.fetch },
+            .{ keys.list_offsets, 0, versions.list_offsets },
+            .{ keys.sasl_handshake, 0, ca.handshake },
+            .{ keys.sasl_authenticate, 0, ca.auth orelse 0 },
+        };
+        for (ranges[0..if (ca.auth == null) 5 else 6]) |range| {
+            for (range) |n| try e.i16v(n);
+            try e.tagBuffer();
+        }
+        try e.i32v(0);
+        try e.tagBuffer();
+        try Broker.write(&writer.interface, e.written());
+        try Broker.replyAuth(&writer.interface, &e, ca, &corr);
+
+        try c.postConnect(conn);
+        try std.testing.expectEqual(ca.auth, conn.sasl_auth_version);
+        try std.testing.expectEqual(ca.lifetime_ms != 0, conn.sasl_renewal != null);
+        try std.testing.expectEqual(ca.auth != null, c.checkVersion(keys.sasl_authenticate, 1));
+        corr = start_corr + 1;
+        var d = try Broker.read(&reader.interface, &frame_buf);
+        try Broker.header(&d, keys.api_versions, versions.api_versions, corr, true);
+        try Broker.expectAuth(&reader.interface, &frame_buf, ca, &corr);
+
+        if (ca.lifetime_ms != 0) {
+            conn.sasl_renewal.?.due = .zero;
+            try Broker.replyAuth(&writer.interface, &e, ca, &corr);
+        }
+        e.reset();
+        try e.i32v(corr + 1);
+        try e.tagBuffer();
+        try Broker.write(&writer.interface, e.written());
+        const emptyBody = struct {
+            fn f(out: *Encoder, _: void) protocol.ProtoError!void {
+                try out.tagBuffer();
+            }
+        }.f;
+        const resp = try c.sendRequest(conn, keys.metadata, versions.metadata, {}, emptyBody);
+        defer alloc.free(resp.frame);
+        if (ca.lifetime_ms != 0) {
+            try std.testing.expect(!c.saslRenewalDue(conn));
+            corr -= 2;
+            try Broker.expectAuth(&reader.interface, &frame_buf, ca, &corr);
+        }
+        d = try Broker.read(&reader.interface, &frame_buf);
+        try Broker.header(&d, keys.metadata, versions.metadata, corr + 1, true);
+    }
 }
 
 test "duplicate sequence retry acknowledges records and partitions once" {
