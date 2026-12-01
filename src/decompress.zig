@@ -91,7 +91,7 @@ fn decodeRawSnappy(alloc: std.mem.Allocator, input: []const u8, out: *std.ArrayL
             0 => {
                 var len: usize = (tag >> 2) + 1;
                 if (len >= 61) {
-                    const nbytes = len - 59;
+                    const nbytes = len - 60;
                     if (nbytes > 4 or input.len -| pos < nbytes) return error.InvalidSnappy;
                     len = 0;
                     for (0..nbytes) |j| len |= @as(usize, input[pos + j]) << @intCast(j * 8);
@@ -303,6 +303,42 @@ test "decompresses raw and xerial snappy" {
         "abcabcabcabcabcabcabcabcabcabcabcabc",
         multi_result,
     );
+}
+
+test "decompresses snappy literals with extended lengths" {
+    const a = std.testing.allocator;
+    var payload: [300]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @intCast('!' + i % 90);
+    for ([_]usize{ 60, 61, 74, 256, 257, 300 }) |n| {
+        var buf: [3 + 3 + payload.len]u8 = undefined;
+        var w: usize = 0;
+        var v = n;
+        while (v >= 0x80) : (v >>= 7) {
+            buf[w] = @intCast((v & 0x7f) | 0x80);
+            w += 1;
+        }
+        buf[w] = @intCast(v);
+        w += 1;
+        const m = n - 1;
+        if (m < 60) {
+            buf[w] = @intCast(m << 2);
+            w += 1;
+        } else if (m < 256) {
+            buf[w] = 60 << 2;
+            buf[w + 1] = @intCast(m);
+            w += 2;
+        } else {
+            buf[w] = 61 << 2;
+            buf[w + 1] = @intCast(m & 0xff);
+            buf[w + 2] = @intCast(m >> 8);
+            w += 3;
+        }
+        @memcpy(buf[w .. w + n], payload[0..n]);
+        w += n;
+        const result = try decompress(a, 2, buf[0..w]);
+        defer a.free(result);
+        try std.testing.expectEqualSlices(u8, payload[0..n], result);
+    }
 }
 
 test "decompresses lz4 frame" {
