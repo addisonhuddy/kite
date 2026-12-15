@@ -132,7 +132,7 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     var last_metadata_refresh = last_record;
     var retry: client.Retry = .{};
     var fetch_round: usize = 0;
-    while (true) {
+    fetch_loop: while (true) {
         if (opts.stop) |flag| if (flag.load(.acquire)) break;
         if (opts.max_records) |max| if (count >= max) break;
         if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;
@@ -184,7 +184,20 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             }
             var leader_progress = false;
             fetchLeaderLegacy(c, round_alloc, fetch_opts, parts.items, out, &scratch, &count, &leader_progress) catch |err| switch (err) {
-                error.FetchIdleExpired => {
+                error.FetchIdleExpired, error.FetchTimedOut => {
+                    // A silent broker may have lost leadership during the
+                    // request. Check the new route once without long-polling.
+                    if (err == error.FetchTimedOut and failed_leader == null) {
+                        const old_leader = cursor.leader;
+                        refreshLeaders(c, opts.topic, cursors.items);
+                        for (parts.items) |part| {
+                            if (part.cursor.leader >= 0 and part.cursor.leader != old_leader) {
+                                try out.flush();
+                                retry.started = .now(c.io, .awake);
+                                continue :fetch_loop;
+                            }
+                        }
+                    }
                     idle_reached = true;
                     break :broker_loop;
                 },
@@ -2076,10 +2089,13 @@ fn fetchLeader(
     const saved_deadline = c.group_deadline;
     if (opts.fetch_idle_deadline) |deadline| c.group_deadline = deadline;
     defer c.group_deadline = saved_deadline;
+    if (opts.fetch_idle_deadline != null) {
+        _ = c.groupRemainingMs() catch return error.FetchIdleExpired;
+    }
     const conn = c.connFor(leader, client.Client.connKey(leader, 0)) catch {
         c.dropNode(leader);
         if (opts.fetch_idle_deadline != null) {
-            _ = c.groupRemainingMs() catch return error.FetchIdleExpired;
+            _ = c.groupRemainingMs() catch return error.FetchTimedOut;
         }
         return outcomes;
     };
@@ -2128,7 +2144,8 @@ fn fetchLeader(
         }
         c.dropNode(leader);
         if (opts.fetch_idle_deadline != null) {
-            _ = c.groupRemainingMs() catch return error.FetchIdleExpired;
+            if (err == error.GroupDeadlineExceeded) return error.FetchIdleExpired;
+            _ = c.groupRemainingMs() catch return error.FetchTimedOut;
         }
         switch (err) {
             error.ResponseTooLarge => {
