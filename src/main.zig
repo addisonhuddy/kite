@@ -1649,12 +1649,12 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
             if (topic.partitions) |n| {
                 if (nconfigs > 0) {
                     cli.alterTopicConfigs(name, topic.set, topic.unset, true) catch |err| updateErr(&cli, alloc, name, err);
-                    cli.refreshMetadata(name) catch |err| updateErr(&cli, alloc, name, err);
                 }
-                if (nconfigs == 0 or cli.partitionCount() != n) {
-                    cli.createPartitions(name, n) catch |err| updateErr(&cli, alloc, name, err);
-                    grew = true;
-                }
+                grew = true;
+                cli.createPartitions(name, n) catch |err| {
+                    if (nconfigs == 0 or err != error.PartitionsUnchanged) updateErr(&cli, alloc, name, err);
+                    grew = false;
+                };
                 if (!quiet) done("topic '{s}' now has {d} partition(s)", .{ name, n });
             }
             if (nconfigs > 0) {
