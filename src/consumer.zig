@@ -915,8 +915,17 @@ const GroupSession = struct {
         if (s.epoch <= 0) return;
         const saved_err = s.c.err_ctx;
         defer s.c.err_ctx = saved_err;
-        if (s.recoveryDeadline() != null) {
+        if (s.recoveryDeadline()) |deadline| {
             s.beginRound();
+            if (s.idleExpired(s.attempt_started)) {
+                // Idle can expire while Kafka is still resolving an offset commit.
+                // Allow a short leave so a new member can take over immediately.
+                for (s.owned.items) |cursor| {
+                    if (cursor.awaiting_position and !cursor.offsets_fetched) break;
+                } else return;
+                s.c.group_deadline = s.attempt_started.addDuration(.fromMilliseconds(group_rpc_min_timeout_ms));
+                s.capDeadline(deadline);
+            }
             if (s.c.groupRemainingMs()) |_| {} else |_| return;
         } else s.beginAttempt();
         var arena = std.heap.ArenaAllocator.init(s.c.alloc);
