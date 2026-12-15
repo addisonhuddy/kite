@@ -73,6 +73,11 @@ stderr. `-B` reads existing records; `-n 1` caps the record count and
 | `kite cluster [list\|set\|init]` | Select or save named clusters. |
 | `kite update [VERSION]` | Update the installed binary. |
 
+Use `kite group list --format tsv` for headerless output on terminals.
+Listings report stdout failures. Combined topic updates validate configuration
+before growing partitions. If growth succeeds and applying settings fails,
+retry the settings alone or repeat the same combined command.
+
 When a transaction is updating a group's offsets, `kite consume -g GROUP` waits
 for the transaction to commit or abort before resuming those partitions.
 It can still read from partitions with stable offsets.

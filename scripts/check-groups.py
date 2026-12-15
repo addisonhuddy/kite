@@ -315,6 +315,11 @@ try:
     aligned_table(description_table, ["GROUP", "TOPIC", "PARTITION", "COMMITTED", "END", "LAG", "MEMBER_ID", "CLIENT_ID"])
     listing_table = terminal("group", "list")
     aligned_table(listing_table, ["GROUP", "STATE"])
+    for args in [("group", "list"), ("group", "describe", "kite-resume")]:
+        assert terminal(*args, "--format", "tsv") == run(*args)
+        with open("/dev/full", "wb") as full:
+            failed = subprocess.run([kite, *args, "--json"], stdout=full, stderr=subprocess.PIPE, timeout=30)
+            assert failed.returncode == 1 and b"cannot write stdout" in failed.stderr, failed
     (root / "group-describe-terminal.txt").write_text(description_table)
     (root / "group-list-terminal.txt").write_text(listing_table)
     assert run("group", "describe", "kite-resume").splitlines() == [f"kite-resume\t{topic}\t0\t10\t13\t3\t-\t-"]

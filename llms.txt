@@ -59,6 +59,7 @@ kite topic [list]                 one topic name per line, sorted (aligned table
 kite topic list --json            {"name","partitions","replication_factor","internal"} per line
 kite topic create [-p N] [-r N] [-s KEY=VALUE]... [--if-not-exists] TOPIC
 kite topic update [-p N] [--set KEY=VALUE]... [--unset KEY]... TOPIC   (partitions can only grow)
+Combined updates validate settings first and skip growth if N is already satisfied. Retry settings alone after partial success.
 kite topic delete [-y] [--if-exists] TOPIC...   -y required when stderr is not a terminal
 
 ## Consume
@@ -78,6 +79,8 @@ Default isolation since v0.5.0, also with -g: read committed (stop at the last s
 An open transaction can hold records behind the last stable offset even with -B: consume may exit 0 with no records and an (idle timeout) summary (suppressed by -q). Use --follow instead of --idle to keep waiting for the transaction to resolve.
 
 ## Contract
+
+Group list and describe honor --format tsv on terminals. Listing commands fail on stdout errors such as a full disk.
 
 stdout: data only. stderr: diagnostics and end-of-run summary.
 Exit 0 success; 1 on errors; 130 on interrupted consume or transactional produce. Usage errors include a help hint.

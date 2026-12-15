@@ -86,6 +86,7 @@ pub const group_help =
     "  kite group list [--all]       List consumer groups on every broker.\n" ++
     "  kite group describe GROUP     Show committed offsets, end offsets, lag, and members.\n\n" ++
     "  --json                        One JSON object per group or partition.\n" ++
+    "  --format tsv                  Headerless TSV, including on terminals.\n" ++
     "  -a, --all                     Include classic groups (list only).\n" ++
     "  -b, --bootstrap HOST:PORT     Bootstrap broker(s).\n" ++
     "  --config PATH                 Kafka properties file.\n" ++

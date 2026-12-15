@@ -26,3 +26,8 @@ Run `kite consume -v -g orders-worker orders` to resume processing. If you see
 `waiting for stable offsets`, a transaction is updating the group's position.
 Run `kite group describe orders-worker` in another terminal to inspect the
 last committed offsets while the transaction resolves.
+
+Use `kite group describe orders-worker --format tsv` for headerless rows.
+To grow a topic and change retention, run
+`kite topic update -p 6 --set retention.ms=3600000 orders`. Repeating the
+command with six existing partitions applies the settings again.
