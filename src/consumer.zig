@@ -240,7 +240,7 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                 const started = retry.started orelse std.Io.Timestamp.now(c.io, .awake);
                 if (started.durationTo(deadline).toMilliseconds() < 30000) c.group_deadline = deadline;
             }
-            if (idle_reached and retry.started == null) {
+            if (opts.idle_ms != null and retry.started == null) {
                 // With short idle windows the initial backoff alone can use
                 // the entire recovery allowance.
                 retry.started = .now(c.io, .awake);

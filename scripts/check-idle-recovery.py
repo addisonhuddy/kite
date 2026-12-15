@@ -82,7 +82,8 @@ class Handler(socketserver.StreamRequestHandler):
                 elif node == 1:
                     parts = [fetch_part(0, error=6)]  # NOT_LEADER_OR_FOLLOWER
                 elif metadata_count == 1:
-                    time.sleep(0.75)  # The healthy partition is empty past --idle.
+                    if scenario != "short":
+                        time.sleep(0.75)  # The healthy partition is empty past --idle.
                     parts = [fetch_part(1)]
                 else:
                     # The queued record was already available on the new leader.
@@ -104,6 +105,7 @@ for i, server in enumerate(servers, 1):
 
 for scenario, sequence in (
     ("election", [1, 2, 2]),
+    ("short", [1, 2, 2]),
     ("queued", [1, 2]),
     ("timeout", [1, 2]),
     ("silent-metadata", [1]),
@@ -111,8 +113,9 @@ for scenario, sequence in (
 ):
     requests.clear()
     metadata_count = 0
+    idle = "50ms" if scenario == "short" else "500ms"
     result = subprocess.run(
-        [sys.argv[1], "consume", "-v", "--offset", "0", "--idle", "500ms", "-n", "1", "--json", "example"],
+        [sys.argv[1], "consume", "-v", "--offset", "0", "--idle", idle, "-n", "1", "--json", "example"],
         env={**os.environ, "BOOTSTRAP_SERVERS": f"127.0.0.1:{ports[1]}"},
         capture_output=True, text=True, timeout=2,
     )
