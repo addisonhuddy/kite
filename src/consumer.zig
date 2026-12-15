@@ -844,6 +844,8 @@ const GroupSession = struct {
                 .member_id = &s.member,
                 .member_epoch = s.epoch,
                 .topics = &.{.{ .name = s.opts.topic, .partitions = added.items }},
+                // A pending transactional commit can change where we resume, regardless of record isolation.
+                .require_stable = true,
             });
             for (s.owned.items) |*cursor| {
                 if (!cursor.awaiting_position or cursor.offsets_fetched) continue;

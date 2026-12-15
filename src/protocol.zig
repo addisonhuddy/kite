@@ -498,8 +498,14 @@ test "group requests golden bytes" {
     try offsetFetchRequest(&e, .{ .group = "g" });
     try std.testing.expectEqualStrings("\x02\x02g\x00\xff\xff\xff\xff\x00\x00\x00\x00", e.written());
     e.reset();
-    try offsetFetchRequest(&e, .{ .group = "g", .member_id = "m", .member_epoch = 2, .topics = &.{.{ .name = "t", .partitions = &.{0} }} });
-    try std.testing.expectEqualStrings("\x02\x02g\x02m\x00\x00\x00\x02\x02\x02t\x02\x00\x00\x00\x00\x00\x00\x00\x00", e.written());
+    try offsetFetchRequest(&e, .{
+        .group = "g",
+        .member_id = "m",
+        .member_epoch = 2,
+        .topics = &.{.{ .name = "t", .partitions = &.{0} }},
+        .require_stable = true,
+    });
+    try std.testing.expectEqualStrings("\x02\x02g\x02m\x00\x00\x00\x02\x02\x02t\x02\x00\x00\x00\x00\x00\x00\x01\x00", e.written());
     e.reset();
     try offsetCommitRequest(&e, .{ .group = "g", .topics = &.{} });
     try std.testing.expectEqualStrings("\x02g\xff\xff\xff\xff\x01\x00\x01\x00", e.written());
@@ -967,6 +973,7 @@ pub const OffsetFetch = struct {
     member_id: ?[]const u8 = null,
     member_epoch: i32 = -1,
     topics: ?[]const GroupTopic = null,
+    require_stable: bool = false,
 };
 
 pub fn offsetFetchRequest(e: *Encoder, req: OffsetFetch) ProtoError!void {
@@ -984,7 +991,7 @@ pub fn offsetFetchRequest(e: *Encoder, req: OffsetFetch) ProtoError!void {
         }
     } else try e.uvarint(0);
     try e.tagBuffer();
-    try e.boolean(false);
+    try e.boolean(req.require_stable);
     try e.tagBuffer();
 }
 

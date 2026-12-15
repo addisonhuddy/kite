@@ -103,6 +103,81 @@ def stop(item):
     assert item[0].wait(timeout=40) == 130, item[2].read_text()
 
 
+def prepare_transaction_fixture():
+    docker = ["docker", "exec", "kite-e2e-kafka"]
+    jar_path = subprocess.check_output(
+        [*docker, "sh", "-c", "echo /opt/kafka/libs/kafka-clients-*.jar"], text=True
+    ).strip()
+    jar = root / Path(jar_path).name
+    subprocess.run(["docker", "cp", f"kite-e2e-kafka:{jar_path}", jar], check=True)
+    source = Path(__file__).with_name("TransactionFixture.java")
+    subprocess.run(["javac", "--release", "17", "-cp", jar, "-d", root, source], check=True)
+    jar.unlink()
+    subprocess.run(["docker", "cp", root / "TransactionFixture.class", "kite-e2e-kafka:/tmp/"], check=True)
+
+
+def start_transaction(*args):
+    fixture_log = root / "transactions.out"
+    fixture_errors = root / "transactions.err"
+    with fixture_log.open("w") as out, fixture_errors.open("w") as errors:
+        fixture = subprocess.Popen(
+            ["docker", "exec", "-i", "kite-e2e-kafka", "java",
+             "-cp", "/tmp:/opt/kafka/libs/*", "TransactionFixture", *args],
+            stdin=subprocess.PIPE, stdout=out, stderr=errors, text=True
+        )
+
+    def ready():
+        assert fixture.poll() is None, fixture_errors.read_text()
+        return "READY" in fixture_log.read_text()
+
+    try:
+        wait_for(ready, "open transaction")
+    except BaseException:
+        fixture.kill()
+        fixture.wait()
+        raise
+    return fixture, fixture_errors
+
+
+def check_transactional_offsets():
+    for outcome, expected in [("commit", 3), ("abort", 1)]:
+        topic = f"kite-pending-{outcome}"
+        group = f"{topic}-group"
+        run("topic", "create", "-p", "1", topic)
+        produce(topic, 0, 4)
+        assert consume(group, topic, "-B", "-n", "1", "--idle", "10s")[0]["offset"] == 0
+        # The group has committed 1. Hold a transactional commit of 3 open during assignment.
+        fixture, fixture_errors = start_transaction(topic, group, outcome)
+        log = root / f"{topic}.err"
+        output = root / f"{topic}.jsonl"
+        consumer = None
+        try:
+            with log.open("w") as errors, output.open("w") as records:
+                consumer = subprocess.Popen(
+                    [kite, "consume", "-v", "-g", group, "-B", "-n", "1", "--json", topic],
+                    stdout=records, stderr=errors
+                )
+
+            def waiting():
+                assert consumer.poll() is None, log.read_text()
+                return "waiting for stable offsets" in log.read_text()
+
+            wait_for(waiting, "unstable group offset", seconds=15)
+            assert rows(run("group", "describe", group, "--json"))[0]["committed"] == 1
+            assert output.read_text() == "", output.read_text()
+            fixture.communicate("\n", timeout=30)
+            assert fixture.returncode == 0, fixture_errors.read_text()
+            assert consumer.wait(timeout=20) == 0, log.read_text()
+            assert [r["offset"] for r in rows(output.read_text())] == [expected], output.read_text()
+            assert rows(run("group", "describe", group, "--json"))[0]["committed"] == expected + 1
+        finally:
+            for process in (consumer, fixture):
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.wait()
+        print(f"PASS group resumes at offset {expected} after transactional offset {outcome}", flush=True)
+
+
 def check_transaction_isolation():
     topic = "kite-transaction-isolation"
     split_topic = "kite-transaction-split"
@@ -117,32 +192,10 @@ def check_transaction_isolation():
     assert (
         "offset 1 is out of range for partition 0: log start offset 0; high watermark 0; last stable offset 0"
     ) in empty_out_of_range.stderr, empty_out_of_range
-    docker = ["docker", "exec", "kite-e2e-kafka"]
-    jar_path = subprocess.check_output(
-        [*docker, "sh", "-c", "echo /opt/kafka/libs/kafka-clients-*.jar"], text=True
-    ).strip()
-    jar = root / Path(jar_path).name
-    subprocess.run(["docker", "cp", f"kite-e2e-kafka:{jar_path}", jar], check=True)
-    source = Path(__file__).with_name("TransactionFixture.java")
-    subprocess.run(["javac", "--release", "17", "-cp", jar, "-d", root, source], check=True)
-    jar.unlink()
-    subprocess.run(["docker", "cp", root / "TransactionFixture.class", "kite-e2e-kafka:/tmp/"], check=True)
-    fixture_log = root / "transactions.out"
-    fixture_errors = root / "transactions.err"
     latest_log = root / "transactions-latest.err"
-    with fixture_log.open("w") as out, fixture_errors.open("w") as errors:
-        fixture = subprocess.Popen(
-            ["docker", "exec", "-i", "kite-e2e-kafka", "java",
-             "-cp", "/tmp:/opt/kafka/libs/*", "TransactionFixture", topic, split_topic],
-            stdin=subprocess.PIPE, stdout=out, stderr=errors, text=True
-        )
+    fixture, fixture_errors = start_transaction(topic, split_topic)
     latest = None
     try:
-        def ready():
-            assert fixture.poll() is None, fixture_errors.read_text()
-            return "READY" in fixture_log.read_text()
-
-        wait_for(ready, "open transaction")
         committed = ["committed"]
         uncommitted = ["aborted-first", "committed", "aborted-last", "open", "after-open"]
         for flags, expected, end, boundary_suffix in [
@@ -306,6 +359,8 @@ try:
     assert description[0]["end"] > 20, description
     print("PASS groups transactional control markers commit fetch position and lag zero", flush=True)
 
+    prepare_transaction_fixture()
+    check_transactional_offsets()
     check_transaction_isolation()
 
     result = subprocess.run([

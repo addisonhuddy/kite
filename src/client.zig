@@ -1165,7 +1165,10 @@ pub const Client = struct {
                 c.invalidateCoordinatorEndpoint(res.node, 0xFFFF_FFFE);
                 if (try retry.pauseOrAbort(c)) continue;
             }
-            if (code == .unstable_offset_commit and try retry.pauseOrAbort(c)) continue;
+            if (code == .unstable_offset_commit) {
+                if (retry.started == null) c.vlog("group '{s}': waiting for stable offsets", .{req.group});
+                if (try retry.pauseOrAbort(c)) continue;
+            }
             _ = try c.groupRemainingMs();
             try c.groupResult(code);
             return result;
