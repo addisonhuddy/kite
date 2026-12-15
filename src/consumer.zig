@@ -984,6 +984,9 @@ const GroupSession = struct {
 };
 
 fn pendingCommit(cursor: Cursor) ?i64 {
+    // A failed or partial epoch lookup can leave several positions unchecked,
+    // including when a revoke or final commit runs during recovery.
+    if (cursor.validate_position) return null;
     return if (cursor.emitted >= 0 and cursor.emitted != cursor.committed) cursor.emitted else null;
 }
 
@@ -1011,6 +1014,9 @@ test "group assignment changes and commit watermarks" {
     try std.testing.expect(!assignmentChanged(&.{}, &.{}));
     try std.testing.expect(pendingCommit(owned[0]) == null);
     try std.testing.expectEqual(@as(?i64, 8), pendingCommit(owned[1]));
+    var unchecked = owned[1];
+    unchecked.validate_position = true;
+    try std.testing.expect(pendingCommit(unchecked) == null);
     try std.testing.expect(pendingCommit(.{ .pidx = 0, .leader = 1, .offset = 100 }) == null);
 }
 
@@ -2047,8 +2053,6 @@ fn validateEpochs(c: *client.Client, req: EpochRequest, body: []const u8) !void 
             return error.FetchFailed;
         }
         if (epoch < 0 or end < cursor.offset) {
-            // Never commit the invalid position during final group cleanup.
-            cursor.emitted = -1;
             c.setErr("partition {d}: cannot resume offset {d} from leader epoch {d}, broker returned epoch {d} ending at {d}. Check for log truncation and reset the group offset", .{ pidx, cursor.offset, cursor.position_epoch, epoch, end });
             return error.FetchFailed;
         }
@@ -2322,6 +2326,9 @@ fn decodeFetch(
             }
             if (part.cursor.offset > previous_offset) part.cursor.position_epoch = batch_epoch;
             if (opts.group != null) {
+                // A successful Fetch also completes the offset-only fallback
+                // for brokers without OffsetForLeaderEpoch support.
+                part.cursor.validate_position = false;
                 part.cursor.emitted = part.cursor.offset;
                 part.cursor.emitted_epoch = part.cursor.position_epoch;
             }
