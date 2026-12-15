@@ -286,6 +286,29 @@ expect_partial_produce_error csv $'k,v\na,1\nb,2\n"c,3\n' \
 expect_partial_produce_error tsv $'k\t1\nk\t2\nk\tbad\t3\nk\t4\n' \
     "kite: line 3: malformed header 'bad' (want 'name: value')" $'1\n2'
 
+python3 - <<'PY'
+import json
+import subprocess
+import uuid
+
+kite = "zig-out/bin/kite"
+topic = "kite-linger-" + uuid.uuid4().hex
+subprocess.run([kite, "topic", "create", "-p", "1", topic], check=True)
+with subprocess.Popen([kite, "produce", topic], stdin=subprocess.PIPE) as stream:
+    stream.stdin.write(b"first\nkey\tpart")
+    stream.stdin.flush()
+    first = subprocess.check_output([kite, "consume", "-B", "-n", "1", "--idle", "5s", topic], timeout=10)
+    assert first == b"first\n", first
+    subprocess.run([kite, "topic", "update", "-p", "3", topic], check=True)
+    stream.communicate(b"ial\n" + b"".join(f"k{i}\tvalue\n".encode() for i in range(50)), timeout=10)
+    assert stream.returncode == 0
+rows = subprocess.check_output([kite, "consume", "-B", "--json", "-n", "52", "--idle", "5s", topic], timeout=10)
+records = [json.loads(line) for line in rows.splitlines()]
+assert len(records) == 52 and records[1]["value"] == "partial", records
+assert {r["partition"] for r in records} == {0}
+print("PASS linger with partial stdin and fixed routing across partition growth")
+PY
+
 # Stopping bounds: `-n 1` on an empty topic bounds records, not time, so it
 # must still be running after 3s; `-n 1 --idle 500ms` must stop on its own.
 EMPTY_TOPIC="kite-empty-$(date +%s)-$RANDOM"

@@ -220,10 +220,12 @@ pub fn main(init: std.process.Init) !void {
     if (produce.txn) |txn_id| {
         installSignalHandlers();
         cli.initTransaction(txn_id) catch |err| produceFatal(&cli, err);
+        cli.produce_stop = &interrupted;
         active_txn = &cli;
     }
 
     const nparts = cli.partitionCount();
+    cli.routing_partitions = nparts;
     var pend = alloc.alloc(Pending, nparts) catch fatal("out of memory", .{});
     for (pend) |*p| p.* = .{};
     var batch_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -294,19 +296,14 @@ pub fn main(init: std.process.Init) !void {
             stats.maybeRender();
             t_drain += timer.lap();
         }
-        // Linger: with pending records and no stdin data within linger_ms,
-        // flush rather than block indefinitely on a slow producer. Skip the
-        // poll when a full line is already buffered — no read() can block.
-        const ready = if (csv_mode)
-            csv.rowReady(r)
-        else
-            std.mem.indexOfScalar(u8, r.buffered(), '\n') != null;
-        if (!ready and pending_bytes > 0) {
-            var fds = [_]std.posix.pollfd{.{ .fd = stdin_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            const nready = std.posix.poll(&fds, @intCast(@min(cfg.linger_ms, std.math.maxInt(i32)))) catch 1;
+        if (pending_bytes > 0) {
+            const ready = inputReady(io, stdin_fd, r, csv_mode, cfg.linger_ms) catch {
+                if (produce.txn != null and interrupted.load(.acquire)) abortInterrupted();
+                fatal("failed reading stdin", .{});
+            };
             if (produce.txn != null and interrupted.load(.acquire))
                 abortInterrupted();
-            if (nready == 0) {
+            if (!ready) {
                 flushAll(&cli, topic, pend, &batch_arena) catch |err| produceFatal(&cli, err);
                 pending_bytes = 0;
                 stats.maybeRender();
@@ -2152,6 +2149,31 @@ fn stripCr(s: []const u8) []const u8 {
     return if (s.len > 0 and s[s.len - 1] == '\r') s[0 .. s.len - 1] else s;
 }
 
+/// Read only into the reusable stdin buffer until a complete record is ready.
+/// A partial write must not restart the timer or pin the pending batch arena.
+fn inputReady(io: std.Io, fd: std.posix.fd_t, r: *std.Io.Reader, csv_mode: bool, linger_ms: u64) !bool {
+    if (recordReady(r, csv_mode)) return true;
+    const end = std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(@min(linger_ms, std.math.maxInt(i32))));
+    while (r.buffered().len < r.buffer.len) {
+        const left = std.Io.Timestamp.now(io, .awake).durationTo(end).nanoseconds;
+        if (left <= 0) return false;
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ms = std.math.divCeil(i96, left, std.time.ns_per_ms) catch unreachable;
+        if (try std.posix.poll(&fds, @intCast(ms)) == 0) return false;
+        r.fillMore() catch |err| switch (err) {
+            error.EndOfStream => return false,
+            error.ReadFailed => return err,
+        };
+        if (recordReady(r, csv_mode)) return true;
+    }
+    // Flush before spilling a long record into the arena.
+    return false;
+}
+
+fn recordReady(r: *std.Io.Reader, csv_mode: bool) bool {
+    return if (csv_mode) csv.rowReady(r) else std.mem.indexOfScalar(u8, r.buffered(), '\n') != null;
+}
+
 /// Stdin reader for transactional produce that polls before reading so
 /// SIGINT/SIGTERM wakes up even when a pipe stalls mid-line or mid-CSV row.
 const InterruptibleStdin = struct {
@@ -2238,6 +2260,7 @@ fn flushAll(c: *client.Client, topic: []const u8, pend: []Pending, arena: *std.h
 }
 
 fn produceFatal(c: *client.Client, err: anyerror) noreturn {
+    if (err == error.Interrupted and active_txn != null) abortInterrupted();
     switch (err) {
         error.ProduceFailed, error.MetadataFailed, error.AdminFailed => {
             const detail = c.errDetail();

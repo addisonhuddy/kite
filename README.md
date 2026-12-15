@@ -60,6 +60,10 @@ The last command prints `hello` to stdout. Diagnostics and summaries go to
 stderr. `-B` reads existing records; `-n 1` caps the record count and
 `--idle 3s` stops the read if no record arrives.
 
+Producers use the partition count at startup for the entire stream, including
+retries. After growing a topic, drain and restart all producers together.
+Changing the partition count can move a key and affect ordering.
+
 ![Demo: create a topic, produce, consume, list, and delete](examples/demo.gif)
 
 ## Commands

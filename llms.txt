@@ -52,6 +52,7 @@ kite produce [OPTIONS] [@CLUSTER] TOPIC   one stdin line = one record
 -H 'name: value'                header on every record (repeatable)
 --txn ID                        produce all of stdin atomically under transactional ID (commits on EOF, aborts on error or interrupt before commit; if interrupted after commit is sent, exits 130 reporting unknown outcome instead of aborting; requires enable.idempotence=true and broker transaction.partition.verification.enable=true, default in Kafka 3.6+)
 Produce is batched and idempotent by default. stdout is never written.
+Partial input cannot extend the linger wait for a complete record. Produce throttling is per broker. Routing uses the initial partition count until exit, including pending batches and retries. Drain and restart producers together after growth because keys may move.
 
 ## Topics
 

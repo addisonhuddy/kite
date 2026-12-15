@@ -116,6 +116,9 @@ pub const Client = struct {
     outstanding: std.ArrayListUnmanaged(Outstanding),
     /// Memory reserved by queued encoders and their per-request buffers.
     outstanding_bytes: usize,
+    produce_throttles: std.AutoHashMapUnmanaged(i32, std.Io.Timestamp) = .empty,
+    produce_stop: ?*const std.atomic.Value(bool) = null,
+    routing_partitions: ?usize = null,
     /// Idempotent produce state: issued by InitProducerId (-1 = none/off).
     producer_id: i64 = -1,
     producer_epoch: i16 = -1,
@@ -185,6 +188,7 @@ pub const Client = struct {
         }
         c.conns.deinit(c.alloc);
         c.inflight.deinit(c.alloc);
+        c.produce_throttles.deinit(c.alloc);
         c.alt.deinit(c.alloc);
         c.freeBrokers(&c.brokers);
         c.partitions.deinit(c.alloc);
@@ -769,6 +773,12 @@ pub const Client = struct {
         try d.tagBuffer();
         std.mem.swap(std.ArrayListUnmanaged(Partition), &c.partitions, &partitions);
         c.topic_id = topic_id;
+        if (c.routing_partitions) |count| {
+            if (c.partitionCount() > count) {
+                std.debug.print("kite: topic '{s}' grew to {d} partitions, keeping the original {d} for this stream. Restart producers together to use new partitions.\n", .{ topic, c.partitionCount(), count });
+                c.routing_partitions = null;
+            }
+        }
         c.vlog("metadata: topic '{s}' has {d} partition(s)", .{ topic, c.partitions.items.len });
     }
 
@@ -2252,6 +2262,8 @@ pub const Client = struct {
                 }
                 try c.produceDrainStop(topic, .{ .partition_inflight = .{ .pidx = pidx, .max = limit - 1 } });
             }
+            const leader = if (c.inflight.get(pidx)) |inf| inf.node else c.partitionLeader(pidx);
+            if (leader) |node| try c.waitForProduce(node, null);
             var o: Outstanding = .{
                 .ckey = 0,
                 .corr = -1,
@@ -2372,6 +2384,7 @@ pub const Client = struct {
                 var results: std.AutoHashMapUnmanaged(i32, ProduceResult) = .empty;
                 defer results.deinit(c.alloc);
                 if (c.produceRecv(c.conns.get(o.ckey).?, o.corr, &results, .{
+                    .node = @intCast(o.ckey >> 32),
                     .pidx = o.pidx[0],
                     .count = &o.counts[0],
                 })) |frame| {
@@ -2426,6 +2439,7 @@ pub const Client = struct {
                     try retry.append(c.alloc, pp.*);
                     continue;
                 }
+                if (c.partitionLeader(pp.pidx)) |node| try c.waitForProduce(node, budget.started);
                 const claim = c.claimConn(pp.pidx) catch {
                     try retry.append(c.alloc, pp.*);
                     continue;
@@ -2446,6 +2460,7 @@ pub const Client = struct {
                 var results: std.AutoHashMapUnmanaged(i32, ProduceResult) = .empty;
                 defer results.deinit(c.alloc);
                 const frame = c.produceRecv(conn, corr, &results, .{
+                    .node = claim.node,
                     .pidx = pp.pidx,
                     .count = &pp.count,
                 }) catch {
@@ -2693,7 +2708,26 @@ pub const Client = struct {
         return protocol.lastCorrelationId();
     }
 
-    const ProduceAck = struct { pidx: i32, count: *u32 };
+    fn waitForProduce(c: *Client, node: i32, retry_start: ?std.Io.Timestamp) !void {
+        const until = c.produce_throttles.get(node) orelse return;
+        while (true) {
+            if (c.produce_stop) |stop| if (stop.load(.acquire)) return error.Interrupted;
+            const now = std.Io.Timestamp.now(c.io, .awake);
+            const left = now.durationTo(until).nanoseconds;
+            if (left <= 0) break;
+            if (retry_start) |start| {
+                if (start.durationTo(until).toMilliseconds() >= 30000) {
+                    c.setErr("broker {d} throttle exceeds the produce retry deadline", .{node});
+                    return error.ProduceFailed;
+                }
+            }
+            const ms = std.math.divCeil(i96, left, std.time.ns_per_ms) catch unreachable;
+            c.sleep(@intCast(if (c.produce_stop == null) ms else @min(50, ms)));
+        }
+        _ = c.produce_throttles.remove(node);
+    }
+
+    const ProduceAck = struct { node: i32 = 0, pidx: i32, count: *u32 };
 
     /// Read the ProduceResponse for correlation id `corr`. The caller owns
     /// the returned frame, which holds the per-partition result messages.
@@ -2744,14 +2778,19 @@ pub const Client = struct {
             try d.tagBuffer(); // topic tags
         }
         const throttle = try d.i32v();
+        try d.tagBuffer();
         if (throttle > 0) {
+            if (ack) |batch| {
+                const until = std.Io.Timestamp.now(c.io, .awake).addDuration(.fromMilliseconds(throttle));
+                const entry = try c.produce_throttles.getOrPut(c.alloc, batch.node);
+                if (!entry.found_existing or entry.value_ptr.durationTo(until).nanoseconds > 0)
+                    entry.value_ptr.* = until;
+            }
             if (term.color.enabled)
                 std.debug.print("{s}kite:{s} broker throttled produce {d}ms\n", .{ term.yellow, term.reset, throttle })
             else
                 std.debug.print("kite: broker throttled produce {d}ms\n", .{throttle});
         }
-        try d.tagBuffer();
-
         if (ack) |batch| {
             const result = results.get(batch.pidx) orelse return;
             const count = batch.count.*;
@@ -3033,6 +3072,29 @@ test "ApiVersions negotiates SASL framing and expiring sessions reauthenticate o
         d = try Broker.read(&reader.interface, &frame_buf);
         try Broker.header(&d, keys.metadata, versions.metadata, corr + 1, true);
     }
+}
+
+test "produce throttle waits only for the responding broker" {
+    const alloc = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+    var c = Client.init(alloc, std.testing.io, &env, &cfg);
+    defer c.deinit();
+    var results: std.AutoHashMapUnmanaged(i32, Client.ProduceResult) = .empty;
+    defer results.deinit(alloc);
+    var body = Encoder.init(alloc);
+    defer body.deinit();
+    try encodeProduceResponse(&body, 0, .none, 0);
+    const bytes = body.aw.written();
+    std.mem.writeInt(i32, bytes[bytes.len - 5 ..][0..4], 20, .big);
+    var count: u32 = 1;
+    try c.parseProduceResponse(bytes, &results, .{ .node = 7, .pidx = 0, .count = &count });
+    const until = c.produce_throttles.get(7).?;
+    try c.waitForProduce(8, null);
+    try std.testing.expect(c.produce_throttles.contains(7));
+    try c.waitForProduce(7, null);
+    try std.testing.expect(std.Io.Timestamp.now(c.io, .awake).nanoseconds >= until.nanoseconds);
 }
 
 test "duplicate sequence retry acknowledges records and partitions once" {
