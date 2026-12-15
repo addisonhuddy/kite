@@ -1456,6 +1456,16 @@ pub const Client = struct {
                 conn = c.control.?;
                 continue;
             }
+            // Kafka uses INVALID_PARTITIONS for both equality and attempted
+            // shrinkage. Only accept explicit confirmation from the controller.
+            if (r.key == protocol.api_key.create_partitions and code == .invalid_partitions) {
+                var buf: [64]u8 = undefined;
+                const same = std.fmt.bufPrint(&buf, "Topic already has {d} partition(s).", .{r.count}) catch unreachable;
+                if (std.mem.eql(u8, msg orelse "", same)) {
+                    c.setErr("{s} '{s}': {s} ({s})", .{ r.api, r.t, code.name(), same });
+                    return error.PartitionsUnchanged;
+                }
+            }
             try c.adminResult(r.api, r.t, code, msg);
             return;
         }
