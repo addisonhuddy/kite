@@ -2262,6 +2262,7 @@ pub const Client = struct {
                 }
                 try c.produceDrainStop(topic, .{ .partition_inflight = .{ .pidx = pidx, .max = limit - 1 } });
             }
+            try c.produceDrainStop(topic, .ready);
             const leader = if (c.inflight.get(pidx)) |inf| inf.node else c.partitionLeader(pidx);
             if (leader) |node| try c.waitForProduce(node, null);
             var o: Outstanding = .{
@@ -2343,17 +2344,37 @@ pub const Client = struct {
     const max_inflight = 5;
 
     const DrainStop = union(enum) {
+        ready,
         /// Drain while outstanding_bytes exceeds the floor.
         bytes_floor: usize,
         /// Drain while partition pidx has more than `max` un-acked requests.
         partition_inflight: struct { pidx: i32, max: usize },
     };
 
-    fn drainStopActive(c: *Client, stop: DrainStop) bool {
+    fn drainStopActive(c: *Client, stop: DrainStop, done: usize) bool {
         return switch (stop) {
+            .ready => c.selectReadyResponse(c.outstanding.items[done..]),
             .bytes_floor => |f| c.outstanding_bytes > f,
             .partition_inflight => |s| if (c.inflight.get(s.pidx)) |inf| inf.n > s.max else false,
         };
+    }
+
+    // Process already-arrived quotas before filling a free pipeline slot.
+    // Move only the oldest response on a given socket ahead of other sockets.
+    fn selectReadyResponse(c: *Client, queue: []Outstanding) bool {
+        for (queue, 0..) |o, i| {
+            const conn = c.conns.get(o.ckey) orelse continue;
+            if (conn.input.bufferedLen() == 0 and conn.net_reader.interface.bufferedLen() == 0) {
+                var fds = [_]std.posix.pollfd{.{ .fd = conn.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                if ((std.posix.poll(&fds, 0) catch 0) == 0) continue;
+            }
+            const first = for (queue[0..i], 0..) |prev, j| {
+                if (prev.ckey == o.ckey) break j;
+            } else i;
+            std.mem.rotate(Outstanding, queue[0 .. first + 1], first);
+            return true;
+        }
+        return false;
     }
 
     fn produceDrainStop(c: *Client, topic: []const u8, stop: DrainStop) !void {
@@ -2375,7 +2396,7 @@ pub const Client = struct {
             c.outstanding.items.len = rest;
         }
 
-        while (done < c.outstanding.items.len and (retry.items.len > 0 or c.drainStopActive(stop))) {
+        while (done < c.outstanding.items.len and (retry.items.len > 0 or c.drainStopActive(stop, done))) {
             const o = &c.outstanding.items[done];
             done += 1;
             c.outstanding_bytes -= o.bytes;
