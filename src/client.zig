@@ -307,7 +307,9 @@ pub const Client = struct {
         return &c.ca.?;
     }
 
-    fn connectOne(c: *Client, host: []const u8, port: u16) !*Conn {
+    const ConnectionRole = enum { control, broker };
+
+    fn connectOne(c: *Client, host: []const u8, port: u16, role: ConnectionRole) !*Conn {
         const remaining = try c.groupRemainingMs();
         const ca: ?*std.crypto.Certificate.Bundle = if (c.cfg.needsTls())
             try c.loadCa()
@@ -342,7 +344,7 @@ pub const Client = struct {
             const dl = c.group_deadline orelse std.Io.Timestamp.now(c.io, .awake).addDuration(.fromMilliseconds(15000));
             conn.setReadCancellation(flag, dl);
         }
-        c.postConnect(conn) catch |err| {
+        c.postConnect(conn, role) catch |err| {
             conn.close();
             c.alloc.destroy(conn);
             if (err == error.WaitHookAborted) return error.WaitHookAborted;
@@ -376,7 +378,7 @@ pub const Client = struct {
                 }
                 continue;
             };
-            const conn = c.connectOne(addr.host, addr.port) catch {
+            const conn = c.connectOne(addr.host, addr.port, .control) catch {
                 if (!have_err) {
                     @memcpy(&first_err_ctx, &c.err_ctx);
                     have_err = true;
@@ -392,7 +394,7 @@ pub const Client = struct {
     }
 
     /// Negotiate APIs before SASL on every fresh connection.
-    fn postConnect(c: *Client, conn: *Conn) !void {
+    fn postConnect(c: *Client, conn: *Conn, role: ConnectionRole) !void {
         var ranges = try c.apiVersions(conn);
         defer ranges.deinit(c.alloc);
         if (c.cfg.needsSasl()) {
@@ -410,14 +412,15 @@ pub const Client = struct {
         std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
         errdefer std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
         try c.requireVersion(protocol.api_key.metadata, protocol.version.metadata, "Metadata");
-        // Only some reads need ListOffsets. Remember the actual leader's capability
-        // even if a different connection later replaces the client's API ranges.
+        // ListOffsets is optional and must be checked on the actual leader.
         conn.list_offsets_supported = c.checkVersion(protocol.api_key.list_offsets, protocol.version.list_offsets);
         switch (c.operation) {
             .produce => try c.requireVersion(protocol.api_key.produce, protocol.version.produce, "Produce"),
             .consume => try c.requireVersion(protocol.api_key.fetch, protocol.version.fetch, "Fetch"),
             .admin => {},
         }
+        // A fetch leader's capabilities must never gate coordinator requests.
+        if (role == .broker) std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
     }
 
     const Resp = transport.Response;
@@ -1490,7 +1493,7 @@ pub const Client = struct {
     }
 
     fn connectMetadata(c: *Client, t: ?[]const u8, addr: BrokerAddr) !Resp {
-        const conn = try c.connectOne(addr.host, addr.port);
+        const conn = try c.connectOne(addr.host, addr.port, .control);
         errdefer {
             conn.close();
             c.alloc.destroy(conn);
@@ -2514,7 +2517,7 @@ pub const Client = struct {
             if (c.txn_stop) |flag| if (flag.load(.acquire)) return error.Interrupted;
             const node = c.brokerNodeAt(start +% tried) orelse break;
             const addr = c.brokers.get(node) orelse continue;
-            const conn = c.connectOne(addr.host, addr.port) catch continue;
+            const conn = c.connectOne(addr.host, addr.port, .control) catch continue;
             c.control = conn;
             c.vlog("control connected {s}:{d}", .{ addr.host, addr.port });
             return tried;
@@ -2594,7 +2597,7 @@ pub const Client = struct {
             c.setErr("no address for broker node {d}", .{node});
             return error.MetadataFailed;
         };
-        const conn = try c.connectOne(addr.host, addr.port);
+        const conn = try c.connectOne(addr.host, addr.port, .broker);
         errdefer {
             conn.close();
             c.alloc.destroy(conn);
@@ -2994,7 +2997,7 @@ test "ApiVersions negotiates SASL framing and expiring sessions reauthenticate o
         try Broker.write(&writer.interface, e.written());
         try Broker.replyAuth(&writer.interface, &e, ca, &corr);
 
-        try c.postConnect(conn);
+        try c.postConnect(conn, .control);
         try std.testing.expectEqual(ca.auth, conn.sasl_auth_version);
         try std.testing.expectEqual(ca.lifetime_ms != 0, conn.sasl_renewal != null);
         try std.testing.expectEqual(ca.auth != null, c.checkVersion(keys.sasl_authenticate, 1));
