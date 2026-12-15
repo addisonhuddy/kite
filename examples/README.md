@@ -3,6 +3,10 @@
 These are copy-pasteable stdin inputs and `kite.properties` templates. They
 are not part of the build; the release artifact is `zig-out/bin/kite`.
 
+For streaming input, `{ printf 'one\ntw'; sleep 1; printf 'o\n'; } | kite produce events`
+sends `one` after the linger wait even while `two` is incomplete. After increasing
+the partition count, restart producers together to pick up the new routing.
+
 ## Contents
 
 - `data/` — plain lines, keyed/header TSV rows, and CSV files for `--csv` and
