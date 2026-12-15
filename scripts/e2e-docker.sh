@@ -368,6 +368,21 @@ for fixture in users events; do
             || fail "csv-pipe: --key user_id did not set the key / keep the user_id field"
     fi
 done
+csv_header_topic=$(csv_topic header)
+for keyopt in "" "--key a"; do
+    if printf 'a,"a"\n1,2\n' | zig-out/bin/kite produce --csv $keyopt "$csv_header_topic" 2>"$TMP/csv.err"; then
+        fail "csv: duplicate column accepted"
+    fi
+    grep -Fq "duplicate csv column 'a'" "$TMP/csv.err" || fail "csv: missing duplicate column diagnostic"
+done
+if printf 'id,value\n1,"a"xx\n' | zig-out/bin/kite produce --csv "$csv_header_topic" 2>"$TMP/csv.err"; then
+    fail "csv: trailing text accepted"
+fi
+grep -Fq "unexpected text after closing quote" "$TMP/csv.err" || fail "csv: missing trailing text diagnostic"
+printf '\357\273\277"id","value"\n1,x\n' | zig-out/bin/kite produce --csv --key id "$csv_header_topic"
+csv_output=$(csv_dump "$csv_header_topic")
+[[ "$csv_output" == *'"offset":0,"key":"1"'* && "$csv_output" == *'\"id\":\"1\",\"value\":\"x\"'* ]] \
+    || fail "csv: unexpected BOM or rejected-row output $csv_output"
 echo "PASS csv-pipe"
 
 # Early pipe closure: once `head` exits, kite sees the closed sink and must

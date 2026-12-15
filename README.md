@@ -85,6 +85,9 @@ PLAINTEXT, TLS, and SASL (PLAIN and SCRAM-SHA-256/512). It doesn't manage ACLs
 or reset group offsets. For Confluent Schema Registry with JSON Schema, use
 [wing](https://github.com/addisonhuddy/wing) in the pipeline.
 
+CSV input accepts a UTF-8 BOM before the header. Column names must be unique,
+and a closing quote must be followed by a comma or the end of the row.
+
 ## Documentation
 
 - [GitHub wiki](https://github.com/addisonhuddy/kite/wiki): setup, configuration, recipes, and troubleshooting.

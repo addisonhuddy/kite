@@ -249,13 +249,16 @@ pub fn main(init: std.process.Init) !void {
             if (produce.txn != null and interrupted.load(.acquire)) abortInterrupted();
             fatal("failed reading stdin", .{});
         } orelse fatal("empty csv input (no header row)", .{});
-        cols = csv.splitFields(alloc, hdr) catch fatal("malformed csv header row", .{});
-        if (cols.len > 0) cols[0] = csv.stripBom(cols[0]);
+        cols = csv.splitHeader(alloc, hdr) catch fatal("malformed csv header row", .{});
+        var names: std.StringHashMapUnmanaged(usize) = .empty;
+        defer names.deinit(alloc);
+        for (cols, 0..) |name, index| {
+            const entry = names.getOrPut(alloc, name) catch oom();
+            if (entry.found_existing) fatal("duplicate csv column '{s}'", .{name});
+            entry.value_ptr.* = index;
+        }
         if (csv_key_col) |kc| {
-            for (cols, 0..) |c, i| {
-                if (std.mem.eql(u8, c, kc)) key_idx = i;
-            }
-            if (key_idx == null) fatal("--key '{s}': no such csv column", .{kc});
+            key_idx = names.get(kc) orelse fatal("--key '{s}': no such csv column", .{kc});
         }
     }
 
@@ -2091,6 +2094,7 @@ fn csvRecord(
 ) RecordParseResult {
     const fields = csv.splitFields(alloc, row) catch |err| switch (err) {
         error.MalformedCsv => return .{ .invalid = "unterminated quoted field" },
+        error.TrailingQuotedFieldData => return .{ .invalid = "unexpected text after closing quote" },
         error.OutOfMemory => oom(),
     };
     if (fields.len != cols.len) return .{
