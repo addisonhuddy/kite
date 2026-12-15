@@ -316,7 +316,7 @@ pub const Client = struct {
         return &c.ca.?;
     }
 
-    const ConnectionRole = enum { control, broker };
+    const ConnectionRole = enum { control, broker, group_coordinator };
 
     fn connectOne(c: *Client, host: []const u8, port: u16, role: ConnectionRole) !*Conn {
         const remaining = try c.groupRemainingMs();
@@ -418,6 +418,20 @@ pub const Client = struct {
                 return error.SaslHandshakeFailed;
             }
         }
+        if (role == .group_coordinator) {
+            // These APIs are only sent to the coordinator. Retain the control
+            // broker's FindCoordinator range for subsequent rediscovery.
+            const keys = protocol.api_key;
+            try c.api_ranges.ensureUnusedCapacity(c.alloc, 3);
+            for ([_]i16{ keys.offset_fetch, keys.describe_groups, keys.consumer_group_describe }) |key| {
+                if (ranges.get(key)) |range| {
+                    c.api_ranges.putAssumeCapacity(key, range);
+                } else {
+                    _ = c.api_ranges.remove(key);
+                }
+            }
+            return;
+        }
         std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
         errdefer std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
         try c.requireVersion(protocol.api_key.metadata, protocol.version.metadata, "Metadata");
@@ -437,12 +451,7 @@ pub const Client = struct {
             .produce => try c.requireVersion(keys.produce, versions.produce, "Produce"),
             .consume => try c.requireVersion(keys.fetch, versions.fetch, "Fetch"),
             .list_groups => try c.requireVersion(keys.list_groups, versions.list_groups, "ListGroups"),
-            .describe_group => {
-                try c.requireVersion(keys.find_coordinator, versions.find_coordinator, "FindCoordinator");
-                try c.requireVersion(keys.offset_fetch, versions.offset_fetch, "OffsetFetch");
-                if (!c.checkVersion(keys.consumer_group_describe, versions.consumer_group_describe))
-                    try c.requireVersion(keys.describe_groups, versions.describe_groups, "DescribeGroups");
-            },
+            .describe_group => try c.requireVersion(keys.find_coordinator, versions.find_coordinator, "FindCoordinator"),
             .create => try c.requireVersion(keys.create_topics, versions.create_topics, "CreateTopics"),
             .delete => try c.requireVersion(keys.delete_topics, versions.delete_topics, "DeleteTopics"),
             .update => |updates| {
@@ -955,7 +964,7 @@ pub const Client = struct {
     }
 
     pub fn groupRequest(c: *Client, alloc: std.mem.Allocator, group: []const u8, key: i16, ver: i16, api: []const u8, ctx: anytype, comptime encode: fn (*Encoder, @TypeOf(ctx)) protocol.ProtoError!void) !GroupResp {
-        try c.requireVersion(key, ver, api);
+        if (c.operation != .describe_group) try c.requireVersion(key, ver, api);
         const slot: u32 = if (key == protocol.api_key.consumer_group_heartbeat) 0xFFFF_FFFD else 0xFFFF_FFFE;
         var retry: Retry = .{};
         var request = ctx;
@@ -968,6 +977,11 @@ pub const Client = struct {
                 _ = try c.groupRemainingMs();
                 return err;
             };
+            if (c.operation == .describe_group) {
+                if (key == protocol.api_key.consumer_group_describe and !c.checkVersion(key, ver))
+                    return error.ConsumerGroupDescribeUnsupported;
+                try c.requireVersion(key, ver, api);
+            }
             const resp = c.sendRequestAlloc(alloc, conn, key, ver, request, encode) catch |err| {
                 if (err == error.WaitHookAborted) {
                     c.dropConn(connKey(node, slot));
@@ -1148,7 +1162,7 @@ pub const Client = struct {
     }
 
     pub fn describeGroup(c: *Client, alloc: std.mem.Allocator, group: []const u8) !protocol.DescribedGroup {
-        if (c.checkVersion(protocol.api_key.consumer_group_describe, protocol.version.consumer_group_describe)) {
+        if (c.operation == .describe_group or c.checkVersion(protocol.api_key.consumer_group_describe, protocol.version.consumer_group_describe)) {
             if (c.describeGroupOnCoordinator(alloc, group, false)) |result| {
                 return result;
             } else |err| switch (err) {
@@ -2626,7 +2640,8 @@ pub const Client = struct {
             c.setErr("no address for broker node {d}", .{node});
             return error.MetadataFailed;
         };
-        const conn = try c.connectOne(addr.host, addr.port, .broker);
+        const role: ConnectionRole = if (c.operation == .describe_group and key == connKey(node, 0xFFFF_FFFE)) .group_coordinator else .broker;
+        const conn = try c.connectOne(addr.host, addr.port, role);
         errdefer {
             conn.close();
             c.alloc.destroy(conn);
@@ -3405,6 +3420,7 @@ test "Metadata v12 has only two flags before the tag buffer" {
 
 test "group APIs check versions lazily and coordinator cache is group scoped" {
     var c: Client = undefined;
+    c.operation = .metadata;
     c.alloc = std.testing.allocator;
     c.api_ranges = .empty;
     defer c.api_ranges.deinit(c.alloc);
