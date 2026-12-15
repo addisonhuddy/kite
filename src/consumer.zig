@@ -97,6 +97,13 @@ const FetchPart = struct {
     cursor: *Cursor,
 };
 
+// Metadata, backoff and the zero-wait retry share one grace period. Anchor
+// it to the last record so another failed request cannot restart the clock.
+fn idleRecoveryDeadline(last_record: std.Io.Timestamp, idle: u64) std.Io.Timestamp {
+    const deadline = last_record.addDuration(.fromMilliseconds(@intCast(idle)));
+    return deadline.addDuration(.fromMilliseconds(@intCast(@min(idle, 1000))));
+}
+
 pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     if (opts.group != null) return runGroup(c, opts, out);
     const discover = opts.follow and opts.partition == null;
@@ -176,6 +183,7 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                 // records even when the previous round used up the deadline.
                 if (retry.started != null) {
                     fetch_opts.fetch_wait_ms = 0;
+                    fetch_opts.fetch_idle_deadline = idleRecoveryDeadline(last_record, idle);
                 } else {
                     fetch_opts.fetch_idle_deadline = last_record.addDuration(.fromMilliseconds(@intCast(idle)));
                     // Check all leaders for queued records before long-polling.
@@ -187,8 +195,11 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                 error.FetchIdleExpired, error.FetchTimedOut => {
                     // A silent broker may have lost leadership during the
                     // request. Check the new route once without long-polling.
-                    if (err == error.FetchTimedOut and failed_leader == null) {
+                    if (err == error.FetchTimedOut and failed_leader == null and retry.started == null) {
                         const old_leader = cursor.leader;
+                        const saved_deadline = c.group_deadline;
+                        defer c.group_deadline = saved_deadline;
+                        c.group_deadline = idleRecoveryDeadline(last_record, opts.idle_ms.?);
                         refreshLeaders(c, opts.topic, cursors.items);
                         for (parts.items) |part| {
                             if (part.cursor.leader >= 0 and part.cursor.leader != old_leader) {
@@ -222,7 +233,19 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         if (idle_reached and !progress and failed_leader == null) break;
         if (opts.max_records) |max| if (count >= max) break;
         if (failed_leader) |node| {
-            if (!retry.pause(c)) {
+            const saved_deadline = c.group_deadline;
+            defer c.group_deadline = saved_deadline;
+            if (opts.idle_ms) |idle| {
+                const deadline = idleRecoveryDeadline(last_record, idle);
+                const started = retry.started orelse std.Io.Timestamp.now(c.io, .awake);
+                if (started.durationTo(deadline).toMilliseconds() < 30000) c.group_deadline = deadline;
+            }
+            if (idle_reached and retry.started == null) {
+                // With short idle windows the initial backoff alone can use
+                // the entire recovery allowance.
+                retry.started = .now(c.io, .awake);
+            } else if (!retry.pause(c)) {
+                if (c.group_deadline != null) break;
                 c.setErr("fetch to broker {d}: recovery timed out after 30s", .{node});
                 return error.FetchFailed;
             }
