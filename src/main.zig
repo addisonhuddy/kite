@@ -2161,7 +2161,12 @@ fn inputReady(io: std.Io, fd: std.posix.fd_t, r: *std.Io.Reader, csv_mode: bool,
         const ms = std.math.divCeil(i96, left, std.time.ns_per_ms) catch unreachable;
         if (try std.posix.poll(&fds, @intCast(ms)) == 0) return false;
         r.fillMore() catch |err| switch (err) {
-            error.EndOfStream => return false,
+            error.EndOfStream => {
+                // Terminal EOF is a single event. Finish any unterminated
+                // record from the buffer without reading the terminal again.
+                r.* = .fixed(r.buffered());
+                return true;
+            },
             error.ReadFailed => return err,
         };
         if (recordReady(r, csv_mode)) return true;
