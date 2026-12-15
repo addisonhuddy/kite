@@ -546,21 +546,22 @@ pub fn applyProps(
     const selected = selectTarget(env, doc, overrides);
     if (selected != null and doc == null) return error.TargetWithoutFile;
     source.target = selected;
-    if (selected) |name| {
-        if (!doc.?.clusters.contains(name)) return error.UnknownTarget;
-    }
+    const target = if (selected) |name| doc.?.clusters.get(name) orelse return error.UnknownTarget else null;
 
     if (doc) |*d| {
         var it = d.base.iterator();
         while (it.next()) |e| {
             const key = e.key_ptr.*;
             if (overrides.bootstrap != null and std.mem.eql(u8, key, "bootstrap.servers")) continue;
+            if (target != null and target.?.contains(key)) continue;
             if (overriddenByEnv(env, key)) continue;
             try applyKey(&cfg, alloc, source, .file, key, e.value_ptr.*);
         }
     }
 
     for (env_keys) |pair| {
+        if (overrides.bootstrap != null and std.mem.eql(u8, pair[1], "bootstrap.servers")) continue;
+        if (target != null and target.?.contains(pair[1])) continue;
         const val = env.get(pair[0]) orelse continue;
         if (val.len == 0) continue;
         source.env = true;
@@ -571,8 +572,8 @@ pub fn applyProps(
     // cluster is a complete definition, so e.g. BOOTSTRAP_SERVERS must
     // not silently redirect `@prod`, but env still fills keys
     // the cluster omits.
-    if (selected) |name| {
-        var it = doc.?.clusters.get(name).?.iterator();
+    if (target) |props| {
+        var it = props.iterator();
         while (it.next()) |e| {
             const key = e.key_ptr.*;
             if (overrides.bootstrap != null and std.mem.eql(u8, key, "bootstrap.servers")) continue;
@@ -808,13 +809,14 @@ test "applyProps: override.target beats file default and env, env fills gaps" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const gpa = arena.allocator();
-    const doc = try testDoc(gpa, "", "dev", &.{
+    const doc = try testDoc(gpa, "sasl.mechanism=invalid\n", "dev", &.{
         .{ "dev", "bootstrap.servers=dev:2\n" },
         .{ "prod", "bootstrap.servers=prod:3\nsecurity.protocol=SASL_SSL\nsasl.mechanism=PLAIN\nsasl.username=u\n" },
     });
     var env = try testEnv(alloc, &.{
         .{ "BOOTSTRAP_SERVERS", "env:9" },
         .{ "SASL_PASSWORD", "from-env" },
+        .{ "SECURITY_PROTOCOL", "invalid" },
     });
     defer env.deinit();
     var src: Source = .{};
@@ -823,6 +825,8 @@ test "applyProps: override.target beats file default and env, env fills gaps" {
     try std.testing.expectEqual(Origin.target, src.origins.get(.bootstrap_servers));
     try std.testing.expectEqualStrings("from-env", cfg.sasl_password.?);
     try std.testing.expectEqual(Origin.env, src.origins.get(.sasl_password));
+    try std.testing.expectEqual(SecurityProtocol.sasl_ssl, cfg.security_protocol);
+    try std.testing.expectError(error.InvalidSaslMechanism, applyProps(gpa, &env, doc, .{ .target = "dev" }, &src));
 }
 
 test "applyProps: unknown and missing targets" {

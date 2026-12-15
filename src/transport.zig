@@ -265,11 +265,10 @@ pub const Conn = struct {
 
 /// Connect TCP to host:port. host may be DNS or IP literal.
 fn tcpConnect(io: std.Io, host: []const u8, port: u16, deadline: ?std.Io.Timestamp) !std.Io.net.Stream {
-    const hn = std.Io.net.HostName.init(host) catch return error.HostNotFound;
-    const s = if (deadline) |dl| try connectBounded(io, hn, port, dl) else hn.connect(io, port, .{ .mode = .stream }) catch |err| return switch (err) {
+    const s = openStream(io, host, port, deadline) catch |err| return switch (err) {
         error.ConnectionRefused => error.ConnectionRefused,
-        error.Timeout, error.HostUnreachable, error.NetworkUnreachable => error.ConnectTimedOut,
-        error.UnknownHostName, error.NameServerFailure, error.NoAddressReturned => error.HostNotFound,
+        error.ConnectTimedOut, error.Timeout, error.HostUnreachable, error.NetworkUnreachable => error.ConnectTimedOut,
+        error.HostNotFound, error.UnknownHostName, error.NameServerFailure, error.NoAddressReturned => error.HostNotFound,
         else => error.ConnectFailed,
     };
     // 15s timeouts keep a hung broker from stalling the CLI forever.
@@ -281,6 +280,16 @@ fn tcpConnect(io: std.Io, host: []const u8, port: u16, deadline: ?std.Io.Timesta
     // NB: no SO_SNDBUF — explicit values clamp to wmem_max (~208KB here),
     // smaller than tcp autotuning's ceiling.
     return s;
+}
+
+fn openStream(io: std.Io, host: []const u8, port: u16, deadline: ?std.Io.Timestamp) !std.Io.net.Stream {
+    if (std.Io.net.IpAddress.parse(host, port)) |address| {
+        if (deadline) |dl| return connectAddress(io, address, dl);
+        return address.connect(io, .{ .mode = .stream });
+    } else |_| {}
+    const name = std.Io.net.HostName.init(host) catch return error.HostNotFound;
+    if (deadline) |dl| return connectBounded(io, name, port, dl);
+    return name.connect(io, port, .{ .mode = .stream });
 }
 
 fn connectBounded(io: std.Io, host: std.Io.net.HostName, port: u16, deadline: std.Io.Timestamp) !std.Io.net.Stream {
