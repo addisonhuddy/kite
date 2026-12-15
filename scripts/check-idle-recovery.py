@@ -68,6 +68,11 @@ class Handler(socketserver.StreamRequestHandler):
                     wait_ms, = struct.unpack_from(">i", req, 15 + struct.unpack_from(">h", req, 8)[0])
                     time.sleep(0.15 + (wait_ms / 1000 if node == 1 else 0))
                     parts = [fetch_part(node - 1, records=batch() if node == 2 else b"")]
+                elif scenario == "timeout" and node == 1:
+                    # No Fetch response before idle expires. The replacement
+                    # leader already has the record when metadata is refreshed.
+                    time.sleep(0.75)
+                    return
                 elif node == 1:
                     parts = [fetch_part(0, error=6)]  # NOT_LEADER_OR_FOLLOWER
                 elif metadata_count == 1:
@@ -91,7 +96,7 @@ for i, server in enumerate(servers, 1):
     ports[i] = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-for scenario, sequence in (("election", [1, 2, 2]), ("queued", [1, 2])):
+for scenario, sequence in (("election", [1, 2, 2]), ("queued", [1, 2]), ("timeout", [1, 2])):
     requests.clear()
     metadata_count = 0
     result = subprocess.run(
