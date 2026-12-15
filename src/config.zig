@@ -553,7 +553,10 @@ pub fn applyProps(
         while (it.next()) |e| {
             const key = e.key_ptr.*;
             if (overrides.bootstrap != null and std.mem.eql(u8, key, "bootstrap.servers")) continue;
-            if (target != null and target.?.contains(key)) continue;
+            // Strict security settings reject invalid values. For tuning keys,
+            // retain the shared value if the cluster's override is ignored.
+            if (target != null and target.?.contains(key) and
+                (std.mem.eql(u8, key, "security.protocol") or std.mem.eql(u8, key, "sasl.mechanism"))) continue;
             if (overriddenByEnv(env, key)) continue;
             try applyKey(&cfg, alloc, source, .file, key, e.value_ptr.*);
         }
@@ -809,9 +812,9 @@ test "applyProps: override.target beats file default and env, env fills gaps" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const gpa = arena.allocator();
-    const doc = try testDoc(gpa, "sasl.mechanism=invalid\n", "dev", &.{
+    const doc = try testDoc(gpa, "sasl.mechanism=invalid\nfetch.max.bytes=4096\n", "dev", &.{
         .{ "dev", "bootstrap.servers=dev:2\n" },
-        .{ "prod", "bootstrap.servers=prod:3\nsecurity.protocol=SASL_SSL\nsasl.mechanism=PLAIN\nsasl.username=u\n" },
+        .{ "prod", "bootstrap.servers=prod:3\nsecurity.protocol=SASL_SSL\nsasl.mechanism=PLAIN\nsasl.username=u\nfetch.max.bytes=0\n" },
     });
     var env = try testEnv(alloc, &.{
         .{ "BOOTSTRAP_SERVERS", "env:9" },
@@ -826,6 +829,8 @@ test "applyProps: override.target beats file default and env, env fills gaps" {
     try std.testing.expectEqualStrings("from-env", cfg.sasl_password.?);
     try std.testing.expectEqual(Origin.env, src.origins.get(.sasl_password));
     try std.testing.expectEqual(SecurityProtocol.sasl_ssl, cfg.security_protocol);
+    try std.testing.expectEqual(@as(usize, 4096), cfg.fetch_max_bytes);
+    try std.testing.expectEqual(Origin.file, src.origins.get(.fetch_max_bytes));
     try std.testing.expectError(error.InvalidSaslMechanism, applyProps(gpa, &env, doc, .{ .target = "dev" }, &src));
 }
 

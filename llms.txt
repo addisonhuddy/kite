@@ -26,7 +26,7 @@ From source: zig build (Zig 0.16.x).
 ## Configure
 
 Precedence: flags > selected cluster settings > environment > YAML defaults or properties file > built-in defaults.
-Only the winning value for each setting is validated.
+Validate security.protocol and sasl.mechanism after applying overrides. Ignored tuning values preserve shared defaults.
 -b HOST:PORT[,HOST:PORT]        brokers, e.g. '[::1]:9092'
 BOOTSTRAP_SERVERS               brokers
 SECURITY_PROTOCOL               PLAINTEXT | SSL | SASL_SSL | SASL_PLAINTEXT
