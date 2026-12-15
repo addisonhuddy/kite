@@ -283,7 +283,7 @@ fn tcpConnect(io: std.Io, host: []const u8, port: u16, deadline: ?std.Io.Timesta
 }
 
 fn openStream(io: std.Io, host: []const u8, port: u16, deadline: ?std.Io.Timestamp) !std.Io.net.Stream {
-    if (std.Io.net.IpAddress.parse(host, port)) |address| {
+    if (std.Io.net.IpAddress.resolve(io, host, port)) |address| {
         if (deadline) |dl| return connectAddress(io, address, dl);
         return address.connect(io, .{ .mode = .stream });
     } else |_| {}

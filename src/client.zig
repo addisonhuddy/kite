@@ -20,7 +20,7 @@ fn parseBootstrapServer(server: []const u8) !BrokerAddr {
     if (std.mem.startsWith(u8, server, "[")) {
         const end = std.mem.indexOfScalar(u8, server, ']') orelse return error.InvalidBootstrapServer;
         const literal = server[1..end];
-        _ = std.Io.net.IpAddress.parseIp6(literal, 0) catch return error.InvalidBootstrapServer;
+        if (std.Io.net.Ip6Address.Unresolved.parse(literal) != .success) return error.InvalidBootstrapServer;
         const suffix = server[end + 1 ..];
         if (suffix.len == 0) return .{ .host = literal, .port = 9092 };
         if (suffix[0] != ':') return error.InvalidBootstrapServer;
@@ -3420,6 +3420,7 @@ test "bootstrap server parser rejects invalid explicit ports" {
     try std.testing.expectError(error.InvalidBootstrapServer, parseBootstrapServer("localhost:65536"));
     const v6 = try parseBootstrapServer("[::1]:19092");
     try std.testing.expectEqualStrings("::1", v6.host);
+    try std.testing.expectEqualStrings("fe80::1%eth0", (try parseBootstrapServer("[fe80::1%eth0]:9092")).host);
     try std.testing.expectEqual(@as(u16, 19092), v6.port);
     try std.testing.expectEqual(@as(u16, 9092), (try parseBootstrapServer("[::1]")).port);
     for ([_][]const u8{ "[::1", "[::1]x:9092", "[::1]:", "[broker]:9092" }) |invalid|
