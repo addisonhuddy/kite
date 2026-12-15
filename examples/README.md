@@ -7,6 +7,8 @@ are not part of the build; the release artifact is `zig-out/bin/kite`.
 
 - `data/` — plain lines, keyed/header TSV rows, and CSV files for `--csv` and
   `--csv --key`.
+  For example, `printf '"id","name"\n1,Ada\n' | kite produce --csv --key id users`
+  uses the unique column name `id` as the key.
 - `wing/` — Confluent Schema Registry and JSON Schema walkthrough, fixtures,
   and a rerunnable kite + wing example.
 - `config/` — templates for PLAINTEXT, SSL, SASL_SSL + PLAIN, and SASL +

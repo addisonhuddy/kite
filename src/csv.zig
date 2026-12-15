@@ -82,9 +82,7 @@ fn stripCrTail(s: []u8) []u8 {
     return if (s.len > 0 and s[s.len - 1] == '\r') s[0 .. s.len - 1] else s;
 }
 
-/// Split an owned row into fields, unescaping `""` → `"` in place. Quoted
-/// fields tolerate any byte after the closing quote except `,`, which starts
-/// the next field.
+/// Split an owned row into fields, unescaping doubled quotes in place.
 pub fn splitFields(alloc: std.mem.Allocator, row: []u8) ![][]const u8 {
     var fields: std.ArrayListUnmanaged([]const u8) = .empty;
     var i: usize = 0;
@@ -112,8 +110,9 @@ pub fn splitFields(alloc: std.mem.Allocator, row: []u8) ![][]const u8 {
                 }
             }
             if (!closed) return error.MalformedCsv; // unterminated quote
+            if (i < row.len and row[i] != ',') return error.TrailingQuotedFieldData;
             try fields.append(alloc, row[fstart..w]);
-            if (i < row.len and row[i] == ',') {
+            if (i < row.len) {
                 i += 1;
                 if (i == row.len) {
                     try fields.append(alloc, ""); // trailing comma
@@ -152,9 +151,10 @@ pub fn rowJson(w: *std.Io.Writer, cols: []const []const u8, fields: []const []co
     try w.writeByte('}');
 }
 
-/// Strip a UTF-8 BOM from the first row if present.
-pub fn stripBom(s: []const u8) []const u8 {
-    return if (std.mem.startsWith(u8, s, "\xef\xbb\xbf")) s[3..] else s;
+/// Remove a file BOM before checking whether the first column is quoted.
+pub fn splitHeader(alloc: std.mem.Allocator, row: []u8) ![][]const u8 {
+    const bom = "\xef\xbb\xbf";
+    return splitFields(alloc, if (std.mem.startsWith(u8, row, bom)) row[bom.len..] else row);
 }
 
 const expect = std.testing.expect;
@@ -224,9 +224,19 @@ test "crlf endings" {
     try expectEqualStrings("2", f[1]);
 }
 
-test "bom strip" {
-    try expectEqualStrings("id", stripBom("\xef\xbb\xbfid"));
-    try expectEqualStrings("id", stripBom("id"));
+test "header BOM precedes quote and delimiter parsing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "id", "\xef\xbb\xbfid", "\xef\xbb\xbf\"id\"" }) |input| {
+        const row = try arena.allocator().dupe(u8, input);
+        const cols = try splitHeader(arena.allocator(), row);
+        try expectEqualStrings("id", cols[0]);
+    }
+}
+
+test "reject bytes after closing quotes" {
+    try expectError(error.TrailingQuotedFieldData, parseOne("1,\"a\"xx\n", 0));
+    try expectError(error.TrailingQuotedFieldData, parseOne("\"a\" ,b\n", 0));
 }
 
 test "unterminated quote errors" {
