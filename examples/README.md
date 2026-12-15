@@ -19,3 +19,10 @@ are not part of the build; the release artifact is `zig-out/bin/kite`.
 
 See the [Common recipes](../README.md#common-recipes) section in the main
 README for the canonical cookbook.
+
+## Resuming a consumer group
+
+Run `kite consume -v -g orders-worker orders` to resume processing. If you see
+`waiting for stable offsets`, a transaction is updating the group's position.
+Run `kite group describe orders-worker` in another terminal to inspect the
+last committed offsets while the transaction resolves.

@@ -85,7 +85,9 @@ The suite also verifies transactional produce (`--txn` commit, empty stdin,
 reuse, and abort on mid-stream error or SIGINT), and that standalone and group
 consumers skip aborted and open transactions by default, that
 `--read-uncommitted` exposes both without outputting markers, and that latest
-offsets and group commits respect isolation:
+offsets and group commits respect isolation. A Java producer also holds a
+transactional offset update open during group assignment. The suite checks
+that Kite resumes at the new offset after commit and the prior offset after abort.
 
 ```sh
 zig build
