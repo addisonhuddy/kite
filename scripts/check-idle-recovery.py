@@ -69,7 +69,9 @@ class Handler(socketserver.StreamRequestHandler):
                     parts = [fetch_part(1)]
                 else:
                     # The queued record was already available on the new leader.
-                    parts = [fetch_part(0, records=batch()), fetch_part(1)]
+                    # --max 1 must stop before decoding the next malformed batch.
+                    malformed = pack("qi", 0, 1) + bytes(1)
+                    parts = [fetch_part(0, records=batch() + malformed), fetch_part(1)]
                 response = b"\x00" * 10 + b"\x02" + text(b"example") + bytes([len(parts) + 1]) + b"".join(parts) + b"\x00\x00"
             else:
                 raise AssertionError(api)

@@ -66,6 +66,18 @@ stderr. `-B` reads existing records; `-n 1` caps the record count and
 
 ![Demo: create a topic, produce, consume, list, and delete](examples/demo.gif)
 
+### Consumer limits and recovery
+
+`--max` stops decoding at the last requested record. Independent consumers
+bound each Fetch by the remaining idle time, allowing a retry after a leader
+change. A standalone `--follow` exits with an error if the topic ID changes.
+Run again with `-B` to read the replacement topic from the beginning.
+
+Group consumers commit the leader epoch of the last consumed batch. On
+resume and after leader changes, Kite checks known epochs when the broker
+supports OffsetForLeaderEpoch v4. If the epoch ends before the saved position,
+Kite stops so you can investigate log truncation before resetting the group.
+
 ## Commands
 
 | Command | Use it to |

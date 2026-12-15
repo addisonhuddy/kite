@@ -20,6 +20,12 @@ are not part of the build; the release artifact is `zig-out/bin/kite`.
   `vhs examples/demo.tape` (needs `kite`, `jq`, and a broker on
   `localhost:9092`).
 
+## Bounded reads and topic recreation
+
+`kite consume -B -n 10 -t 500ms orders` stops at ten records or after 500 ms
+of inactivity. If `kite consume --follow orders` reports a recreated topic,
+run `kite consume -B --follow orders` to include its first records.
+
 See the [Common recipes](../README.md#common-recipes) section in the main
 README for the canonical cookbook.
 
@@ -27,6 +33,9 @@ To inspect a broker that exposes only metadata after the handshake, run
 `kite topic list -b localhost:9092`. Listing requires Metadata v12.
 
 ## Resuming a consumer group
+
+If Kite reports log truncation, compare `kite group describe orders-worker`
+with the reported epoch end before choosing a new group position.
 
 Run `kite consume -v -g orders-worker orders` to resume processing. If you see
 `waiting for stable offsets`, a transaction is updating the group's position.

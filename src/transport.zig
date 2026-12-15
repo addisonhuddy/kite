@@ -224,6 +224,8 @@ pub const Conn = struct {
     sasl_auth_version: ?i16 = null,
     list_offsets_supported: bool = false,
     sasl_renewal: ?SaslRenewal = null,
+    fetch_by_id: bool = false,
+    epoch_lookup: bool = false,
     ca_lock: std.Io.RwLock,
     tls_client: ?std.crypto.tls.Client,
     /// Set when the last send carried a SASL token; the matching response

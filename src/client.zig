@@ -39,7 +39,7 @@ fn parsePort(port_text: []const u8) !u16 {
     return port;
 }
 
-pub const Partition = struct { index: i32, leader: i32 };
+pub const Partition = struct { index: i32, leader: i32, epoch: i32 = -1 };
 
 const ApiRange = struct { min: i16, max: i16 };
 
@@ -418,6 +418,8 @@ pub const Client = struct {
     fn postConnect(c: *Client, conn: *Conn, role: ConnectionRole) !void {
         var ranges = try c.apiVersions(conn);
         defer ranges.deinit(c.alloc);
+        conn.fetch_by_id = preferredVersion(ranges.get(protocol.api_key.fetch), 13, 13) != null;
+        conn.epoch_lookup = preferredVersion(ranges.get(protocol.api_key.offset_for_leader_epoch), 4, 4) != null;
         if (c.cfg.needsSasl()) {
             const auth = preferredVersion(ranges.get(protocol.api_key.sasl_authenticate), 1, protocol.version.sasl_authenticate);
             const handshake = ranges.get(protocol.api_key.sasl_handshake);
@@ -806,12 +808,12 @@ pub const Client = struct {
             const part_error = try d.i16v();
             const pidx = try d.i32v();
             const leader = try d.i32v();
-            _ = try d.i32v(); // leader epoch
+            const epoch = try d.i32v();
             try d.skipCompactI32Array(); // replicas
             try d.skipCompactI32Array(); // isr
             try d.skipCompactI32Array(); // offline replicas
             try d.tagBuffer();
-            try partitions.append(c.alloc, .{ .index = pidx, .leader = if (part_error == 0) leader else -1 });
+            try partitions.append(c.alloc, .{ .index = pidx, .leader = if (part_error == 0) leader else -1, .epoch = epoch });
         }
         _ = try d.i32v(); // topic_authorized_operations
         try d.tagBuffer();
@@ -2556,10 +2558,15 @@ pub const Client = struct {
         c.produce_acked += 1;
     }
 
-    pub fn partitionLeader(c: *Client, pidx: i32) ?i32 {
+    pub fn partitionInfo(c: *Client, pidx: i32) ?Partition {
         for (c.partitions.items) |p|
-            if (p.index == pidx) return if (p.leader >= 0) p.leader else null;
+            if (p.index == pidx) return p;
         return null;
+    }
+
+    pub fn partitionLeader(c: *Client, pidx: i32) ?i32 {
+        const p = c.partitionInfo(pidx) orelse return null;
+        return if (p.leader >= 0) p.leader else null;
     }
 
     fn dropControl(c: *Client) void {

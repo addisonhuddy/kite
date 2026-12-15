@@ -61,6 +61,8 @@ class Broker(socketserver.ThreadingTCPServer):
         self.fetch_old_fault = False
         self.fetch_nodes = []
         self.commit_epochs = []
+        self.offset_epochs = []
+        self.epoch_queries = []
         self.coord_node = 1
         self.coord_discoveries = 0
         self.broker2_beat_conns = set()
@@ -279,6 +281,8 @@ class Handler(socketserver.StreamRequestHandler):
                         time.sleep(0.2)
                     tags = b""
                     versions = ((0, 11), (1, 12), (2, 8), (3, 12), (8, 9), (9, 9), (10, 6), (68, 1))
+                    if broker.mode.startswith("epoch-"):
+                        versions += ((23, 4),)
                     response = b"\x00\x00" + bytes([len(versions) + 1]) + b"".join(pack("hhh", k, v, v) + b"\x00" for k, v in versions) + b"\x00" * 5
                 elif api == 3:
                     if broker.mode == "short-heartbeat-metadata-fallback-socket" and broker.fetch_old_fault and not broker.meta_dropped:
@@ -424,11 +428,20 @@ class Handler(socketserver.StreamRequestHandler):
                         except OSError:
                             pass
                         return
+                elif api == 23:
+                    pos = 11 + struct.unpack_from(">h", req, 8)[0]
+                    topic, pos = string(req, pos + 5)
+                    broker.epoch_queries.append((topic, *struct.unpack_from(">iii", req, pos + 1)))
+                    end = 3 if broker.mode == "epoch-divergent" else 5
+                    response = pack("iB", 0, 2) + text(topic) + pack("Bhiiq", 2, 0, 0, 0, end) + bytes(3)
                 elif api == 9:
                     if broker.mode == "short-heartbeat-slow-offset-fetch" and not broker.slow_offset_fetch_done:
                         broker.slow_offset_fetch_done = True
                         time.sleep(0.32)
                     response = b"\x00" * 4 + b"\x02" + text(b"g") + b"\x02" + text(b"example") + b"\x02" + pack("iqi", 0, -1, -1) + b"\x00" * 9
+                    if broker.mode.startswith("epoch-"):
+                        epoch = -1 if broker.mode == "epoch-unknown" else 0
+                        response = response[:-25] + pack("iqi", 0, 5, epoch) + bytes(9)
                     if paired:
                         offsets = b"".join(pack("iqi", p, -1, -1) + b"\x00" * 4 for p in (0, 1))
                         response = b"\x00" * 4 + b"\x02" + text(b"g") + b"\x02" + text(b"example") + b"\x03" + offsets + b"\x00" * 5
@@ -454,6 +467,8 @@ class Handler(socketserver.StreamRequestHandler):
                             fetch_code = 1
                             time.sleep(0.05)
                     records = batch(1 if broker.delivered and broker.mode == "follow-fetch" else 0)
+                    if broker.mode.startswith("epoch-"):
+                        records = batch(5)
                     if split:
                         records = batch(broker.fetch_nodes.count(2) - 1)
                         if broker.mode not in ("healthy", "reset-fair") and broker.delivered and not (broker.mode == "follow-partition" and self.server.node == 1):
@@ -512,6 +527,10 @@ class Handler(socketserver.StreamRequestHandler):
                     cepoch, = struct.unpack_from(">i", req, pos)
                     broker.commits.append(time.monotonic())
                     broker.commit_epochs.append(cepoch)
+                    if broker.mode.startswith("epoch-"):
+                        _, pos = string(req, pos + 4)
+                        _, pos = string(req, pos + 2)
+                        broker.offset_epochs.append(struct.unpack_from(">iqi", req, pos + 1))
                     code = 14 if broker.mode in ("idle-unconfirmed", "bounded", "commit-bound") or (broker.mode == "follow-commit" and elapsed < 50) or (broker.mode == "idle-confirmed" and elapsed < 1.7) else 0
                     if broker.mode == "short-heartbeat-fence-commit-backoff" and len(broker.commit_epochs) == 1 and cepoch == 1:
                         broker.commit_backoff_started = True
@@ -599,6 +618,17 @@ def check(mode):
         if broker.tertiary:
             broker.tertiary.shutdown()
         rows = [json.loads(line) for line in result.stdout.splitlines()]
+        if mode.startswith("epoch-"):
+            expected = [] if mode == "epoch-unknown" else [(b"example", 0, 1, 0)]
+            assert broker.epoch_queries == expected, (broker.epoch_queries, result.stderr)
+            if mode == "epoch-divergent":
+                assert result.returncode == 1 and "log truncation" in result.stderr, result.stderr
+                assert not rows and not broker.fetches and not broker.commits
+            else:
+                assert result.returncode == 0 and [r["offset"] for r in rows] == [5], result.stderr
+                assert broker.offset_epochs == [(0, 6, 0)], broker.offset_epochs
+            print("PASS group recovery", mode, flush=True)
+            return
         if mode == "throttle-idle":
             assert result.returncode == 0 and not rows, (result.stderr, rows)
             assert time.monotonic() - broker.started < 2, result.stderr
@@ -748,4 +778,4 @@ def check(mode):
 
 
 with concurrent.futures.ThreadPoolExecutor() as pool:
-    list(pool.map(check, sys.argv[2:] or ("position-slow-leaders", "position-backlog", "position-latest", "position-timeout", "partition-connection", "partition-connection-legacy", "request-connection", "transport-connection", "assignment", "leader", "healthy", "short-heartbeat", "short-heartbeat-slow-coordinator", "short-heartbeat-slow-107ms", "short-heartbeat-slow-125ms", "short-heartbeat-slow-130ms", "short-heartbeat-slow-350ms", "short-heartbeat-slow-125ms-revoke", "short-heartbeat-slow-leader", "short-heartbeat-session", "short-heartbeat-session-slow-leader", "short-heartbeat-lost-reply", "short-heartbeat-lost-reply-tls", "short-heartbeat-lost-reply-below-min", "short-heartbeat-lost-reply-after-slow", "short-heartbeat-fragmented-reply", "short-heartbeat-1000ms-slow", "short-heartbeat-fence-during-fetch", "short-heartbeat-fence-commit-backoff", "short-heartbeat-revoke-during-fetch", "short-heartbeat-coord-failover", "short-heartbeat-rediscover-alt-broker", "short-heartbeat-rediscover-silent-broker", "short-heartbeat-slow-metadata", "short-heartbeat-metadata-fallback-socket", "short-heartbeat-slow-offset-fetch", "short-heartbeat-1ms", "short-heartbeat-2ms", "partition-bound", "reset", "reset-fail", "reset-fair", "throttle-idle", "adoption", "metadata", "offsets", "idle-confirmed", "idle-unconfirmed", "bounded", "commit-bound", "follow-commit", "follow-fetch", "follow-partition", "follow-coordinator", "no-join", "no-join-heartbeat", "follow-join")))
+    list(pool.map(check, sys.argv[2:] or ("epoch-divergent", "epoch-resume", "epoch-unknown", "position-slow-leaders", "position-backlog", "position-latest", "position-timeout", "partition-connection", "partition-connection-legacy", "request-connection", "transport-connection", "assignment", "leader", "healthy", "short-heartbeat", "short-heartbeat-slow-coordinator", "short-heartbeat-slow-107ms", "short-heartbeat-slow-125ms", "short-heartbeat-slow-130ms", "short-heartbeat-slow-350ms", "short-heartbeat-slow-125ms-revoke", "short-heartbeat-slow-leader", "short-heartbeat-session", "short-heartbeat-session-slow-leader", "short-heartbeat-lost-reply", "short-heartbeat-lost-reply-tls", "short-heartbeat-lost-reply-below-min", "short-heartbeat-lost-reply-after-slow", "short-heartbeat-fragmented-reply", "short-heartbeat-1000ms-slow", "short-heartbeat-fence-during-fetch", "short-heartbeat-fence-commit-backoff", "short-heartbeat-revoke-during-fetch", "short-heartbeat-coord-failover", "short-heartbeat-rediscover-alt-broker", "short-heartbeat-rediscover-silent-broker", "short-heartbeat-slow-metadata", "short-heartbeat-metadata-fallback-socket", "short-heartbeat-slow-offset-fetch", "short-heartbeat-1ms", "short-heartbeat-2ms", "partition-bound", "reset", "reset-fail", "reset-fair", "throttle-idle", "adoption", "metadata", "offsets", "idle-confirmed", "idle-unconfirmed", "bounded", "commit-bound", "follow-commit", "follow-fetch", "follow-partition", "follow-coordinator", "no-join", "no-join-heartbeat", "follow-join")))
