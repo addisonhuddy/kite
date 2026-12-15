@@ -17,14 +17,26 @@ const Conn = transport.Conn;
 const BrokerAddr = struct { host: []const u8, port: u16 };
 
 fn parseBootstrapServer(server: []const u8) !BrokerAddr {
+    if (std.mem.startsWith(u8, server, "[")) {
+        const end = std.mem.indexOfScalar(u8, server, ']') orelse return error.InvalidBootstrapServer;
+        const literal = server[1..end];
+        _ = std.Io.net.IpAddress.parseIp6(literal, 0) catch return error.InvalidBootstrapServer;
+        const suffix = server[end + 1 ..];
+        if (suffix.len == 0) return .{ .host = literal, .port = 9092 };
+        if (suffix[0] != ':') return error.InvalidBootstrapServer;
+        return .{ .host = literal, .port = try parsePort(suffix[1..]) };
+    }
     const colon = std.mem.lastIndexOfScalar(u8, server, ':') orelse
         return .{ .host = server, .port = 9092 };
     const host = server[0..colon];
-    const port_text = server[colon + 1 ..];
-    if (host.len == 0 or port_text.len == 0) return error.InvalidBootstrapServer;
+    if (host.len == 0) return error.InvalidBootstrapServer;
+    return .{ .host = host, .port = try parsePort(server[colon + 1 ..]) };
+}
+
+fn parsePort(port_text: []const u8) !u16 {
     const port = std.fmt.parseInt(u16, port_text, 10) catch return error.InvalidBootstrapServer;
     if (port == 0) return error.InvalidBootstrapServer;
-    return .{ .host = host, .port = port };
+    return port;
 }
 
 pub const Partition = struct { index: i32, leader: i32 };
@@ -3360,6 +3372,12 @@ test "bootstrap server parser rejects invalid explicit ports" {
     try std.testing.expectError(error.InvalidBootstrapServer, parseBootstrapServer("localhost:nope"));
     try std.testing.expectError(error.InvalidBootstrapServer, parseBootstrapServer("localhost:0"));
     try std.testing.expectError(error.InvalidBootstrapServer, parseBootstrapServer("localhost:65536"));
+    const v6 = try parseBootstrapServer("[::1]:19092");
+    try std.testing.expectEqualStrings("::1", v6.host);
+    try std.testing.expectEqual(@as(u16, 19092), v6.port);
+    try std.testing.expectEqual(@as(u16, 9092), (try parseBootstrapServer("[::1]")).port);
+    for ([_][]const u8{ "[::1", "[::1]x:9092", "[::1]:", "[broker]:9092" }) |invalid|
+        try std.testing.expectError(error.InvalidBootstrapServer, parseBootstrapServer(invalid));
 }
 
 test "group APIs check versions lazily and coordinator cache is group scoped" {

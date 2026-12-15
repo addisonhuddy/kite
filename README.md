@@ -46,6 +46,9 @@ source builds, updates, and shell completions.
 
 ## Quickstart
 
+Use brackets for IPv6 brokers, as in `kite topic list -b '[::1]:9092'`.
+Named cluster settings override matching environment variables before validation.
+
 Use a reachable Kafka 4.0+ broker and a fresh topic you can create, read, and
 write. If you don't have a broker, [run a local one with Docker](https://github.com/addisonhuddy/kite/wiki/Local-Kafka-and-Troubleshooting#run-a-local-broker).
 

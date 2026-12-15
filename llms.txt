@@ -26,7 +26,8 @@ From source: zig build (Zig 0.16.x).
 ## Configure
 
 Precedence: flags > selected cluster settings > environment > YAML defaults or properties file > built-in defaults.
--b HOST:PORT[,HOST:PORT]        brokers
+Only the winning value for each setting is validated.
+-b HOST:PORT[,HOST:PORT]        brokers, e.g. '[::1]:9092'
 BOOTSTRAP_SERVERS               brokers
 SECURITY_PROTOCOL               PLAINTEXT | SSL | SASL_SSL | SASL_PLAINTEXT
 SASL_MECHANISM                  PLAIN | SCRAM-SHA-256 | SCRAM-SHA-512
