@@ -20,6 +20,9 @@ are not part of the build; the release artifact is `zig-out/bin/kite`.
 See the [Common recipes](../README.md#common-recipes) section in the main
 README for the canonical cookbook.
 
+To inspect a broker that exposes only metadata after the handshake, run
+`kite topic list -b localhost:9092`. Listing requires Metadata v12.
+
 ## Resuming a consumer group
 
 Run `kite consume -v -g orders-worker orders` to resume processing. If you see

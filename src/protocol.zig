@@ -65,7 +65,7 @@ pub const ErrorCode = enum(i16) {
     broker_not_available = 8,
     replica_not_available = 9,
     message_too_large = 10,
-    stale_metadata = 11,
+    stale_controller_epoch = 11,
     network_exception = 13,
     group_load_in_progress = 14,
     coordinator_not_available = 15,
@@ -87,7 +87,7 @@ pub const ErrorCode = enum(i16) {
     producer_fenced = 90,
     transactional_id_not_found = 105,
     transaction_abortable = 120,
-    invalid_required_ack = 21,
+    invalid_required_acks = 21,
     topic_authorization_failed = 29,
     cluster_authorization_failed = 31,
     unsupported_sasl_mechanism = 33,
@@ -96,7 +96,7 @@ pub const ErrorCode = enum(i16) {
     topic_already_exists = 36,
     invalid_partitions = 37,
     invalid_replication_factor = 38,
-    invalid_replication_assignment = 39,
+    invalid_replica_assignment = 39,
     invalid_config = 40,
     not_controller = 41,
     invalid_request = 42,
@@ -139,7 +139,7 @@ pub const ErrorCode = enum(i16) {
             .broker_not_available => "BROKER_NOT_AVAILABLE",
             .replica_not_available => "REPLICA_NOT_AVAILABLE",
             .message_too_large => "MESSAGE_TOO_LARGE",
-            .stale_metadata => "STALE_METADATA",
+            .stale_controller_epoch => "STALE_CONTROLLER_EPOCH",
             .network_exception => "NETWORK_EXCEPTION",
             .group_load_in_progress => "COORDINATOR_LOAD_IN_PROGRESS",
             .coordinator_not_available => "COORDINATOR_NOT_AVAILABLE",
@@ -161,7 +161,7 @@ pub const ErrorCode = enum(i16) {
             .producer_fenced => "PRODUCER_FENCED",
             .transactional_id_not_found => "TRANSACTIONAL_ID_NOT_FOUND",
             .transaction_abortable => "TRANSACTION_ABORTABLE",
-            .invalid_required_ack => "INVALID_REQUIRED_ACK",
+            .invalid_required_acks => "INVALID_REQUIRED_ACKS",
             .topic_authorization_failed => "TOPIC_AUTHORIZATION_FAILED",
             .cluster_authorization_failed => "CLUSTER_AUTHORIZATION_FAILED",
             .unsupported_sasl_mechanism => "UNSUPPORTED_SASL_MECHANISM",
@@ -170,7 +170,7 @@ pub const ErrorCode = enum(i16) {
             .topic_already_exists => "TOPIC_ALREADY_EXISTS",
             .invalid_partitions => "INVALID_PARTITIONS",
             .invalid_replication_factor => "INVALID_REPLICATION_FACTOR",
-            .invalid_replication_assignment => "INVALID_REPLICATION_ASSIGNMENT",
+            .invalid_replica_assignment => "INVALID_REPLICA_ASSIGNMENT",
             .invalid_config => "INVALID_CONFIG",
             .not_controller => "NOT_CONTROLLER",
             .invalid_request => "INVALID_REQUEST",
@@ -201,7 +201,6 @@ pub const ErrorCode = enum(i16) {
             .fenced_leader_epoch,
             .unknown_leader_epoch,
             .offset_not_available,
-            .stale_metadata,
             .group_load_in_progress,
             .coordinator_not_available,
             .not_coordinator,
@@ -1695,6 +1694,14 @@ test "tagBuffer skip" {
     var d = Decoder.init(e.written());
     try d.tagBuffer();
     try std.testing.expectEqual(@as(i16, 42), try d.i16v());
+}
+
+test "Kafka controller, acknowledgement and assignment error names" {
+    const stale: ErrorCode = @enumFromInt(11);
+    try std.testing.expectEqualStrings("STALE_CONTROLLER_EPOCH", stale.name());
+    try std.testing.expect(!stale.retriable());
+    try std.testing.expectEqualStrings("INVALID_REQUIRED_ACKS", ErrorCode.name(@enumFromInt(21)));
+    try std.testing.expectEqualStrings("INVALID_REPLICA_ASSIGNMENT", ErrorCode.name(@enumFromInt(39)));
 }
 
 test "election and coordinator errors are retriable" {

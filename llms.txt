@@ -8,6 +8,7 @@ Repository: https://github.com/addisonhuddy/kite
 License: Apache-2.0
 Platforms: Linux x86_64/aarch64, macOS x86_64/arm64
 Brokers: Apache Kafka 4.0+ or a compatible broker implementing the Kafka APIs the command uses
+Topic listing uses Metadata v12. Production requires Produce v11 and consumption requires Fetch v12. Kite checks ListOffsets v8 when resolving offsets or computing lag.
 Security: PLAINTEXT, SSL, SASL_SSL, SASL_PLAINTEXT; SASL PLAIN, SCRAM-SHA-256, SCRAM-SHA-512
 Scope: produce, consume, topic management (list/create/delete/update), consumer group consumption and inspection. kite does not reset/delete groups, manage ACLs, or administer clusters.
 
