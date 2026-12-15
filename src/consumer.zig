@@ -157,10 +157,10 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         var progress = false;
         var failed_leader: ?i32 = null;
         var idle_reached = false;
-        var leader_seen: std.AutoHashMapUnmanaged(i32, void) = .empty;
+        var remaining_leaders: std.AutoHashMapUnmanaged(i32, void) = .empty;
+        for (cursors.items) |cursor| try remaining_leaders.put(round_alloc, cursor.leader, {});
         broker_loop: for (cursors.items) |*cursor| {
-            if (leader_seen.contains(cursor.leader)) continue;
-            try leader_seen.put(round_alloc, cursor.leader, {});
+            if (!remaining_leaders.remove(cursor.leader)) continue;
 
             var parts: std.ArrayListUnmanaged(FetchPart) = .empty;
             for (cursors.items) |*candidate|
@@ -178,6 +178,8 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                     fetch_opts.fetch_wait_ms = 0;
                 } else {
                     fetch_opts.fetch_idle_deadline = last_record.addDuration(.fromMilliseconds(@intCast(idle)));
+                    // Check all leaders for queued records before long-polling.
+                    if (remaining_leaders.count() != 0) fetch_opts.fetch_wait_ms = 0;
                 }
             }
             var leader_progress = false;
@@ -201,7 +203,7 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             if (opts.max_records) |max| if (count >= max) break;
         }
         fetch_round +%= 1;
-        leader_seen.deinit(round_alloc);
+        remaining_leaders.deinit(round_alloc);
         try out.flush();
         if (opts.stats) |s| s.maybeRender();
         if (idle_reached and !progress and failed_leader == null) break;

@@ -62,7 +62,13 @@ class Handler(socketserver.StreamRequestHandler):
                 topic = b"\x00\x00" + text(b"example") + b"\x00" * 17 + b"\x03" + partitions + b"\x00" * 5
                 response = b"\x00" * 4 + b"\x03" + brokers + b"\x00" + pack("i", 1) + b"\x02" + topic + b"\x00"
             elif api == 1:
-                if node == 1:
+                if scenario == "queued":
+                    # Two round trips fit inside --idle unless the empty first
+                    # broker also long-polls before we check the second one.
+                    wait_ms, = struct.unpack_from(">i", req, 15 + struct.unpack_from(">h", req, 8)[0])
+                    time.sleep(0.15 + (wait_ms / 1000 if node == 1 else 0))
+                    parts = [fetch_part(node - 1, records=batch() if node == 2 else b"")]
+                elif node == 1:
                     parts = [fetch_part(0, error=6)]  # NOT_LEADER_OR_FOLLOWER
                 elif metadata_count == 1:
                     time.sleep(0.75)  # The healthy partition is empty past --idle.
@@ -85,15 +91,19 @@ for i, server in enumerate(servers, 1):
     ports[i] = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-result = subprocess.run(
-    [sys.argv[1], "consume", "-v", "--offset", "0", "--idle", "500ms", "-n", "1", "--json", "example"],
-    env={**os.environ, "BOOTSTRAP_SERVERS": f"127.0.0.1:{ports[1]}"},
-    capture_output=True, text=True, timeout=10,
-)
-print(result.stderr, end="")
-print(f"exit={result.returncode}; metadata requests={metadata_count}; "
-      f"Fetch broker sequence={[node for node, api in requests if api == 1]}; stdout={result.stdout.strip()!r}")
-assert result.returncode == 0
-assert metadata_count == 2
-assert [node for node, api in requests if api == 1] == [1, 2, 2]
-assert json.loads(result.stdout)["value"] == "kept"
+for scenario, sequence in (("election", [1, 2, 2]), ("queued", [1, 2])):
+    requests.clear()
+    metadata_count = 0
+    result = subprocess.run(
+        [sys.argv[1], "consume", "-v", "--offset", "0", "--idle", "500ms", "-n", "1", "--json", "example"],
+        env={**os.environ, "BOOTSTRAP_SERVERS": f"127.0.0.1:{ports[1]}"},
+        capture_output=True, text=True, timeout=10,
+    )
+    print(result.stderr, end="")
+    fetches = [node for node, api in requests if api == 1]
+    print(f"{scenario}: exit={result.returncode}, metadata requests={metadata_count}, "
+          f"Fetch broker sequence={fetches}, stdout={result.stdout.strip()!r}")
+    assert result.returncode == 0
+    assert metadata_count == (1 if scenario == "queued" else 2)
+    assert fetches == sequence
+    assert json.loads(result.stdout)["value"] == "kept"
