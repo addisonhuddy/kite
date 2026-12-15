@@ -850,6 +850,10 @@ const GroupSession = struct {
             for (s.owned.items) |*cursor| {
                 if (!cursor.awaiting_position or cursor.offsets_fetched) continue;
                 for (fetched.offsets) |offset| if (offset.partition == cursor.pidx) {
+                    if (offset.code == .unstable_offset_commit) {
+                        if (s.positions_pending_initial) s.c.vlog("group '{s}': waiting for stable offsets on partition {d}", .{ s.opts.group.?, cursor.pidx });
+                        break;
+                    }
                     cursor.offset = offset.offset;
                     cursor.committed = offset.offset;
                     cursor.offsets_fetched = true;

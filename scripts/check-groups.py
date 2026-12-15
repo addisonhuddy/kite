@@ -178,6 +178,29 @@ def check_transactional_offsets():
         print(f"PASS group resumes at offset {expected} after transactional offset {outcome}", flush=True)
 
 
+def check_partial_transactional_offsets():
+    topic = "kite-pending-partition"
+    group = f"{topic}-group"
+    run("topic", "create", "-p", "2", topic)
+    produce(topic, 0, 20)
+    fixture, fixture_errors = start_transaction(topic, group, "abort")
+    try:
+        # Only partition 0 has a pending offset. Drain partition 1 before idle expires.
+        first = consume(group, topic, "-B", "--idle", "1s")
+        assert {r["partition"] for r in first} == {1}, first
+        assert fixture.poll() is None, fixture_errors.read_text()
+        fixture.communicate("\n", timeout=30)
+        assert fixture.returncode == 0, fixture_errors.read_text()
+    finally:
+        if fixture.poll() is None:
+            fixture.kill()
+            fixture.wait()
+    second = consume(group, topic, "-B", "--idle", "1s")
+    assert {r["partition"] for r in second} == {0}, second
+    assert len(first) + len(second) == 20, (first, second)
+    print("PASS stable partitions keep making progress during a pending offset commit", flush=True)
+
+
 def check_transaction_isolation():
     topic = "kite-transaction-isolation"
     split_topic = "kite-transaction-split"
@@ -361,6 +384,7 @@ try:
 
     prepare_transaction_fixture()
     check_transactional_offsets()
+    check_partial_transactional_offsets()
     check_transaction_isolation()
 
     result = subprocess.run([

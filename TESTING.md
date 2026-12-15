@@ -88,6 +88,7 @@ consumers skip aborted and open transactions by default, that
 offsets and group commits respect isolation. A Java producer also holds a
 transactional offset update open during group assignment. The suite checks
 that Kite resumes at the new offset after commit and the prior offset after abort.
+It also checks that other partitions can drain while the transaction is open.
 
 ```sh
 zig build
