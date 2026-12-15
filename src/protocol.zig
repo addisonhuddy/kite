@@ -24,6 +24,7 @@ pub const api_key = struct {
     pub const incremental_alter_configs: i16 = 44;
     pub const sasl_handshake: i16 = 17;
     pub const init_producer_id: i16 = 22;
+    pub const offset_for_leader_epoch: i16 = 23;
     pub const add_partitions_to_txn: i16 = 24;
     pub const end_txn: i16 = 26;
     pub const sasl_authenticate: i16 = 36;
@@ -46,6 +47,7 @@ pub const version = struct {
     pub const sasl_handshake: i16 = 1;
     pub const sasl_authenticate: i16 = 2;
     pub const init_producer_id: i16 = 4;
+    pub const offset_for_leader_epoch: i16 = 4;
     pub const add_partitions_to_txn: i16 = 3;
     pub const end_txn: i16 = 4;
     pub const create_topics: i16 = 7;
@@ -778,7 +780,7 @@ fn groupArrayLen(d: *Decoder) ProtoError!usize {
     return @intCast(n);
 }
 
-pub const GroupOffset = struct { topic: []const u8, partition: i32, offset: i64, code: ErrorCode };
+pub const GroupOffset = struct { topic: []const u8, partition: i32, offset: i64, leader_epoch: i32 = -1, code: ErrorCode };
 pub const FetchedOffsets = struct { group: []const u8, code: ErrorCode, offsets: []GroupOffset };
 
 pub fn offsetFetchResponse(d: *Decoder, alloc: std.mem.Allocator) ProtoError!FetchedOffsets {
@@ -793,11 +795,11 @@ pub fn offsetFetchResponse(d: *Decoder, alloc: std.mem.Allocator) ProtoError!Fet
         for (0..np) |_| {
             const p = try d.i32v();
             const offset = try d.i64v();
-            _ = try d.i32v();
+            const leader_epoch = try d.i32v();
             _ = try d.compactString();
             const code: ErrorCode = @enumFromInt(try d.i16v());
             try d.tagBuffer();
-            try offsets.append(alloc, .{ .topic = topic, .partition = p, .offset = offset, .code = code });
+            try offsets.append(alloc, .{ .topic = topic, .partition = p, .offset = offset, .leader_epoch = leader_epoch, .code = code });
         }
         try d.tagBuffer();
     }
@@ -995,7 +997,7 @@ pub fn offsetFetchRequest(e: *Encoder, req: OffsetFetch) ProtoError!void {
     try e.tagBuffer();
 }
 
-pub const CommitPartition = struct { partition: i32, offset: i64 };
+pub const CommitPartition = struct { partition: i32, offset: i64, leader_epoch: i32 = -1 };
 pub const CommitTopic = struct { name: []const u8, partitions: []const CommitPartition };
 pub const OffsetCommit = struct {
     group: []const u8,
@@ -1016,8 +1018,7 @@ pub fn offsetCommitRequest(e: *Encoder, req: OffsetCommit) ProtoError!void {
         for (t.partitions) |p| {
             try e.i32v(p.partition);
             try e.i64v(p.offset);
-            // TODO: KIP-320: retain and commit the consumed batch's leader epoch.
-            try e.i32v(-1);
+            try e.i32v(p.leader_epoch);
             try e.compactString(null);
             try e.tagBuffer();
         }
@@ -1243,6 +1244,7 @@ pub fn decodeBatches(
     visibility: struct {
         end_offset: ?i64 = null,
         aborted: []AbortedTransaction = &.{},
+        batch_epoch: ?*i32 = null,
     },
     ctx: anytype,
     comptime on_record: fn (@TypeOf(ctx), offset: i64, timestamp_ms: i64, rec: Record) anyerror!void,
@@ -1262,7 +1264,6 @@ pub fn decodeBatches(
         const batch_end = pos + @as(usize, @intCast(batch_length));
         if (batch_length < 49) return error.Truncated;
 
-        _ = std.mem.readInt(i32, records[pos..][0..4], .big); // leader epoch
         const magic = records[pos + 4];
         if (magic != 2) return error.UnsupportedMagic;
         const stored_crc = std.mem.readInt(u32, records[pos + 5 ..][0..4], .big);
@@ -1270,7 +1271,10 @@ pub fn decodeBatches(
         if (crc32c(records[crc_start..batch_end]) != stored_crc) return error.BadCrc;
 
         var d = Decoder.init(records[pos..batch_end]);
-        _ = try d.i32v(); // partition leader epoch
+        const epoch = try d.i32v();
+        // The callback can stop mid-batch at --max. Control and aborted
+        // batches also advance a fully consumed partition's position.
+        if (visibility.batch_epoch) |out| out.* = epoch;
         _ = try d.u8v(); // magic
         _ = try d.u32v();
         const attributes = try d.i16v();

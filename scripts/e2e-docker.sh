@@ -328,6 +328,44 @@ for p in 0 1 2 3; do
 done
 echo "PASS follow discovers new partitions and preserves existing offsets"
 
+python3 - "$FOLLOW_TOPIC-recreated" "$TMP" <<'PY'
+import os, signal, subprocess, sys, time
+from pathlib import Path
+
+topic, tmp = sys.argv[1:]
+kite = "zig-out/bin/kite"
+
+def run(*args, data=None):
+    subprocess.run([kite, *args, topic], input=data, check=True, timeout=15)
+
+run("topic", "create", "-p", "1")
+props = Path(tmp) / "long-fetch.properties"
+props.write_text("fetch.max.wait.ms=3000\n")
+start = time.monotonic()
+idle = subprocess.run([kite, "consume", "-t", "100ms", "--config", str(props), topic],
+                      stdout=subprocess.PIPE, check=True, timeout=2)
+assert not idle.stdout and time.monotonic() - start < 2
+run("produce", data=b"one\ntwo\n")
+with subprocess.Popen([kite, "consume", "-B", "--follow", topic], stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE, env=dict(os.environ, KITE_FOLLOW_METADATA_MS="250")) as follower:
+    try:
+        import select
+        assert select.select([follower.stdout], [], [], 10)[0]
+        assert follower.stdout.read(8) == b"one\ntwo\n"
+        follower.send_signal(signal.SIGSTOP)
+        run("topic", "delete", "-y")
+        time.sleep(1)
+        run("topic", "create", "-p", "1")
+        run("produce", data=b"new1\nnew2\nnew3\n")
+        follower.send_signal(signal.SIGCONT)
+        out, err = follower.communicate(timeout=10)
+        assert follower.returncode == 1 and not out and b"was recreated" in err, (out, err)
+    finally:
+        if follower.poll() is None:
+            follower.kill()
+print("PASS idle caps Fetch and follow stops on replacement topic")
+PY
+
 # CSV over a pipe must yield the same records as file redirection (a pipe's
 # first read is not seekable and used to be mistaken for EOF), including
 # --key column selection; a slow, chunked writer must not truncate or hang.

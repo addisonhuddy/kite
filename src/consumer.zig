@@ -21,6 +21,7 @@ pub const Options = struct {
     follow: bool = false,
     fetch_wait_ms: ?u64 = null,
     fetch_idle_deadline: ?std.Io.Timestamp = null,
+    fetch_topic_id: ?[16]u8 = null,
     start: Start = .latest,
     offset: i64 = 0,
     partition: ?i32 = null,
@@ -53,6 +54,10 @@ pub const Cursor = struct {
     offset: i64,
     emitted: i64 = -1,
     committed: i64 = -1,
+    leader_epoch: i32 = -1,
+    position_epoch: i32 = -1,
+    emitted_epoch: i32 = -1,
+    validate_position: bool = false,
     leader_stale: bool = false,
     awaiting_position: bool = false,
     offsets_fetched: bool = false,
@@ -60,6 +65,17 @@ pub const Cursor = struct {
     initial_fetch_pending: bool = false,
     discovery_fetch_pending: bool = false,
     fetch_recovery_deadline: ?std.Io.Timestamp = null,
+
+    fn updateLeader(cursor: *Cursor, c: *client.Client) void {
+        const part = c.partitionInfo(cursor.pidx) orelse {
+            cursor.leader = -1;
+            return;
+        };
+        if (cursor.leader != part.leader or cursor.leader_epoch != part.epoch)
+            cursor.validate_position = cursor.position_epoch >= 0;
+        cursor.leader = part.leader;
+        cursor.leader_epoch = part.epoch;
+    }
 
     fn fetchSucceeded(cursor: *Cursor) void {
         cursor.fetch_recovery_deadline = null;
@@ -84,7 +100,8 @@ const FetchPart = struct {
 pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     if (opts.group != null) return runGroup(c, opts, out);
     const discover = opts.follow and opts.partition == null;
-    const metadata_ms = if (discover) followMetadataInterval(c.env) else 0;
+    const metadata_ms = if (opts.follow) followMetadataInterval(c.env) else 0;
+    const original_id = c.topic_id;
     var cursors: std.ArrayList(Cursor) = .empty;
     defer cursors.deinit(c.alloc);
     for (c.partitions.items) |p| {
@@ -120,17 +137,22 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         if (opts.max_records) |max| if (count >= max) break;
         if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;
         if (opts.idle_ms) |idle| {
-            const elapsed = last_record.durationTo(std.Io.Timestamp.now(c.io, .awake));
-            // After a leader error, fetch from the refreshed routes before
-            // treating the lack of records as idle.
-            if (retry.started == null and elapsed.toMilliseconds() >= idle) break;
+            if (retry.started == null and last_record.durationTo(.now(c.io, .awake)).toMilliseconds() >= idle) break;
         }
 
         _ = round_arena.reset(.{ .retain_with_limit = round_arena_retain_limit });
         round_alloc = round_arena.allocator();
-        if (discover and last_metadata_refresh.durationTo(.now(c.io, .awake)).toMilliseconds() >= metadata_ms) {
-            try refreshFollowMetadata(c, round_alloc, opts.topic, &cursors);
+        if (opts.follow and last_metadata_refresh.durationTo(.now(c.io, .awake)).toMilliseconds() >= metadata_ms) {
+            if (discover) {
+                try refreshFollowMetadata(c, round_alloc, opts.topic, &cursors);
+            } else {
+                refreshLeaders(c, opts.topic, cursors.items);
+            }
             last_metadata_refresh = .now(c.io, .awake);
+        }
+        if (opts.follow and !std.mem.eql(u8, &original_id, &c.topic_id)) {
+            c.setErr("topic '{s}' was recreated, restart with -B to read the new topic from the beginning", .{opts.topic});
+            return error.FetchFailed;
         }
         var progress = false;
         var failed_leader: ?i32 = null;
@@ -147,8 +169,19 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             if (parts.items.len > 1) std.mem.rotate(FetchPart, parts.items, fetch_round % parts.items.len);
 
             var fetch_opts = opts;
-            if (opts.idle_ms) |idle| fetch_opts.fetch_idle_deadline = last_record.addDuration(.fromMilliseconds(@intCast(idle)));
-            fetchLeaderLegacy(c, round_alloc, fetch_opts, parts.items, out, &scratch, &count, &progress) catch |err| switch (err) {
+            if (opts.follow and !std.mem.allEqual(u8, &original_id, 0))
+                fetch_opts.fetch_topic_id = original_id;
+            if (opts.idle_ms) |idle| {
+                // Give refreshed leaders a chance to deliver already queued
+                // records even when the previous round used up the deadline.
+                if (retry.started != null) {
+                    fetch_opts.fetch_wait_ms = 0;
+                } else {
+                    fetch_opts.fetch_idle_deadline = last_record.addDuration(.fromMilliseconds(@intCast(idle)));
+                }
+            }
+            var leader_progress = false;
+            fetchLeaderLegacy(c, round_alloc, fetch_opts, parts.items, out, &scratch, &count, &leader_progress) catch |err| switch (err) {
                 error.FetchIdleExpired => {
                     idle_reached = true;
                     break :broker_loop;
@@ -161,14 +194,17 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                     return err;
                 },
             };
+            if (leader_progress) {
+                progress = true;
+                last_record = .now(c.io, .awake);
+            }
             if (opts.max_records) |max| if (count >= max) break;
         }
         fetch_round +%= 1;
         leader_seen.deinit(round_alloc);
         try out.flush();
         if (opts.stats) |s| s.maybeRender();
-        if (progress) last_record = std.Io.Timestamp.now(c.io, .awake);
-        if (idle_reached and !progress) break;
+        if (idle_reached and !progress and failed_leader == null) break;
         if (opts.max_records) |max| if (count >= max) break;
         if (failed_leader) |node| {
             if (!retry.pause(c)) {
@@ -469,7 +505,11 @@ const GroupSession = struct {
         var parts: std.ArrayList(protocol.CommitPartition) = .empty;
         defer parts.deinit(alloc);
         for (s.owned.items) |cursor| {
-            if (pendingCommit(cursor)) |offset| try parts.append(alloc, .{ .partition = cursor.pidx, .offset = offset });
+            if (pendingCommit(cursor)) |offset| try parts.append(alloc, .{
+                .partition = cursor.pidx,
+                .offset = offset,
+                .leader_epoch = cursor.emitted_epoch,
+            });
         }
         if (parts.items.len == 0) {
             s.commit_recovery_deadline = null;
@@ -778,12 +818,13 @@ const GroupSession = struct {
             };
             try next.append(s.c.alloc, retained orelse .{
                 .pidx = p,
-                .leader = s.c.partitionLeader(p) orelse -1,
+                .leader = -1,
                 .offset = -1,
                 .awaiting_position = true,
                 .initial_fetch_pending = true,
                 .fetch_recovery_deadline = s.attempt_started.addDuration(.fromMilliseconds(group_session_assumed_ms)),
             });
+            if (retained == null) next.items[next.items.len - 1].updateLeader(s.c);
         }
         var commit_error: ?anyerror = null;
         s.commit(alloc, true) catch |err| {
@@ -856,6 +897,8 @@ const GroupSession = struct {
                     }
                     cursor.offset = offset.offset;
                     cursor.committed = offset.offset;
+                    cursor.position_epoch = if (offset.offset >= 0) offset.leader_epoch else -1;
+                    cursor.validate_position = cursor.position_epoch >= 0;
                     cursor.offsets_fetched = true;
                     cursor.position_attempted = false;
                 };
@@ -886,7 +929,7 @@ const GroupSession = struct {
         if (refresh) {
             try s.c.refreshMetadata(s.opts.topic);
             for (s.owned.items) |*cursor| if (cursor.awaiting_position) {
-                cursor.leader = s.c.partitionLeader(cursor.pidx) orelse -1;
+                cursor.updateLeader(s.c);
                 cursor.leader_stale = false;
             };
             leader = selected.?.leader;
@@ -1511,7 +1554,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                 continue;
             };
             for (session.owned.items) |*cursor| {
-                cursor.leader = c.partitionLeader(cursor.pidx) orelse -1;
+                cursor.updateLeader(c);
                 cursor.leader_stale = false;
             }
         }
@@ -1731,6 +1774,8 @@ fn listOffsetsLeader(
             for (parts) |part| {
                 if (part.pidx == pidx and offset >= 0) {
                     part.cursor.offset = offset;
+                    part.cursor.position_epoch = -1;
+                    part.cursor.validate_position = false;
                     resolved += 1;
                     break;
                 }
@@ -1922,6 +1967,7 @@ fn fetchLeaderLegacy(
 
 const FetchRequestCtx = struct {
     topic: []const u8,
+    topic_id: ?[16]u8 = null,
     parts: []const FetchPart,
     max_wait_ms: u64,
     max_bytes: usize,
@@ -1938,11 +1984,11 @@ fn encodeFetchBody(e: *Encoder, ctx: FetchRequestCtx) protocol.ProtoError!void {
     try e.i32v(0);
     try e.i32v(-1);
     try e.compactArrayLen(1);
-    try e.compactString(ctx.topic);
+    if (ctx.topic_id) |id| try e.raw(&id) else try e.compactString(ctx.topic);
     try e.compactArrayLen(ctx.parts.len);
     for (ctx.parts) |part| {
         try e.i32v(part.pidx);
-        try e.i32v(-1);
+        try e.i32v(part.cursor.leader_epoch);
         try e.i64v(part.cursor.offset);
         try e.i32v(-1);
         try e.i64v(-1);
@@ -1953,6 +1999,59 @@ fn encodeFetchBody(e: *Encoder, ctx: FetchRequestCtx) protocol.ProtoError!void {
     try e.compactArrayLen(0);
     try e.compactString("");
     try e.tagBuffer();
+}
+
+const EpochRequest = struct {
+    topic: []const u8,
+    parts: []const FetchPart,
+};
+
+fn encodeEpochRequest(e: *Encoder, req: EpochRequest) protocol.ProtoError!void {
+    try e.i32v(-1); // ordinary consumer
+    try e.compactArrayLen(1);
+    try e.compactString(req.topic);
+    try e.compactArrayLen(req.parts.len);
+    for (req.parts) |part| {
+        try e.i32v(part.pidx);
+        try e.i32v(part.cursor.leader_epoch);
+        try e.i32v(part.cursor.position_epoch);
+        try e.tagBuffer();
+    }
+    try e.tagBuffer();
+    try e.tagBuffer();
+}
+
+fn validateEpochs(c: *client.Client, req: EpochRequest, body: []const u8) !void {
+    var d = Decoder.init(body);
+    _ = try d.i32v(); // throttle_time_ms
+    if (try d.compactArrayLen() != 1) return error.MalformedResponse;
+    if (!std.mem.eql(u8, try d.compactString() orelse return error.MalformedResponse, req.topic))
+        return error.MalformedResponse;
+    if (try d.compactArrayLen() != req.parts.len) return error.MalformedResponse;
+    for (req.parts) |_| {
+        const code: protocol.ErrorCode = @enumFromInt(try d.i16v());
+        const pidx = try d.i32v();
+        const epoch = try d.i32v();
+        const end = try d.i64v();
+        try d.tagBuffer();
+        const cursor = for (req.parts) |part| {
+            if (part.pidx == pidx) break part.cursor;
+        } else return error.MalformedResponse;
+        if (code.retriable()) continue;
+        if (code != .none) {
+            c.setErr("OffsetForLeaderEpoch partition {d}: {s}", .{ pidx, code.name() });
+            return error.FetchFailed;
+        }
+        if (epoch < 0 or end < cursor.offset) {
+            // Never commit the invalid position during final group cleanup.
+            cursor.emitted = -1;
+            c.setErr("partition {d}: cannot resume offset {d} from leader epoch {d}, broker returned epoch {d} ending at {d}. Check for log truncation and reset the group offset", .{ pidx, cursor.offset, cursor.position_epoch, epoch, end });
+            return error.FetchFailed;
+        }
+        cursor.validate_position = false;
+    }
+    try d.tagBuffer();
+    try d.tagBuffer();
 }
 
 fn fetchLeader(
@@ -1968,14 +2067,52 @@ fn fetchLeader(
     const outcomes = try alloc.alloc(FetchOutcome, parts.len);
     @memset(outcomes, .retry);
     const leader = parts[0].cursor.leader;
+    const saved_deadline = c.group_deadline;
+    if (opts.fetch_idle_deadline) |deadline| c.group_deadline = deadline;
+    defer c.group_deadline = saved_deadline;
     const conn = c.connFor(leader, client.Client.connKey(leader, 0)) catch {
         c.dropNode(leader);
+        if (opts.fetch_idle_deadline != null) {
+            _ = c.groupRemainingMs() catch return error.FetchIdleExpired;
+        }
         return outcomes;
     };
-    const resp = c.sendRequestAlloc(alloc, conn, protocol.api_key.fetch, protocol.version.fetch, FetchRequestCtx{
+    var ready = parts;
+    if (opts.group != null and conn.epoch_lookup) {
+        var pending: std.ArrayList(FetchPart) = .empty;
+        for (parts) |part| if (part.cursor.validate_position) {
+            try pending.append(alloc, part);
+        };
+        if (pending.items.len != 0) {
+            const req = EpochRequest{ .topic = opts.topic, .parts = pending.items };
+            const reply = c.sendRequestAlloc(alloc, conn, protocol.api_key.offset_for_leader_epoch, protocol.version.offset_for_leader_epoch, req, encodeEpochRequest) catch |err| {
+                c.dropConn(client.Client.connKey(leader, 0));
+                if (err == error.WaitHookAborted or err == error.OutOfMemory) return err;
+                return outcomes;
+            };
+            try validateEpochs(c, req, reply.body);
+            // Leave retriable partitions pending while healthy partitions drain.
+            var validated: std.ArrayList(FetchPart) = .empty;
+            for (parts) |part| if (!part.cursor.validate_position) {
+                try validated.append(alloc, part);
+            };
+            if (validated.items.len == 0) return outcomes;
+            ready = validated.items;
+        }
+    }
+    var wait_ms = opts.fetch_wait_ms orelse c.cfg.fetch_max_wait_ms;
+    if (opts.fetch_idle_deadline != null) {
+        const remaining = c.groupRemainingMs() catch return error.FetchIdleExpired;
+        wait_ms = @min(wait_ms, remaining / 2);
+    }
+    var decode_opts = opts;
+    if (!conn.fetch_by_id) decode_opts.fetch_topic_id = null;
+    const version: i16 = if (decode_opts.fetch_topic_id != null) 13 else protocol.version.fetch;
+    const resp = c.sendRequestAlloc(alloc, conn, protocol.api_key.fetch, version, FetchRequestCtx{
         .topic = opts.topic,
-        .parts = parts,
-        .max_wait_ms = opts.fetch_wait_ms orelse c.cfg.fetch_max_wait_ms,
+        .topic_id = decode_opts.fetch_topic_id,
+        .parts = ready,
+        .max_wait_ms = wait_ms,
         .max_bytes = c.cfg.fetch_max_bytes,
         .isolation = opts.isolation,
     }, encodeFetchBody) catch |err| {
@@ -1984,6 +2121,9 @@ fn fetchLeader(
             return err;
         }
         c.dropNode(leader);
+        if (opts.fetch_idle_deadline != null) {
+            _ = c.groupRemainingMs() catch return error.FetchIdleExpired;
+        }
         switch (err) {
             error.ResponseTooLarge => {
                 c.setErr("fetch from broker {d}: response exceeds {d} byte frame limit", .{ leader, transport.max_response_len });
@@ -1997,7 +2137,10 @@ fn fetchLeader(
         }
     };
 
-    return decodeFetch(c, alloc, opts, parts, resp.body, outcomes, out, scratch, count, progress);
+    if (opts.fetch_idle_deadline) |deadline| {
+        if (std.Io.Timestamp.now(c.io, .awake).nanoseconds >= deadline.nanoseconds) return error.FetchIdleExpired;
+    }
+    return decodeFetch(c, alloc, decode_opts, parts, resp.body, outcomes, out, scratch, count, progress);
 }
 
 test "fetch request honors fetch.max.bytes for partition_max_bytes" {
@@ -2073,7 +2216,10 @@ fn decodeFetch(
     var has_partition_error = false;
     var ti: i64 = 0;
     while (ti < topics) : (ti += 1) {
-        _ = try d.compactString();
+        if (opts.fetch_topic_id) |expected| {
+            try d.skip(16);
+            if (!std.mem.eql(u8, &expected, response[d.pos - 16 .. d.pos])) return error.MalformedResponse;
+        } else _ = try d.compactString();
         const nparts = try d.compactArrayLen();
         var pi: i64 = 0;
         while (pi < nparts) : (pi += 1) {
@@ -2119,7 +2265,7 @@ fn decodeFetch(
                 continue;
             }
             if (code != .none) {
-                if (code.retriable()) {
+                if (code.retriable() or (opts.fetch_topic_id != null and code == .unknown_topic_id)) {
                     continue;
                 }
                 c.setErr("fetch partition {d}: {s}", .{ pidx, code.name() });
@@ -2132,6 +2278,8 @@ fn decodeFetch(
             var range = Range{};
             var next_from_batches: ?i64 = null;
             var limited = false;
+            var batch_epoch: i32 = -1;
+            const previous_offset = part.cursor.offset;
             if (records) |blob| {
                 var ctx = RecordSink{
                     .out = out,
@@ -2146,7 +2294,12 @@ fn decodeFetch(
                     .color = opts.color,
                     .scratch = scratch,
                 };
-                next_from_batches = protocol.decodeBatches(alloc, blob, .{ .end_offset = end_offset, .aborted = aborted }, &ctx, onRecord) catch |err| switch (err) {
+                next_from_batches = protocol.decodeBatches(alloc, blob, .{
+                    .end_offset = end_offset,
+                    .aborted = aborted,
+                    .batch_epoch = &batch_epoch,
+                }, &ctx, onRecord) catch |err| switch (err) {
+                    error.RecordLimit => null,
                     error.WriteFailed => return error.WriteFailed,
                     else => {
                         c.setErr("decode fetch partition {d}: {s}", .{ pidx, @errorName(err) });
@@ -2157,16 +2310,27 @@ fn decodeFetch(
             }
             if (range.last) |last| {
                 if (part.cursor.offset <= last + 1) part.cursor.offset = last + 1;
-                if (opts.group != null) part.cursor.emitted = last + 1;
             }
             if (next_from_batches) |next| {
                 if (opts.group == null or !limited) {
                     if (part.cursor.offset < next) part.cursor.offset = next;
                 }
             }
-            if (opts.group != null and !limited) part.cursor.emitted = part.cursor.offset;
+            if (part.cursor.offset > previous_offset) part.cursor.position_epoch = batch_epoch;
+            if (opts.group != null) {
+                part.cursor.emitted = part.cursor.offset;
+                part.cursor.emitted_epoch = part.cursor.position_epoch;
+            }
             part.cursor.discovery_fetch_pending = false;
             outcomes[part_idx] = .success;
+            if (limited) {
+                progress.* = true;
+                // No more requests or decoding after the last requested record.
+                for (outcomes) |*outcome| {
+                    if (outcome.* == .retry) outcome.* = .throttled;
+                }
+                return outcomes;
+            }
             const boundary = if (opts.isolation == .read_committed) "last stable offset" else "high watermark";
             if (range.first != null) {
                 progress.* = true;
@@ -2298,10 +2462,6 @@ fn writeJsonRecordColored(
 
 fn onRecord(ctx: *RecordSink, offset: i64, timestamp_ms: i64, rec: protocol.Record) !void {
     if (offset < ctx.min_offset) return;
-    if (ctx.max) |max| if (ctx.count.* >= max) {
-        ctx.limited = true;
-        return;
-    };
     if (ctx.stats) |s| s.beforeOutput();
     const value = rec.value orelse "";
     switch (ctx.format) {
@@ -2324,6 +2484,10 @@ fn onRecord(ctx: *RecordSink, offset: i64, timestamp_ms: i64, rec: protocol.Reco
     }
     ctx.range.first = ctx.range.first orelse offset;
     ctx.range.last = offset;
+    if (ctx.max) |max| if (ctx.count.* >= max) {
+        ctx.limited = true;
+        return error.RecordLimit;
+    };
 }
 
 fn resetOffset(c: *client.Client, alloc: std.mem.Allocator, opts: Options, cursor: *Cursor, start: Options.Start) !void {
