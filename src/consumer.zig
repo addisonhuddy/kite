@@ -1697,6 +1697,10 @@ fn listOffsetsLeader(
     const leader = parts[0].cursor.leader;
     const key = client.Client.connKey(leader, 0);
     const conn = c.connFor(leader, key) catch return error.RetryFetch;
+    if (!conn.list_offsets_supported) {
+        c.setErr("broker lacks ListOffsets v{d} (api_key {d})", .{ protocol.version.list_offsets, protocol.api_key.list_offsets });
+        return error.FetchFailed;
+    }
     const resp = c.sendRequestAlloc(alloc, conn, protocol.api_key.list_offsets, protocol.version.list_offsets, Ctx{
         .topic = topic,
         .parts = parts,
@@ -2420,6 +2424,7 @@ test "offset reset evicts the ListOffsets socket after timeout or EOF and reconn
         c.brokers.putAssumeCapacity(broker, .{ .host = try alloc.dupe(u8, host), .port = port });
         try c.conns.ensureUnusedCapacity(alloc, 1);
         const conn = try transport.connect(io, alloc, &env, host, port, null, null);
+        conn.list_offsets_supported = true;
         c.conns.putAssumeCapacity(key, conn);
         const peer = try server.accept(io);
         defer peer.close(io);

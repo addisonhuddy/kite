@@ -222,6 +222,7 @@ pub const Conn = struct {
     timeout_ms: u64 = 15000,
     closed: bool = false,
     sasl_auth_version: ?i16 = null,
+    list_offsets_supported: bool = false,
     sasl_renewal: ?SaslRenewal = null,
     ca_lock: std.Io.RwLock,
     tls_client: ?std.crypto.tls.Client,

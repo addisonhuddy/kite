@@ -216,6 +216,7 @@ pub fn main(init: std.process.Init) !void {
     if (produce.txn != null and !cfg.enable_idempotence)
         fatal("--txn requires enable.idempotence=true", .{});
     var cli = client.Client.init(std.heap.page_allocator, io, init.environ_map, &cfg);
+    cli.operation = .produce;
     connectAndResolve(&cli, topic, "write", quiet, true);
     if (produce.txn) |txn_id| {
         installSignalHandlers();
@@ -909,6 +910,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     else
         alloc;
     var cli = client.Client.init(client_alloc, init.io, init.environ_map, &cfg);
+    cli.operation = .consume;
     connectAndResolve(&cli, topic_name, "read", quiet, false);
 
     const stdout_tty = std.Io.File.stdout().isTty(init.io) catch false;

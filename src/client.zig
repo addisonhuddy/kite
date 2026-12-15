@@ -77,6 +77,7 @@ pub const Retry = struct {
 };
 
 pub const Client = struct {
+    operation: enum { admin, produce, consume } = .admin,
     group_deadline: ?std.Io.Timestamp = null,
     wait_hook: ?transport.WaitHook = null,
     control_busy: bool = false,
@@ -406,22 +407,17 @@ pub const Client = struct {
                 return error.SaslHandshakeFailed;
             }
         }
-        for ([_][2]i16{
-            .{ protocol.api_key.produce, protocol.version.produce },
-            .{ protocol.api_key.metadata, protocol.version.metadata },
-            .{ protocol.api_key.fetch, protocol.version.fetch },
-            .{ protocol.api_key.list_offsets, protocol.version.list_offsets },
-        }) |kv| {
-            const r = ranges.get(kv[0]);
-            if (preferredVersion(r, kv[1], kv[1]) == null) {
-                c.setErr(
-                    "broker does not support api_key {d} v{d} (range {d}..{d}) — Kafka 4.0+ required",
-                    .{ kv[0], kv[1], if (r) |x| x.min else -1, if (r) |x| x.max else -1 },
-                );
-                return error.MalformedResponse;
-            }
-        }
         std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
+        errdefer std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
+        try c.requireVersion(protocol.api_key.metadata, protocol.version.metadata, "Metadata");
+        // Only some reads need ListOffsets. Remember the actual leader's capability
+        // even if a different connection later replaces the client's API ranges.
+        conn.list_offsets_supported = c.checkVersion(protocol.api_key.list_offsets, protocol.version.list_offsets);
+        switch (c.operation) {
+            .produce => try c.requireVersion(protocol.api_key.produce, protocol.version.produce, "Produce"),
+            .consume => try c.requireVersion(protocol.api_key.fetch, protocol.version.fetch, "Fetch"),
+            .admin => {},
+        }
     }
 
     const Resp = transport.Response;
@@ -1182,8 +1178,8 @@ pub const Client = struct {
         if (c.checkVersion(key, ver)) return;
         const r = c.api_ranges.get(key);
         c.setErr(
-            "broker lacks {s} v{d} (range {d}..{d})",
-            .{ api_name, ver, if (r) |x| x.min else -1, if (r) |x| x.max else -1 },
+            "broker lacks {s} v{d} (api_key {d}, range {d}..{d})",
+            .{ api_name, ver, key, if (r) |x| x.min else -1, if (r) |x| x.max else -1 },
         );
         return error.AdminFailed;
     }
@@ -1459,7 +1455,6 @@ pub const Client = struct {
             try e.uvarint(0); // topics: null = all topics
         }
         try e.boolean(false); // allow_auto_topic_creation
-        try e.boolean(false); // include_cluster_authorized_operations
         try e.boolean(false); // include_topic_authorized_operations
         try e.tagBuffer();
     }
@@ -2983,16 +2978,14 @@ test "ApiVersions negotiates SASL framing and expiring sessions reauthenticate o
         var corr = start_corr + 1;
         try e.i32v(corr);
         try e.i16v(0);
-        try e.compactArrayLen(if (ca.auth == null) 5 else 6);
+        // Administration on this broker only needs Metadata and SASL.
+        try e.compactArrayLen(if (ca.auth == null) 2 else 3);
         const ranges = [_][3]i16{
-            .{ keys.produce, 0, versions.produce },
             .{ keys.metadata, 0, versions.metadata },
-            .{ keys.fetch, 0, versions.fetch },
-            .{ keys.list_offsets, 0, versions.list_offsets },
             .{ keys.sasl_handshake, 0, ca.handshake },
             .{ keys.sasl_authenticate, 0, ca.auth orelse 0 },
         };
-        for (ranges[0..if (ca.auth == null) 5 else 6]) |range| {
+        for (ranges[0..if (ca.auth == null) 2 else 3]) |range| {
             for (range) |n| try e.i16v(n);
             try e.tagBuffer();
         }
@@ -3360,6 +3353,16 @@ test "bootstrap server parser rejects invalid explicit ports" {
     try std.testing.expectError(error.InvalidBootstrapServer, parseBootstrapServer("localhost:nope"));
     try std.testing.expectError(error.InvalidBootstrapServer, parseBootstrapServer("localhost:0"));
     try std.testing.expectError(error.InvalidBootstrapServer, parseBootstrapServer("localhost:65536"));
+}
+
+test "Metadata v12 has only two flags before the tag buffer" {
+    var e = Encoder.init(std.testing.allocator);
+    defer e.deinit();
+    try Client.metadataBody(&e, null);
+    try std.testing.expectEqualStrings("\x00\x00\x00\x00", e.written());
+    e.reset();
+    try Client.metadataBody(&e, "t");
+    try std.testing.expectEqualStrings("\x02" ++ "\x00" ** 16 ++ "\x02t\x00\x00\x00\x00", e.written());
 }
 
 test "group APIs check versions lazily and coordinator cache is group scoped" {
