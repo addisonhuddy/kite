@@ -281,8 +281,25 @@ fn tcpConnect(io: std.Io, host: []const u8, port: u16, deadline: ?std.Io.Timesta
     return s;
 }
 
+fn resolveAddress(io: std.Io, host: []const u8, port: u16) !std.Io.net.IpAddress {
+    if (std.mem.indexOfScalar(u8, host, '%')) |sep| {
+        const scope = host[sep + 1 ..];
+        if (scope.len > 0 and std.mem.indexOfNone(u8, scope, "0123456789") == null) {
+            var address = try std.Io.net.Ip6Address.parse(host[0..sep], port);
+            address.interface.index = try std.fmt.parseInt(u32, scope, 10);
+            return .{ .ip6 = address };
+        }
+    }
+    return std.Io.net.IpAddress.resolve(io, host, port);
+}
+
+test "numeric IPv6 scopes are interface indices" {
+    const address = try resolveAddress(std.testing.io, "fe80::1%12", 9092);
+    try std.testing.expectEqual(@as(u32, 12), address.ip6.interface.index);
+}
+
 fn openStream(io: std.Io, host: []const u8, port: u16, deadline: ?std.Io.Timestamp) !std.Io.net.Stream {
-    if (std.Io.net.IpAddress.resolve(io, host, port)) |address| {
+    if (resolveAddress(io, host, port)) |address| {
         if (deadline) |dl| return connectAddress(io, address, dl);
         return address.connect(io, .{ .mode = .stream });
     } else |_| {}
