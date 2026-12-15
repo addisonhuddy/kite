@@ -2311,8 +2311,23 @@ pub const Client = struct {
             }
             if (new_parts.items.len > 0) try c.addPartitionsToTxn(topic, new_parts.items);
         }
-        for (parts, 0..) |pi, i| {
-            const pidx: i32 = @intCast(pi);
+        var delayed: std.ArrayListUnmanaged(usize) = .empty;
+        defer delayed.deinit(c.alloc);
+        var next: usize = 0;
+        while (next < parts.len or delayed.items.len != 0) {
+            const fresh = next < parts.len;
+            const i = if (fresh) blk: {
+                next += 1;
+                break :blk next - 1;
+            } else blk: {
+                var best: usize = 0;
+                for (delayed.items, 0..) |idx, j| {
+                    if (c.throttleUntil(@intCast(parts[idx])) < c.throttleUntil(@intCast(parts[delayed.items[best]])))
+                        best = j;
+                }
+                break :blk delayed.orderedRemove(best);
+            };
+            const pidx: i32 = @intCast(parts[i]);
             // The SASL exchange must not read outstanding Produce responses.
             if (c.inflight.get(pidx)) |inf| {
                 if (c.conns.get(inf.key)) |conn| {
@@ -2330,6 +2345,10 @@ pub const Client = struct {
                 try c.produceDrainStop(topic, .{ .partition_inflight = .{ .pidx = pidx, .max = limit - 1 } });
             }
             try c.produceDrainStop(topic, .ready);
+            if (fresh and c.produce_throttles.count() > 0 and c.throttleUntil(pidx) > std.Io.Timestamp.now(c.io, .awake).nanoseconds) {
+                try delayed.append(c.alloc, i);
+                continue;
+            }
             const leader = if (c.inflight.get(pidx)) |inf| inf.node else c.partitionLeader(pidx);
             if (leader) |node| try c.waitForProduce(node, null);
             var o: Outstanding = .{
@@ -2514,7 +2533,15 @@ pub const Client = struct {
 
             const items = try retry.toOwnedSlice(c.alloc);
             defer c.alloc.free(items);
-            for (items) |*pp| {
+            for (items, 0..) |*pp, i| {
+                // Retry ready brokers first, preserving per-partition order.
+                if (c.produce_throttles.count() > 0 and c.throttleUntil(pp.pidx) > std.Io.Timestamp.now(c.io, .awake).nanoseconds) {
+                    var best = i;
+                    for (items[i + 1 ..], i + 1..) |candidate, j| {
+                        if (c.throttleUntil(candidate.pidx) < c.throttleUntil(items[best].pidx)) best = j;
+                    }
+                    std.mem.rotate(PendingPart, items[i .. best + 1], best - i);
+                }
                 // A later sequence must not pass an earlier failed batch.
                 var blocked = false;
                 for (retry.items) |pending| {
@@ -2800,6 +2827,12 @@ pub const Client = struct {
 
         try transport.sendv(conn, parts.items);
         return protocol.lastCorrelationId();
+    }
+
+    fn throttleUntil(c: *Client, pidx: i32) i96 {
+        if (c.produce_throttles.count() == 0) return 0;
+        const node = if (c.inflight.get(pidx)) |inf| inf.node else c.partitionLeader(pidx) orelse return 0;
+        return if (c.produce_throttles.get(node)) |until| until.nanoseconds else 0;
     }
 
     fn waitForProduce(c: *Client, node: i32, retry_start: ?std.Io.Timestamp) !void {
