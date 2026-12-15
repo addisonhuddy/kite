@@ -77,7 +77,16 @@ pub const Retry = struct {
 };
 
 pub const Client = struct {
-    operation: enum { admin, produce, consume } = .admin,
+    operation: union(enum) {
+        metadata,
+        produce,
+        consume,
+        list_groups,
+        describe_group,
+        create,
+        delete,
+        update: struct { partitions: bool, configs: bool },
+    } = .metadata,
     group_deadline: ?std.Io.Timestamp = null,
     wait_hook: ?transport.WaitHook = null,
     control_busy: bool = false,
@@ -414,13 +423,33 @@ pub const Client = struct {
         try c.requireVersion(protocol.api_key.metadata, protocol.version.metadata, "Metadata");
         // ListOffsets is optional and must be checked on the actual leader.
         conn.list_offsets_supported = c.checkVersion(protocol.api_key.list_offsets, protocol.version.list_offsets);
-        switch (c.operation) {
-            .produce => try c.requireVersion(protocol.api_key.produce, protocol.version.produce, "Produce"),
-            .consume => try c.requireVersion(protocol.api_key.fetch, protocol.version.fetch, "Fetch"),
-            .admin => {},
-        }
+        if (role == .control or c.operation == .produce or c.operation == .consume)
+            try c.requireCommandApis();
         // A fetch leader's capabilities must never gate coordinator requests.
         if (role == .broker) std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
+    }
+
+    fn requireCommandApis(c: *Client) !void {
+        const keys = protocol.api_key;
+        const versions = protocol.version;
+        switch (c.operation) {
+            .metadata => {},
+            .produce => try c.requireVersion(keys.produce, versions.produce, "Produce"),
+            .consume => try c.requireVersion(keys.fetch, versions.fetch, "Fetch"),
+            .list_groups => try c.requireVersion(keys.list_groups, versions.list_groups, "ListGroups"),
+            .describe_group => {
+                try c.requireVersion(keys.find_coordinator, versions.find_coordinator, "FindCoordinator");
+                try c.requireVersion(keys.offset_fetch, versions.offset_fetch, "OffsetFetch");
+                if (!c.checkVersion(keys.consumer_group_describe, versions.consumer_group_describe))
+                    try c.requireVersion(keys.describe_groups, versions.describe_groups, "DescribeGroups");
+            },
+            .create => try c.requireVersion(keys.create_topics, versions.create_topics, "CreateTopics"),
+            .delete => try c.requireVersion(keys.delete_topics, versions.delete_topics, "DeleteTopics"),
+            .update => |updates| {
+                if (updates.partitions) try c.requireVersion(keys.create_partitions, versions.create_partitions, "CreatePartitions");
+                if (updates.configs) try c.requireVersion(keys.incremental_alter_configs, versions.incremental_alter_configs, "IncrementalAlterConfigs");
+            },
+        }
     }
 
     const Resp = transport.Response;
@@ -2997,10 +3026,16 @@ test "ApiVersions negotiates SASL framing and expiring sessions reauthenticate o
         try Broker.write(&writer.interface, e.written());
         try Broker.replyAuth(&writer.interface, &e, ca, &corr);
 
-        try c.postConnect(conn, .control);
+        const secondary = ca.auth == null;
+        if (secondary) try c.api_ranges.put(alloc, keys.offset_commit, .{ .min = 0, .max = versions.offset_commit });
+        try c.postConnect(conn, if (secondary) .broker else .control);
         try std.testing.expectEqual(ca.auth, conn.sasl_auth_version);
         try std.testing.expectEqual(ca.lifetime_ms != 0, conn.sasl_renewal != null);
-        try std.testing.expectEqual(ca.auth != null, c.checkVersion(keys.sasl_authenticate, 1));
+        if (secondary) {
+            try std.testing.expect(c.checkVersion(keys.offset_commit, versions.offset_commit));
+        } else {
+            try std.testing.expect(c.checkVersion(keys.sasl_authenticate, 1));
+        }
         corr = start_corr + 1;
         var d = try Broker.read(&reader.interface, &frame_buf);
         try Broker.header(&d, keys.api_versions, versions.api_versions, corr, true);

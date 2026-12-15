@@ -1230,6 +1230,7 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
     };
     var cfg = loadConfig(init, alloc, opts.common, &dummy_source);
     var c = client.Client.init(alloc, init.io, init.environ_map, &cfg);
+    c.operation = if (opts.action == .list) .list_groups else .describe_group;
     c.bootstrap() catch fatalErr(&c, "could not reach any bootstrap server");
     var buf: [4096]u8 = undefined;
     var writer = std.Io.File.stdout().writer(init.io, &buf);
@@ -1511,6 +1512,15 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
 
     var cfg = loadConfig(init, alloc, topic.common, &dummy_source);
     var cli = client.Client.init(alloc, init.io, init.environ_map, &cfg);
+    cli.operation = switch (topic.action) {
+        .list => .metadata,
+        .create => .create,
+        .delete => .delete,
+        .update => .{ .update = .{
+            .partitions = topic.partitions != null,
+            .configs = topic.set.len + topic.unset.len > 0,
+        } },
+    };
     cli.bootstrap() catch fatalErr(&cli, "could not reach any bootstrap server");
 
     switch (topic.action) {
