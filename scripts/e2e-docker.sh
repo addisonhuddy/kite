@@ -443,7 +443,13 @@ set -e
 zig-out/bin/kite topic create --if-not-exists "$TT" 2>/dev/null \
     || fail "topic: create --if-not-exists did not exit 0"
 
-zig-out/bin/kite topic update --partitions 5 "$TT" 2>/dev/null \
+if zig-out/bin/kite topic update -p 5 --set retention.ms=oops "$TT" 2>"$TERR"; then
+    fail "topic: invalid combined update succeeded"
+fi
+grep -q INVALID_CONFIG "$TERR" || fail "topic: expected INVALID_CONFIG"
+line=$(zig-out/bin/kite topic list --json | grep -F "\"name\":\"$TT\"")
+grep -q '"partitions":3,' <<<"$line" || fail "topic: invalid update increased partition count"
+zig-out/bin/kite topic update --partitions 5 --set retention.ms=3600000 "$TT" 2>/dev/null \
     || fail "topic: update --partitions 5 failed"
 # CreatePartitions can succeed before the broker publishes the new metadata.
 deadline=$((SECONDS + 15))
@@ -457,7 +463,7 @@ while (( (remaining = deadline - SECONDS) > 0 )); do
 done
 grep -q '"partitions":5,' <<<"$line" || fail "topic: partitions not 5 after update: [$line]"
 
-zig-out/bin/kite topic update --set retention.ms=7200000 "$TT" 2>/dev/null \
+zig-out/bin/kite topic update -p 5 --set retention.ms=7200000 "$TT" 2>/dev/null \
     || fail "topic: update --set failed"
 docker exec "$NAME" /opt/kafka/bin/kafka-configs.sh \
     --bootstrap-server localhost:9092 --entity-type topics \

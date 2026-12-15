@@ -1370,6 +1370,7 @@ pub const Client = struct {
         api: []const u8,
         t: []const u8,
         count: i32 = 0,
+        validate_only: bool = false,
         set: []const protocol.ConfigEntry = &.{},
         unset: []const []const u8 = &.{},
     };
@@ -1409,7 +1410,7 @@ pub const Client = struct {
                 try e.tagBuffer();
             }
             try e.tagBuffer();
-            try e.boolean(false); // validate_only
+            try e.boolean(r.validate_only);
             try e.tagBuffer();
         }
     }
@@ -1484,11 +1485,12 @@ pub const Client = struct {
 
     /// Apply --set/--unset topic configs (IncrementalAlterConfigs v1): one
     /// resource (type TOPIC=2) with one op per entry, SET=0 / DELETE=1.
-    pub fn alterTopicConfigs(c: *Client, topic: []const u8, set: []const protocol.ConfigEntry, unset: []const []const u8) !void {
+    pub fn alterTopicConfigs(c: *Client, topic: []const u8, set: []const protocol.ConfigEntry, unset: []const []const u8, validate_only: bool) !void {
         try c.adminRequest(.{
             .key = protocol.api_key.incremental_alter_configs,
             .ver = protocol.version.incremental_alter_configs,
             .api = "IncrementalAlterConfigs",
+            .validate_only = validate_only,
             .t = topic,
             .set = set,
             .unset = unset,

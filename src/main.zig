@@ -728,10 +728,15 @@ fn done(comptime fmt: []const u8, args: anytype) void {
         out("kite: " ++ fmt ++ "\n", args);
 }
 
+fn stdoutFailed() noreturn {
+    if (stdoutClosed()) std.process.exit(0);
+    fatal("cannot write stdout", .{});
+}
+
 fn writeStyledOut(w: *std.Io.Writer, color: bool, code: []const u8, text: []const u8) void {
-    if (color) w.writeAll(code) catch {};
-    w.writeAll(text) catch {};
-    if (color) w.writeAll(term.reset) catch {};
+    if (color) w.writeAll(code) catch stdoutFailed();
+    w.writeAll(text) catch stdoutFailed();
+    if (color) w.writeAll(term.reset) catch stdoutFailed();
 }
 
 const search_path_hint = "./kite.yaml, ./kite.properties, $XDG_CONFIG_HOME/kite/, ~/.config/kite/";
@@ -1094,35 +1099,35 @@ fn runCluster(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     if (common.format == .json) {
         var jb: std.Io.Writer.Allocating = .init(alloc);
         const jw = &jb.writer;
-        jw.writeAll("{\"file\":") catch {};
-        json.writeString(jw, source.file.?) catch {};
-        jw.writeAll(",\"current\":") catch {};
-        if (targets.selected) |t| json.writeString(jw, t) catch {} else jw.writeAll("null") catch {};
-        jw.writeAll(",\"clusters\":[") catch {};
+        jw.writeAll("{\"file\":") catch stdoutFailed();
+        json.writeString(jw, source.file.?) catch stdoutFailed();
+        jw.writeAll(",\"current\":") catch stdoutFailed();
+        if (targets.selected) |t| json.writeString(jw, t) catch stdoutFailed() else jw.writeAll("null") catch stdoutFailed();
+        jw.writeAll(",\"clusters\":[") catch stdoutFailed();
         for (targets.names, 0..) |t, i| {
-            if (i > 0) jw.writeByte(',') catch {};
-            json.writeString(jw, t) catch {};
+            if (i > 0) jw.writeByte(',') catch stdoutFailed();
+            json.writeString(jw, t) catch stdoutFailed();
         }
-        jw.writeAll("]}\n") catch {};
+        jw.writeAll("]}\n") catch stdoutFailed();
         if (term.detect(init.io, std.Io.File.stdout(), init.environ_map))
-            term.writeJsonColored(outw, jb.written()) catch {}
+            term.writeJsonColored(outw, jb.written()) catch stdoutFailed()
         else
-            outw.writeAll(jb.written()) catch {};
+            outw.writeAll(jb.written()) catch stdoutFailed();
     } else if (std.Io.File.stdout().isTty(init.io) catch false) {
         const out_color = term.detect(init.io, std.Io.File.stdout(), init.environ_map);
         for (targets.names) |t| {
             if (targets.selected) |sel| {
                 if (std.mem.eql(u8, sel, t)) {
                     writeStyledOut(outw, out_color, term.green, "*");
-                    outw.writeByte(' ') catch {};
+                    outw.writeByte(' ') catch stdoutFailed();
                     writeStyledOut(outw, out_color, term.bold, t);
-                    outw.writeByte('\n') catch {};
+                    outw.writeByte('\n') catch stdoutFailed();
                     continue;
                 }
             }
-            outw.writeAll("  ") catch {};
-            outw.writeAll(t) catch {};
-            outw.writeByte('\n') catch {};
+            outw.writeAll("  ") catch stdoutFailed();
+            outw.writeAll(t) catch stdoutFailed();
+            outw.writeByte('\n') catch stdoutFailed();
         }
         if (!common.quiet) {
             term.color.enabled = std.Io.File.stderr().isTty(init.io) catch false;
@@ -1133,11 +1138,11 @@ fn runCluster(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         }
     } else {
         for (targets.names) |t| {
-            outw.writeAll(t) catch {};
+            outw.writeAll(t) catch stdoutFailed();
             if (targets.selected) |sel| {
-                if (std.mem.eql(u8, sel, t)) outw.writeAll(" *") catch {};
+                if (std.mem.eql(u8, sel, t)) outw.writeAll(" *") catch stdoutFailed();
             }
-            outw.writeByte('\n') catch {};
+            outw.writeByte('\n') catch stdoutFailed();
         }
         if (!common.quiet) {
             term.color.enabled = std.Io.File.stderr().isTty(init.io) catch false;
@@ -1147,7 +1152,7 @@ fn runCluster(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
                 note("clusters from {s}", .{source.file.?});
         }
     }
-    outw.flush() catch {};
+    outw.flush() catch stdoutFailed();
     std.process.exit(0);
 }
 
@@ -1239,23 +1244,23 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
     var writer = std.Io.File.stdout().writer(init.io, &buf);
     const outw = &writer.interface;
     const as_json = opts.common.format == .json;
-    const tty = std.Io.File.stdout().isTty(init.io) catch false;
+    const tty = opts.common.format == .auto and (std.Io.File.stdout().isTty(init.io) catch false);
     if (opts.action == .list) {
         const groups = c.listGroups(alloc, opts.all) catch fatalErr(&c, "could not list groups");
         var human_rows: std.ArrayList([2][]const u8) = .empty;
         for (groups) |g| {
             if (as_json) {
-                outw.writeAll("{\"group\":") catch {};
-                json.writeString(outw, g.group) catch {};
-                outw.writeAll(",\"state\":") catch {};
-                json.writeString(outw, g.state) catch {};
-                outw.writeAll(",\"type\":") catch {};
-                json.writeString(outw, g.group_type) catch {};
-                outw.writeAll("}\n") catch {};
+                outw.writeAll("{\"group\":") catch stdoutFailed();
+                json.writeString(outw, g.group) catch stdoutFailed();
+                outw.writeAll(",\"state\":") catch stdoutFailed();
+                json.writeString(outw, g.state) catch stdoutFailed();
+                outw.writeAll(",\"type\":") catch stdoutFailed();
+                json.writeString(outw, g.group_type) catch stdoutFailed();
+                outw.writeAll("}\n") catch stdoutFailed();
             } else human_rows.append(alloc, .{ groupText(alloc, g.group), groupText(alloc, g.state) }) catch oom();
         }
-        if (!as_json) writeGroupTable(2, outw, .{ "GROUP", "STATE" }, human_rows.items, tty) catch {};
-        outw.flush() catch {};
+        if (!as_json) writeGroupTable(2, outw, .{ "GROUP", "STATE" }, human_rows.items, tty) catch stdoutFailed();
+        outw.flush() catch stdoutFailed();
         if (!opts.common.quiet) note("{d} group(s)", .{groups.len});
         std.process.exit(0);
     }
@@ -1318,21 +1323,21 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
             }
             const lag = groupLag(r.committed, end);
             if (as_json) {
-                outw.writeAll("{\"group\":") catch {};
-                json.writeString(outw, group) catch {};
-                outw.writeAll(",\"topic\":") catch {};
-                json.writeString(outw, topic) catch {};
-                outw.print(",\"partition\":{d},\"committed\":", .{r.partition}) catch {};
-                if (r.committed < 0) outw.writeAll("null") catch {} else outw.print("{d}", .{r.committed}) catch {};
-                outw.writeAll(",\"end\":") catch {};
-                if (end) |latest| outw.print("{d}", .{latest}) catch {} else outw.writeAll("null") catch {};
-                outw.writeAll(",\"lag\":") catch {};
-                if (lag) |value| outw.print("{d}", .{value}) catch {} else outw.writeAll("null") catch {};
-                outw.writeAll(",\"member_id\":") catch {};
-                json.writeString(outw, r.member) catch {};
-                outw.writeAll(",\"client_id\":") catch {};
-                json.writeString(outw, r.client_id) catch {};
-                outw.writeAll("}\n") catch {};
+                outw.writeAll("{\"group\":") catch stdoutFailed();
+                json.writeString(outw, group) catch stdoutFailed();
+                outw.writeAll(",\"topic\":") catch stdoutFailed();
+                json.writeString(outw, topic) catch stdoutFailed();
+                outw.print(",\"partition\":{d},\"committed\":", .{r.partition}) catch stdoutFailed();
+                if (r.committed < 0) outw.writeAll("null") catch stdoutFailed() else outw.print("{d}", .{r.committed}) catch stdoutFailed();
+                outw.writeAll(",\"end\":") catch stdoutFailed();
+                if (end) |latest| outw.print("{d}", .{latest}) catch stdoutFailed() else outw.writeAll("null") catch stdoutFailed();
+                outw.writeAll(",\"lag\":") catch stdoutFailed();
+                if (lag) |value| outw.print("{d}", .{value}) catch stdoutFailed() else outw.writeAll("null") catch stdoutFailed();
+                outw.writeAll(",\"member_id\":") catch stdoutFailed();
+                json.writeString(outw, r.member) catch stdoutFailed();
+                outw.writeAll(",\"client_id\":") catch stdoutFailed();
+                json.writeString(outw, r.client_id) catch stdoutFailed();
+                outw.writeAll("}\n") catch stdoutFailed();
             } else {
                 human_rows.append(alloc, .{
                     group_text,
@@ -1347,8 +1352,8 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
             }
         }
     }
-    if (!as_json) writeGroupTable(8, outw, .{ "GROUP", "TOPIC", "PARTITION", "COMMITTED", "END", "LAG", "MEMBER_ID", "CLIENT_ID" }, human_rows.items, tty) catch {};
-    outw.flush() catch {};
+    if (!as_json) writeGroupTable(8, outw, .{ "GROUP", "TOPIC", "PARTITION", "COMMITTED", "END", "LAG", "MEMBER_ID", "CLIENT_ID" }, human_rows.items, tty) catch stdoutFailed();
+    outw.flush() catch stdoutFailed();
     if (!opts.common.quiet) note("{s}: {s}, {d} partition(s)", .{ group_text, groupText(alloc, described.state), reported });
     std.process.exit(0);
 }
@@ -1543,29 +1548,29 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
                     if (t.name.len > width) width = t.name.len;
                 }
                 writeStyledOut(outw, out_color, term.bold, "TOPIC");
-                outw.splatByteAll(' ', width - "TOPIC".len) catch {};
-                outw.writeAll("  ") catch {};
+                outw.splatByteAll(' ', width - "TOPIC".len) catch stdoutFailed();
+                outw.writeAll("  ") catch stdoutFailed();
                 writeStyledOut(outw, out_color, term.bold, "PARTITIONS");
-                outw.writeAll("  ") catch {};
+                outw.writeAll("  ") catch stdoutFailed();
                 writeStyledOut(outw, out_color, term.bold, "REPLICATION");
-                outw.writeByte('\n') catch {};
+                outw.writeByte('\n') catch stdoutFailed();
                 for (topics) |t| {
                     if (t.internal and !topic.all) {
                         hidden += 1;
                         continue;
                     }
                     shown += 1;
-                    if (t.internal and out_color) outw.writeAll(term.dim) catch {};
+                    if (t.internal and out_color) outw.writeAll(term.dim) catch stdoutFailed();
                     writeStyledOut(outw, out_color and !t.internal, term.cyan, t.name);
-                    outw.splatByteAll(' ', width - t.name.len) catch {};
-                    outw.print("  {d:>10}  {d:>11}", .{ t.partitions, t.replication_factor }) catch {};
+                    outw.splatByteAll(' ', width - t.name.len) catch stdoutFailed();
+                    outw.print("  {d:>10}  {d:>11}", .{ t.partitions, t.replication_factor }) catch stdoutFailed();
                     if (t.internal) {
-                        outw.writeAll("  internal") catch {};
-                        if (out_color) outw.writeAll(term.reset) catch {};
+                        outw.writeAll("  internal") catch stdoutFailed();
+                        if (out_color) outw.writeAll(term.reset) catch stdoutFailed();
                     }
-                    outw.writeByte('\n') catch {};
+                    outw.writeByte('\n') catch stdoutFailed();
                 }
-                outw.flush() catch {};
+                outw.flush() catch stdoutFailed();
                 if (!quiet) {
                     if (shown == 0) {
                         note("{s}", .{"no topics"});
@@ -1585,21 +1590,21 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
                 if (topic.common.format == .json) {
                     var jb: [512]u8 = undefined;
                     var jw: std.Io.Writer = .fixed(&jb);
-                    jw.writeAll("{\"name\":") catch {};
-                    json.writeString(&jw, t.name) catch {};
+                    jw.writeAll("{\"name\":") catch stdoutFailed();
+                    json.writeString(&jw, t.name) catch stdoutFailed();
                     jw.print(",\"partitions\":{d},\"replication_factor\":{d},\"internal\":{s}}}\n", .{
                         t.partitions, t.replication_factor, if (t.internal) "true" else "false",
-                    }) catch {};
+                    }) catch stdoutFailed();
                     if (term.detect(init.io, std.Io.File.stdout(), init.environ_map))
-                        term.writeJsonColored(outw, jw.buffered()) catch {}
+                        term.writeJsonColored(outw, jw.buffered()) catch stdoutFailed()
                     else
-                        outw.writeAll(jw.buffered()) catch {};
+                        outw.writeAll(jw.buffered()) catch stdoutFailed();
                 } else {
-                    outw.writeAll(t.name) catch {};
-                    outw.writeByte('\n') catch {};
+                    outw.writeAll(t.name) catch stdoutFailed();
+                    outw.writeByte('\n') catch stdoutFailed();
                 }
             }
-            outw.flush() catch {};
+            outw.flush() catch stdoutFailed();
             if (shown == 0 and !quiet) note("{s}", .{"no topics"});
             std.process.exit(0);
         },
@@ -1654,13 +1659,24 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
         },
         .update => {
             const name = topic.topics[0];
+            const nconfigs = topic.set.len + topic.unset.len;
+            var grew = false;
             if (topic.partitions) |n| {
-                cli.createPartitions(name, n) catch |err| updateErr(&cli, alloc, name, err);
+                if (nconfigs > 0) {
+                    cli.alterTopicConfigs(name, topic.set, topic.unset, true) catch |err| updateErr(&cli, alloc, name, err);
+                    cli.refreshMetadata(name) catch |err| updateErr(&cli, alloc, name, err);
+                }
+                if (nconfigs == 0 or cli.partitionCount() != n) {
+                    cli.createPartitions(name, n) catch |err| updateErr(&cli, alloc, name, err);
+                    grew = true;
+                }
                 if (!quiet) done("topic '{s}' now has {d} partition(s)", .{ name, n });
             }
-            const nconfigs = topic.set.len + topic.unset.len;
             if (nconfigs > 0) {
-                cli.alterTopicConfigs(name, topic.set, topic.unset) catch |err| updateErr(&cli, alloc, name, err);
+                cli.alterTopicConfigs(name, topic.set, topic.unset, false) catch |err| {
+                    if (grew) errLine("partitions increased on '{s}', retry the config changes without --partitions", .{name});
+                    updateErr(&cli, alloc, name, err);
+                };
                 if (!quiet) done("updated {d} config(s) on topic '{s}'", .{ nconfigs, name });
             }
             std.process.exit(0);
