@@ -75,6 +75,7 @@ stderr. `-B` reads existing records; `-n 1` caps the record count and
 
 When a transaction is updating a group's offsets, `kite consume -g GROUP` waits
 for the transaction to commit or abort before resuming those partitions.
+It can still read from partitions with stable offsets.
 
 Run `kite --help` or `kite <command> --help` for flags. kite supports
 PLAINTEXT, TLS, and SASL (PLAIN and SCRAM-SHA-256/512). It doesn't manage ACLs
