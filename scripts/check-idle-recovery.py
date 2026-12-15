@@ -56,6 +56,9 @@ class Handler(socketserver.StreamRequestHandler):
                 response = b"\x00\x00\x05" + versions + b"\x00" * 5
             elif api == 3:
                 metadata_count += 1
+                if scenario == "silent-metadata" and metadata_count > 1:
+                    time.sleep(3)
+                    return
                 brokers = b"".join(pack("i", i) + text(b"127.0.0.1") + pack("i", port) + b"\x00\x00" for i, port in ports.items())
                 leaders = (1 if metadata_count == 1 else 2, 2)
                 partitions = b"".join(pack("hiii", 0, i, leader, metadata_count) + b"\x01\x01\x01\x00" for i, leader in enumerate(leaders))
@@ -68,7 +71,10 @@ class Handler(socketserver.StreamRequestHandler):
                     wait_ms, = struct.unpack_from(">i", req, 15 + struct.unpack_from(">h", req, 8)[0])
                     time.sleep(0.15 + (wait_ms / 1000 if node == 1 else 0))
                     parts = [fetch_part(node - 1, records=batch() if node == 2 else b"")]
-                elif scenario == "timeout" and node == 1:
+                elif scenario == "silent-replacement" and node == 2:
+                    time.sleep(3)
+                    return
+                elif scenario in ("timeout", "silent-metadata", "silent-replacement") and node == 1:
                     # No Fetch response before idle expires. The replacement
                     # leader already has the record when metadata is refreshed.
                     time.sleep(0.75)
@@ -96,13 +102,19 @@ for i, server in enumerate(servers, 1):
     ports[i] = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-for scenario, sequence in (("election", [1, 2, 2]), ("queued", [1, 2]), ("timeout", [1, 2])):
+for scenario, sequence in (
+    ("election", [1, 2, 2]),
+    ("queued", [1, 2]),
+    ("timeout", [1, 2]),
+    ("silent-metadata", [1]),
+    ("silent-replacement", [1, 2]),
+):
     requests.clear()
     metadata_count = 0
     result = subprocess.run(
         [sys.argv[1], "consume", "-v", "--offset", "0", "--idle", "500ms", "-n", "1", "--json", "example"],
         env={**os.environ, "BOOTSTRAP_SERVERS": f"127.0.0.1:{ports[1]}"},
-        capture_output=True, text=True, timeout=10,
+        capture_output=True, text=True, timeout=2,
     )
     print(result.stderr, end="")
     fetches = [node for node, api in requests if api == 1]
@@ -111,4 +123,7 @@ for scenario, sequence in (("election", [1, 2, 2]), ("queued", [1, 2]), ("timeou
     assert result.returncode == 0
     assert metadata_count == (1 if scenario == "queued" else 2)
     assert fetches == sequence
-    assert json.loads(result.stdout)["value"] == "kept"
+    if scenario.startswith("silent-"):
+        assert not result.stdout
+    else:
+        assert json.loads(result.stdout)["value"] == "kept"

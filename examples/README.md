@@ -23,7 +23,8 @@ are not part of the build; the release artifact is `zig-out/bin/kite`.
 ## Bounded reads and topic recreation
 
 `kite consume -B -n 10 -t 500ms orders` stops at ten records or after 500 ms
-of inactivity. If `kite consume --follow orders` reports a recreated topic,
+of inactivity. Leader recovery can take up to 500 ms more in this example.
+If `kite consume --follow orders` reports a recreated topic,
 run `kite consume -B --follow orders` to include its first records.
 
 See the [Common recipes](../README.md#common-recipes) section in the main

@@ -69,8 +69,9 @@ stderr. `-B` reads existing records; `-n 1` caps the record count and
 ### Consumer limits and recovery
 
 `--max` stops decoding at the last requested record. Independent consumers
-bound each Fetch by the remaining idle time, allowing a retry after a leader
-change. A standalone `--follow` exits with an error if the topic ID changes.
+bound each Fetch by the remaining idle time. During leader recovery, metadata
+and a zero-wait Fetch can take up to one extra idle interval, capped at one
+second. A standalone `--follow` exits with an error if the topic ID changes.
 Run again with `-B` to read the replacement topic from the beginning.
 
 Group consumers commit the leader epoch of the last consumed batch. On
