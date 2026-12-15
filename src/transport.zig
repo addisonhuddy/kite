@@ -255,6 +255,24 @@ pub const Conn = struct {
         c.setReadCancellation(null, deadline);
     }
 
+    /// Opportunistic drains must leave partial frames buffered. Oversized
+    /// replies that cannot fit here are handled by the normal blocking drain.
+    pub fn responseReady(c: *Conn) bool {
+        if (c.closed) return true;
+        const prev = c.net_reader.poll_nonblock;
+        c.net_reader.poll_nonblock = true;
+        c.net_reader.poll_would_block = false;
+        defer {
+            c.net_reader.poll_nonblock = prev;
+            c.net_reader.poll_would_block = false;
+        }
+        const header = c.input.peek(4) catch return !c.net_reader.poll_would_block;
+        const len = std.mem.readInt(u32, header[0..4], .big);
+        if (len > c.input.buffer.len - 4) return false;
+        c.input.fill(@as(usize, len) + 4) catch return !c.net_reader.poll_would_block;
+        return true;
+    }
+
     fn ioError(c: *Conn) TransportError {
         if (c.net_reader.err) |err| if (err == error.IoTimedOut or err == error.WaitHookAborted) return err;
         if (c.net_writer.err) |err| if (err == error.IoTimedOut) return err;

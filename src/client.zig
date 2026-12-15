@@ -2383,10 +2383,7 @@ pub const Client = struct {
     fn selectReadyResponse(c: *Client, queue: []Outstanding) bool {
         for (queue, 0..) |o, i| {
             const conn = c.conns.get(o.ckey) orelse continue;
-            if (conn.input.bufferedLen() == 0 and conn.net_reader.interface.bufferedLen() == 0) {
-                var fds = [_]std.posix.pollfd{.{ .fd = conn.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-                if ((std.posix.poll(&fds, 0) catch 0) == 0) continue;
-            }
+            if (!conn.responseReady()) continue;
             const first = for (queue[0..i], 0..) |prev, j| {
                 if (prev.ckey == o.ckey) break j;
             } else i;
