@@ -47,6 +47,7 @@ source builds, updates, and shell completions.
 ## Quickstart
 
 Use brackets for IPv6 brokers, as in `kite topic list -b '[::1]:9092'`.
+For TLS, use a DNS name covered by the broker certificate.
 Named cluster settings override matching environment variables before validation.
 
 Use a reachable Kafka 4.0+ broker and a fresh topic you can create, read, and
