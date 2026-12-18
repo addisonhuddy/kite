@@ -38,7 +38,7 @@ _kite() {
     )
     broker=('(-b --bootstrap)'{-b,--bootstrap}'[comma-separated host:port brokers]:hosts:')
     json=('--json[JSON output (same as --format json)]')
-    list_format=('--format[output shape]:format:(json)' $json)
+    list_format=('--format=[output shape]:format:(json)' $json)
 
     for (( start = 2; start < CURRENT; start++ )); do
         case "$words[start]" in
@@ -74,7 +74,7 @@ _kite() {
     case "$cmd" in
         consume | c)
             _arguments -s $shared $broker $json \
-                '--format[record shape]:format:(value tsv json)' \
+                '--format=[record shape]:format:(value tsv json)' \
                 '(-g --group)'{-g,--group}'[join consumer group]:group:' \
                 '(-B --from-beginning)'{-B,--from-beginning}'[start at earliest offset]' \
                 '--offset[start at offset N]:offset:' \
@@ -95,7 +95,7 @@ _kite() {
             ;;
         produce | p)
             _arguments -s $shared $broker $json \
-                '--format[record shape]:format:(value tsv json csv)' \
+                '--format=[record shape]:format:(value tsv json csv)' \
                 '-H[add a name: value header]:header:' \
                 '--csv[read RFC 4180 CSV (same as --format csv)]' \
                 '--key[use CSV column as record key]:column:' \
@@ -107,7 +107,7 @@ _kite() {
             ;;
         group)
             local -a group_args
-            group_args=($shared $broker $json '--format[output shape]:format:(tsv json)')
+            group_args=($shared $broker $json '--format=[output shape]:format:(tsv json)')
             case "$action" in
                 "" | list) group_args+=('(-a --all)'{-a,--all}'[include classic groups]') ;;
             esac

@@ -68,6 +68,14 @@ lines=()
 for test_case in "${cases[@]}"; do
     lines+=("${test_case%%|*}")
 done
+equals_format_cases=(
+    'kite consume --format=|json tsv value'
+    'kite consume --format=js|json'
+    'kite produce --format=|csv json tsv value'
+    'kite topic list --format=|json'
+    'kite cluster list --format=|json'
+    'kite group list --format=|json tsv'
+)
 
 check_cases() {
     local shell=$1 out=$2 i=0 line candidates= actual want
@@ -77,6 +85,10 @@ check_cases() {
         if [ "$line" != '>>' ]; then
             candidates+="$line"$'\n'
             continue
+        fi
+        if [ "$i" -ge "${#test_cases[@]}" ]; then
+            fail "$shell: excess completion results"
+            return
         fi
         actual=$(printf '%s' "$candidates" | sed '/^$/d' | LC_ALL=C sort -u)
         case "${test_cases[i]%%|*}" in
@@ -152,11 +164,12 @@ if command -v bash >/dev/null; then
         'kite topic --bootstrap broker:9092 create --part|--partitions'
         'kite topic -b localhost:9092 update --part|--partitions'
         'kite topic --config=example.yaml update --part|--partitions'
+        "${equals_format_cases[@]}"
     )
     out=$(
         {
             printf '%s\n' 'source ~/.local/share/bash-completion/completions/kite
-                _kite_probe() { _kite; printf "\n<<\n%s\n>>\n" "${COMPREPLY[@]}"; }
+                _kite_probe() { _kite; printf "\n<<\n"; printf "%s\n" "${COMPREPLY[@]}"; printf ">>\n"; }
                 complete -F _kite_probe kite'
             for test_case in "${bash_cases[@]}"; do
                 printf '%s\t\025\n' "${test_case%%|*}"
@@ -239,8 +252,13 @@ EOF
     zsh_cases=(
         'kite group --json @lo|@local-a @local-b'
         'kite group --json d|describe'
+        "${equals_format_cases[@]}"
     )
-    if raw=$(HOME=$H TERM=dumb timeout 60s zsh -f "$TMP/zsh-driver.zsh" "${lines[@]}" 'kite group --json @lo' 'kite group --json d' 2>"$TMP/zsh-transcript"); then
+    zsh_lines=("${lines[@]}")
+    for test_case in "${zsh_cases[@]}"; do
+        zsh_lines+=("${test_case%%|*}")
+    done
+    if raw=$(HOME=$H TERM=dumb timeout 60s zsh -f "$TMP/zsh-driver.zsh" "${zsh_lines[@]}" 2>"$TMP/zsh-transcript"); then
         out=$(tr -d '\r' <<<"$raw" | awk '/<</ { active=1; next } />>/ && active { print ">>"; active=0; next } active')
         check_cases zsh "$out" "${cases[@]}" "${zsh_cases[@]}"
     else

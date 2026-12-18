@@ -2,7 +2,7 @@
 # /etc/bash_completion.d/ (or ~/.local/share/bash-completion/completions/).
 
 _kite() {
-    local cur prev cmd w sub i formats rest
+    local cur prev cmd w sub i formats rest format_prefix=""
     local -a words=()
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
@@ -44,6 +44,16 @@ _kite() {
             ;;
     esac
 
+    if [[ $cur == --format=* ]]; then
+        prev=--format
+        format_prefix=--format=
+        cur=${cur#*=}
+    elif [[ $cur == = && $prev == --format && $rest == = ]]; then
+        cur=""
+    elif [[ $prev == = && $rest != [[:space:]]* && ${words[${#words[@]}-1]} == --format= ]]; then
+        prev=--format
+    fi
+
     case "$prev" in
         --format)
             case "$cmd:$sub" in
@@ -53,7 +63,7 @@ _kite() {
                 topic: | topic:list | cluster:list) formats="json" ;;
                 *) return ;;
             esac
-            COMPREPLY=($(compgen -W "$formats" -- "$cur"))
+            COMPREPLY=($(compgen -P "$format_prefix" -W "$formats" -- "$cur"))
             return
             ;;
         --config)
