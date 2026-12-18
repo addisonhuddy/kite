@@ -2,14 +2,28 @@
 # /etc/bash_completion.d/ (or ~/.local/share/bash-completion/completions/).
 
 _kite() {
-    local cur prev cmd w sub i formats
+    local cur prev cmd w sub i formats rest
+    local -a words=()
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD - 1]}"
     cmd=""
     sub=""
-    for ((i=1; i<COMP_CWORD; i++)); do
+
+    # Rejoin fragments split on word breaks such as @, = and :.
+    rest=${COMP_LINE:0:COMP_POINT}
+    for ((i=0; i<COMP_CWORD; i++)); do
         w=${COMP_WORDS[i]}
+        if ((i == 0)) || [[ $rest == [[:space:]]* ]]; then
+            rest=${rest#"${rest%%[![:space:]]*}"}
+            words+=("$w")
+        else
+            words[${#words[@]}-1]+=$w
+        fi
+        rest=${rest#"$w"}
+    done
+    for ((i=1; i<${#words[@]}; i++)); do
+        w=${words[i]}
         case "$w" in
             -h | --help | -V | --version) continue ;;
             produce | p | consume | c | cluster | topic | group | update) cmd=$w ;;
@@ -18,8 +32,8 @@ _kite() {
     done
     case "$cmd" in
         cluster | group | topic)
-            for ((i++; i<COMP_CWORD; i++)); do
-                w=${COMP_WORDS[i]}
+            for ((i++; i<${#words[@]}; i++)); do
+                w=${words[i]}
                 case "$w" in
                     --config | --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset) ((i++)); continue ;;
                     -* | @*) continue ;;

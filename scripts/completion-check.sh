@@ -71,25 +71,27 @@ done
 
 check_cases() {
     local shell=$1 out=$2 i=0 line candidates= actual want
+    shift 2
+    local test_cases=("$@")
     while IFS= read -r line; do
         if [ "$line" != '>>' ]; then
             candidates+="$line"$'\n'
             continue
         fi
         actual=$(printf '%s' "$candidates" | sed '/^$/d' | LC_ALL=C sort -u)
-        case "${lines[i]}" in
+        case "${test_cases[i]%%|*}" in
             'kite topic ' | 'kite cluster ') actual=$(sed '/^[-@]/d' <<<"$actual") ;;
         esac
-        want=$(printf '%s\n' ${cases[i]#*|})
+        want=$(printf '%s\n' ${test_cases[i]#*|})
         if [ "$actual" = "$want" ]; then
-            echo "PASS $shell: ${lines[i]}"
+            echo "PASS $shell: ${test_cases[i]%%|*}"
         else
-            fail "$shell: ${lines[i]} (expected: ${want//$'\n'/ }; got: ${actual//$'\n'/ })"
+            fail "$shell: ${test_cases[i]%%|*} (expected: ${want//$'\n'/ }; got: ${actual//$'\n'/ })"
         fi
         candidates=
         i=$((i + 1))
     done <<<"$out"
-    [ "$i" -eq "${#cases[@]}" ] || fail "$shell: tested $i of ${#cases[@]} cases"
+    [ "$i" -eq "${#test_cases[@]}" ] || fail "$shell: tested $i of ${#test_cases[@]} cases"
 }
 
 # ---------------------------------------------------------------- bash
@@ -141,7 +143,27 @@ if command -v bash >/dev/null; then
             printf "%s\n" "${COMPREPLY[@]}" ">>"
         done
     ' bash "${lines[@]}") || fail "bash: could not run regression cases"
-    check_cases bash "$out"
+    check_cases bash "$out" "${cases[@]}"
+
+    # Let Readline split the input at word breaks instead of setting COMP_WORDS.
+    bash_cases=(
+        'kite topic @prod create --part|--partitions'
+        'kite topic --config=prod create --part|--partitions'
+        'kite topic --bootstrap broker:9092 create --part|--partitions'
+    )
+    out=$(
+        {
+            printf '%s\n' 'source ~/.local/share/bash-completion/completions/kite
+                _kite_probe() { _kite; printf "\n<<\n%s\n>>\n" "${COMPREPLY[@]}"; }
+                complete -F _kite_probe kite'
+            for test_case in "${bash_cases[@]}"; do
+                printf '%s\t\025\n' "${test_case%%|*}"
+            done
+            printf 'exit\n'
+        } | HOME=$H INPUTRC=/dev/null TERM=dumb bash --noprofile --norc -i 2>"$TMP/bash-transcript" |
+            awk '/^<</ { active=1; next } /^>>/ && active { print ">>"; active=0; next } active'
+    ) || fail "bash: could not run Readline cases"
+    check_cases bash "$out" "${bash_cases[@]}"
 else
     echo "SKIP bash"
 fi
@@ -214,7 +236,7 @@ EOF
     expect zsh "$out" --from-beginning --group --read-uncommitted --csv --txn consume cluster
     if raw=$(HOME=$H TERM=dumb timeout 60s zsh -f "$TMP/zsh-driver.zsh" "${lines[@]}" 2>"$TMP/zsh-transcript"); then
         out=$(tr -d '\r' <<<"$raw" | awk '/<</ { active=1; next } />>/ && active { print ">>"; active=0; next } active')
-        check_cases zsh "$out"
+        check_cases zsh "$out" "${cases[@]}"
     else
         cat -v "$TMP/zsh-transcript" >&2
         fail "zsh: could not run regression cases"
@@ -239,7 +261,7 @@ if command -v fish >/dev/null; then
             echo ">>"
         end
     ' "${lines[@]}") || fail "fish: could not run regression cases"
-    check_cases fish "$out"
+    check_cases fish "$out" "${cases[@]}"
 else
     echo "SKIP fish"
 fi
