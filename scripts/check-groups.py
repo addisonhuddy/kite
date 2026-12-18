@@ -303,6 +303,19 @@ try:
     assert consume("kite-earliest", topic, "-B", "-n", "1", "--idle", "10s")[0]["offset"] == 0
     print("PASS groups resume/max and earliest/latest without commits", flush=True)
 
+    latest = subprocess.run(
+        [kite, "consume", "-g", "kite-latest-preview", "--idle", "1s", topic],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert latest.returncode == 0 and not latest.stdout, latest
+    assert f"kite consume -B -n 10 --idle 3s {topic}" in latest.stderr, latest.stderr
+    assert "use -B to read" not in latest.stderr, latest.stderr
+    assert rows(run("group", "describe", "kite-latest-preview", "--json"))[0]["committed"] == 10
+    assert consume("kite-latest-preview", topic, "-B", "--idle", "1s") == []
+    assert [r["offset"] for r in rows(run("consume", "-B", "-n", "10", "--idle", "3s", "--json", topic))] == list(range(10))
+    assert rows(run("group", "describe", "kite-latest-preview", "--json"))[0]["committed"] == 10
+    print("PASS fresh latest group suggests an independent preview after committing", flush=True)
+
     produce(topic, 10, 13)
     description = rows(run("group", "describe", "kite-resume", "--json"))
     assert len(description) == 1, description

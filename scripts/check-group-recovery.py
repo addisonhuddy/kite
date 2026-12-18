@@ -810,9 +810,9 @@ def check_hints():
     for kind, flags, live, expected, forbidden, fetches in [
         ("saved", [], False, ["resumed at its saved offsets", describe, preview], [replay, transaction], {(0, 1)}),
         ("saved", ["-B"], True, ["resumed at saved group offsets", describe, preview], ["from the beginning", transaction], {(0, 1)}),
-        ("fresh", [], False, ["started at latest", replay], [preview, transaction], {(0, 0)}),
+        ("fresh", [], False, ["started at latest", preview], [replay, transaction], {(0, 0)}),
         ("fresh", ["-B"], True, ["from the beginning (no saved group offsets)"], [replay, preview, transaction], {(0, 0)}),
-        ("mixed", [], True, ["saved offsets and the end of uncommitted partitions", preview, replay], [transaction], {(0, 1), (1, 0)}),
+        ("mixed", [], True, ["saved offsets and the end of uncommitted partitions", preview], [replay, transaction], {(0, 1), (1, 0)}),
         ("empty", ["-B"], True, ["no partitions assigned"], ["from the beginning", replay, preview, transaction], set()),
         ("unstable", ["--read-uncommitted"], True, ["some group offsets are unstable", stable], [replay, preview, transaction], set()),
         ("hidden", ["-B"], False, [transaction, preview], [replay, stable], {(0, 1)}),

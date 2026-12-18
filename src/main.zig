@@ -1078,18 +1078,20 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
             }
             if (diagnostics.saved) {
                 const describe_args = consumeHintArgs(alloc, group, consume.common) catch fatal("out of memory", .{});
-                const preview_args = consumeHintArgs(alloc, topic_name, consume.common) catch fatal("out of memory", .{});
                 if (diagnostics.fresh or diagnostics.pending)
                     note("the group resumed some partitions at saved offsets; inspect them with kite group describe {s}", .{describe_args})
                 else
                     note("no records arrived; the group resumed at its saved offsets; inspect them with kite group describe {s}", .{describe_args});
-                note("preview history without changing group offsets: kite consume -B -n 10 --idle 3s {s}", .{preview_args});
             }
             if (diagnostics.fresh) {
                 if (consume.start == .latest)
-                    note("assigned partitions without saved offsets started at latest; use -B to read their history", .{})
+                    note("assigned partitions without saved offsets started at latest", .{})
                 else
                     note("assigned partitions without saved offsets started from the beginning", .{});
+            }
+            if (diagnostics.saved or (diagnostics.fresh and consume.start == .latest)) {
+                const preview_args = consumeHintArgs(alloc, topic_name, consume.common) catch fatal("out of memory", .{});
+                note("preview history without changing group offsets: kite consume -B -n 10 --idle 3s {s}", .{preview_args});
             }
             if (diagnostics.pending) {
                 if (diagnostics.unstable_commit)
