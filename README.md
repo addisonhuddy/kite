@@ -103,6 +103,41 @@ kite consume --json -B --idle 5s src | kite produce --json dst
 The producer ignores consume metadata (`topic`, `partition`, `offset`, `timestamp`)
 and warns once per other unknown top-level field, up to 16 distinct fields.
 
+### Produce a transaction
+
+Send a batch of JSON Lines as one transaction:
+
+```sh
+printf '%s\n' '{"key":"a","value":"sale"}' '{"key":"b","value":"refund"}' |
+  kite produce --json --txn events-import-1 events
+kite consume -B --idle 3s events
+```
+
+Kite commits at end of input, so default (read-committed) consumers see none
+of the transaction's records until it commits, even across partitions. A bad
+line (such as malformed JSON with `--json`) or Ctrl-C before the commit request
+is sent makes Kite try to abort the whole transaction. If you interrupt a
+commit already in flight, Kite exits 130 and reports an unknown outcome
+rather than aborting. For debugging, run
+`kite consume -B --idle 3s --read-uncommitted events` to also see records
+already written to Kafka from open or aborted transactions.
+
+Pick a stable ID for each logical producer and use distinct IDs for producers
+that run concurrently. Reusing an ID on restart lets Kafka fence the old
+producer: once the new producer takes over, the old one can no longer write
+or commit under that ID.
+
+Kafka aborts a transaction that stays open past `transaction.timeout.ms`
+(60,000 ms by default in Kite). To change it, put a line such as
+`transaction.timeout.ms=120000` in a properties file and pass
+`--config FILE` to `kite produce`. Allow enough time to finish sending the
+batch and commit.
+
+Transactions require `enable.idempotence=true` (Kite's default) and broker
+`transaction.partition.verification.enable=true` (the Kafka 3.6+ default).
+
+### Other command notes
+
 Use `kite group list --format tsv` for headerless output on terminals.
 Listings report stdout failures. Combined topic updates validate configuration
 before growing partitions. If growth succeeds and applying settings fails,
