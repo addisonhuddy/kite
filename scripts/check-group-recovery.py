@@ -812,15 +812,15 @@ def check_hints():
     stable = "waiting for a transactional commit"
     for kind, flags, live, expected, forbidden, fetches in [
         ("saved", [], False, ["resumed at its saved offsets", describe, preview], [replay, transaction], {(0, 1)}),
-        ("saved", ["-B"], True, ["resumed at saved group offsets", describe, preview], ["from the beginning", transaction], {(0, 1)}),
+        ("saved", ["-B"], True, ["(saved offsets)", describe, preview], ["from the beginning", transaction], {(0, 1)}),
         ("saved", ["--group=@stage"], False, ["resumed at its saved offsets", preview], ["kite group describe"], {(0, 1)}),
         ("saved", ["--group=--help"], False, ["resumed at its saved offsets", preview], ["kite group describe"], {(0, 1)}),
-        ("reset", ["-B"], True, ["out-of-range saved offsets were reset", "restarted from the beginning"], ["resumed at saved group offsets", describe, "no saved group offsets", transaction], {(0, 5), (0, 0)}),
+        ("reset", ["-B"], True, ["(offsets reset)", "restarted from the beginning"], ["resumed at saved group offsets", "(saved offsets)", describe, "no saved group offsets", transaction], {(0, 5), (0, 0)}),
         ("fresh", [], False, ["started at latest", preview], [replay, transaction], {(0, 0)}),
-        ("fresh", ["-B"], True, ["from the beginning (no saved group offsets)"], [replay, preview, transaction], {(0, 0)}),
-        ("mixed", [], True, ["saved offsets and the end of uncommitted partitions", preview], [replay, transaction], {(0, 1), (1, 0)}),
+        ("fresh", ["-B"], True, ["(fresh: beginning)"], [replay, preview, transaction], {(0, 0)}),
+        ("mixed", [], True, ["(saved + end)", preview], [replay, transaction], {(0, 1), (1, 0)}),
         ("empty", ["-B"], True, ["no partitions assigned"], ["from the beginning", replay, preview, transaction], set()),
-        ("unstable", ["--read-uncommitted"], True, ["some group offsets are unstable", stable], [replay, preview, transaction], set()),
+        ("unstable", ["--read-uncommitted"], True, ["(unstable offsets)", stable], [replay, preview, transaction], set()),
         ("hidden", ["-B"], False, [transaction, preview], [replay, stable, "--read-uncommitted"], {(0, 1)}),
         ("hidden", ["--read-uncommitted"], False, [f"{preview} --read-uncommitted"], [transaction, stable, f"{describe} --read-uncommitted"], {(0, 1)}),
         ("saved", ["-q"], False, [], [preview, describe, "record(s) consumed"], {(0, 1)}),
@@ -838,7 +838,7 @@ def check_hints():
                 if live:
                     master, slave = pty.openpty()
                     try:
-                        termios.tcsetwinsize(slave, (24, 160))
+                        termios.tcsetwinsize(slave, (24, 80))
                         result = subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=slave, text=True, timeout=5)
                         output = os.read(master, 4096).decode()
                     finally:

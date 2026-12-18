@@ -68,23 +68,14 @@ pub const Diagnostics = struct {
         return result;
     }
 
-    fn waitingHint(d: Diagnostics, start: Options.Start) []const u8 {
-        if (!d.assignment_seen) return " (awaiting a group assignment)";
-        if (d.pending) return if (d.unstable_commit)
-            " (some group offsets are unstable)"
-        else
-            " (resolving group offsets)";
-        if (d.saved_offsets_reset) return " (out-of-range saved offsets were reset)";
-        if (d.saved and d.fresh) return if (start == .earliest)
-            " (saved offsets and the beginning of uncommitted partitions)"
-        else
-            " (saved offsets and the end of uncommitted partitions)";
-        if (d.saved) return " (resumed at saved group offsets)";
-        if (d.fresh) return if (start == .earliest)
-            " from the beginning (no saved group offsets)"
-        else
-            " from the end (no saved group offsets)";
-        return " (no partitions assigned)";
+    fn waitingHint(d: Diagnostics, start: Options.Start) stats.Stats.Waiting {
+        if (!d.assignment_seen) return .group_assignment;
+        if (d.pending) return if (d.unstable_commit) .group_unstable else .group_resolving;
+        if (d.saved_offsets_reset) return .group_reset;
+        if (d.saved and d.fresh) return if (start == .earliest) .group_mixed_earliest else .group_mixed_latest;
+        if (d.saved) return .group_saved;
+        if (d.fresh) return if (start == .earliest) .group_fresh_earliest else .group_fresh_latest;
+        return .group_empty;
     }
 };
 
@@ -150,15 +141,15 @@ test "group guidance uses current assignment and original offset sources" {
         .{ .pidx = 2, .leader = 1, .offset = -1, .awaiting_position = true, .unstable_commit = true },
     };
     const summarize = Diagnostics.summarize;
-    const expect = std.testing.expectEqualStrings;
-    try expect(" (awaiting a group assignment)", summarize(false, &.{}).waitingHint(.earliest));
-    try expect(" (no partitions assigned)", summarize(true, &.{}).waitingHint(.earliest));
-    try expect(" (resumed at saved group offsets)", summarize(true, cursors[0..1]).waitingHint(.earliest));
-    try expect(" from the beginning (no saved group offsets)", summarize(true, cursors[1..2]).waitingHint(.earliest));
-    try expect(" (saved offsets and the end of uncommitted partitions)", summarize(true, cursors[0..2]).waitingHint(.latest));
-    try expect(" (some group offsets are unstable)", summarize(true, &cursors).waitingHint(.latest));
+    const expect = std.testing.expectEqual;
+    try expect(.group_assignment, summarize(false, &.{}).waitingHint(.earliest));
+    try expect(.group_empty, summarize(true, &.{}).waitingHint(.earliest));
+    try expect(.group_saved, summarize(true, cursors[0..1]).waitingHint(.earliest));
+    try expect(.group_fresh_earliest, summarize(true, cursors[1..2]).waitingHint(.earliest));
+    try expect(.group_mixed_latest, summarize(true, cursors[0..2]).waitingHint(.latest));
+    try expect(.group_unstable, summarize(true, &cursors).waitingHint(.latest));
     cursors[2].unstable_commit = false;
-    try expect(" (resolving group offsets)", summarize(true, &cursors).waitingHint(.latest));
+    try expect(.group_resolving, summarize(true, &cursors).waitingHint(.latest));
 }
 
 const FetchPart = struct {
