@@ -1466,9 +1466,11 @@ fn groupCellWidth(cell: []const u8) usize {
     var codepoints = std.unicode.Utf8View.initUnchecked(cell).iterator();
     var width: usize = 0;
     var previous_width: usize = 0;
+    var previous_emoji = false;
     var joined = false;
     while (codepoints.nextCodepoint()) |cp| {
-        const cp_width: usize = if (joined) 0 else switch (cp) {
+        const emoji_base = cp >= 0x1f300 and cp <= 0x1faff;
+        const cp_width: usize = if (joined) 0 else if (emoji_base) 2 else switch (cp) {
             0x0300...0x036f,
             0x1ab0...0x1aff,
             0x200d,
@@ -1487,14 +1489,14 @@ fn groupCellWidth(cell: []const u8) usize {
             0xfe30...0xfe6f,
             0xff01...0xff60,
             0xffe0...0xffe6,
-            0x1f300...0x1faff,
             0x20000...0x3fffd,
             => 2,
             else => 1,
         };
         width += cp_width;
         previous_width = if (cp == 0xfe0f) 0 else cp_width;
-        joined = cp == 0x200d;
+        if (cp_width != 0) previous_emoji = emoji_base or cp == 0xfe0f;
+        joined = cp == 0x200d and previous_emoji;
     }
     return width;
 }
@@ -1640,6 +1642,8 @@ test "emoji and combining marks keep lag values aligned with the header" {
     const heart = "❤\u{fe0f}" ** 20;
     const text_heart = "❤\u{fe0e}" ** 20;
     const family = "👨\u{200d}👩\u{200d}👧" ** 10;
+    const joined_text = "a\u{200d}b" ** 20;
+    const joined_heart = "❤\u{fe0f}\u{200d}🔥" ** 10;
     const cases = [_]struct { group: []const u8, group_width: usize, columns: u16, compact: bool, lag_index: usize }{
         .{ .group = emoji, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
         .{ .group = emoji, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
@@ -1650,6 +1654,9 @@ test "emoji and combining marks keep lag values aligned with the header" {
         .{ .group = text_heart, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
         .{ .group = family, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
         .{ .group = family, .group_width = 20, .columns = 160, .compact = false, .lag_index = 68 },
+        .{ .group = joined_text, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
+        .{ .group = joined_text, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
+        .{ .group = joined_heart, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
     };
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
