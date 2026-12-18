@@ -351,6 +351,18 @@ try:
     assert run(*describe, "--json") == terminal(*describe, "--json", columns=80) == jsonl
     print("PASS group describe fits LAG on 80-column terminals and preserves wide, TSV, and JSON output", flush=True)
 
+    long_topic = "t" * 64
+    run("topic", "create", "-p", "1", long_topic)
+    produce(long_topic, 0, 2)
+    assert len(consume(long_group, long_topic, "-B", "-n", "1", "--idle", "10s")) == 1
+    vertical = terminal(*describe, columns=80)
+    assert vertical == (
+        f"Group: {long_group} (Empty)\n"
+        f"TOPIC: {topic}\nPARTITION: 0\nCOMMITTED: 10\nEND: 13\nLAG: 3\nMEMBER_ID: -\nCLIENT_ID: -\n\n"
+        f"TOPIC: {long_topic}\nPARTITION: 0\nCOMMITTED: 1\nEND: 2\nLAG: 1\nMEMBER_ID: -\nCLIENT_ID: -\n"
+    ), vertical
+    print("PASS group describe uses a vertical layout for a long topic on an 80-column terminal", flush=True)
+
     scale = "kite-group-scale"
     run("topic", "create", "-p", "6", scale)
     a, b = worker(scale, "a"), worker(scale, "b")

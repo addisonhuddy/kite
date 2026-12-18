@@ -1450,15 +1450,28 @@ const group_description_headers: [8][]const u8 = .{ "GROUP", "TOPIC", "PARTITION
 fn writeGroupDescription(writer: *std.Io.Writer, rows: []const [8][]const u8, group: []const u8, state: []const u8, terminal_columns: ?u16) !bool {
     const headers = group_description_headers;
     const widths = if (terminal_columns != null) groupTableWidths(headers.len, headers, rows) else null;
-    const compact = if (widths) |w| blk: {
+    if (widths) |w| {
         const lag_column = 5;
-        var lag_end = w[lag_column];
-        for (w[0..lag_column]) |width| lag_end += width + 2;
-        break :blk lag_end > terminal_columns.?;
-    } else false;
-    if (compact) try writer.print("Group: {s} ({s})\n", .{ group, state });
-    try writeGroupTableRows(headers.len, writer, headers, rows, widths, @intFromBool(compact));
-    return compact;
+        var compact_lag_end = w[lag_column];
+        for (w[1..lag_column]) |width| compact_lag_end += width + 2;
+        const full_lag_end = w[0] + 2 + compact_lag_end;
+        if (full_lag_end > terminal_columns.?) {
+            try writer.print("Group: {s} ({s})\n", .{ group, state });
+            if (compact_lag_end <= terminal_columns.?) {
+                try writeGroupTableRows(headers.len, writer, headers, rows, widths, 1);
+            } else {
+                for (rows, 0..) |row, i| {
+                    if (i != 0) try writer.writeByte('\n');
+                    for (headers[1..], row[1..]) |header, cell| {
+                        try writer.print("{s}: {s}\n", .{ header, cell });
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    try writeGroupTableRows(headers.len, writer, headers, rows, widths, 0);
+    return false;
 }
 
 test "group tables align terminal headers and rows and preserve piped TSV" {
