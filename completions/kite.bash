@@ -2,55 +2,44 @@
 # /etc/bash_completion.d/ (or ~/.local/share/bash-completion/completions/).
 
 _kite() {
-    local cur prev cmd w sub
+    local cur prev cmd w sub i formats
+    COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD - 1]}"
     cmd=""
     sub=""
-    for w in "${COMP_WORDS[@]:1:COMP_CWORD-1}"; do
+    for ((i=1; i<COMP_CWORD; i++)); do
+        w=${COMP_WORDS[i]}
         case "$w" in
+            -h | --help | -V | --version) continue ;;
             produce | p | consume | c | cluster | topic | group | update) cmd=$w ;;
         esac
+        break
     done
-    if [ "$cmd" = cluster ]; then
-        for w in "${COMP_WORDS[@]:2:COMP_CWORD-2}"; do
-            case "$w" in
-                list | set | init) sub=$w ;;
-            esac
-        done
-    fi
-    if [ "$cmd" = group ]; then
-        for w in "${COMP_WORDS[@]:2:COMP_CWORD-2}"; do
-            case "$w" in list | describe) sub=$w ;; esac
-        done
-    fi
-    if [ "$cmd" = topic ]; then
-        for w in "${COMP_WORDS[@]:2:COMP_CWORD-2}"; do
-            case "$w" in
-                list | create | delete | update) sub=$w ;;
-            esac
-        done
-    fi
-
-    # @NAME picks a cluster from kite.yaml.
-    if [[ $cur == @* ]] && [ -f kite.yaml ]; then
-        local names
-        names=$(awk '/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,"@");sub(/:.*/,"");print}' kite.yaml | sort -u)
-        COMPREPLY=($(compgen -W "$names" -- "$cur"))
-        return
-    fi
-
-    # kite cluster set NAME completes cluster names from kite.yaml.
-    if [ "$cmd" = cluster ] && [ "$sub" = set ] && [ -f kite.yaml ]; then
-        local names
-        names=$(awk '/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,"");sub(/:.*/,"");print}' kite.yaml | sort -u)
-        COMPREPLY=($(compgen -W "$names" -- "$cur"))
-        return
-    fi
+    case "$cmd" in
+        cluster | group | topic)
+            for ((i++; i<COMP_CWORD; i++)); do
+                w=${COMP_WORDS[i]}
+                case "$w" in
+                    --config | --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset) ((i++)); continue ;;
+                    -* | @*) continue ;;
+                esac
+                sub=$w
+                break
+            done
+            ;;
+    esac
 
     case "$prev" in
         --format)
-            COMPREPLY=($(compgen -W "value tsv json csv" -- "$cur"))
+            case "$cmd:$sub" in
+                produce:* | p:*) formats="value tsv json csv" ;;
+                consume:* | c:*) formats="value tsv json" ;;
+                group:*) formats="tsv json" ;;
+                topic: | topic:list | cluster:list) formats="json" ;;
+                *) return ;;
+            esac
+            COMPREPLY=($(compgen -W "$formats" -- "$cur"))
             return
             ;;
         --config)
@@ -62,6 +51,14 @@ _kite() {
             ;;
     esac
 
+    # @NAME picks a cluster from kite.yaml.
+    if [[ -n $cmd && $cmd != cluster && $cmd != update && $cur == @* ]] && [ -f kite.yaml ]; then
+        local names
+        names=$(awk '/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,"@");sub(/:.*/,"");print}' kite.yaml | sort -u)
+        COMPREPLY=($(compgen -W "$names" -- "$cur"))
+        return
+    fi
+
     local opts
     case "$cmd" in
         consume | c)
@@ -70,11 +67,19 @@ _kite() {
                 -f --follow --read-uncommitted -q --quiet -v --verbose -h --help"
             ;;
         cluster)
-            if [ -z "$sub" ]; then
-                opts="list set init --config --json -q --quiet -v --verbose -h --help"
-            else
-                opts="--config --format --json -q --quiet -v --verbose -h --help"
-            fi
+            opts="--config -q --quiet -v --verbose -h --help"
+            case "$sub" in
+                "") opts="list set init $opts" ;;
+                list) opts="--format --json $opts" ;;
+                set)
+                    if [[ $cur != -* && -f kite.yaml ]]; then
+                        local names
+                        names=$(awk '/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,"");sub(/:.*/,"");print}' kite.yaml | sort -u)
+                        COMPREPLY=($(compgen -W "$names" -- "$cur"))
+                        return
+                    fi
+                    ;;
+            esac
             ;;
         produce | p)
             opts="-b --bootstrap --config --format --json -H --csv --key --txn \
@@ -84,25 +89,22 @@ _kite() {
             opts="-h --help"
             ;;
         group)
-            opts="-b --bootstrap --config --json -q --quiet -v --verbose -h --help"
+            opts="-b --bootstrap --config --format --json -q --quiet -v --verbose -h --help"
             if [ -z "$sub" ]; then
-                opts="list describe $opts"
+                opts="list describe --all -a $opts"
             elif [ "$sub" = list ]; then
                 opts="--all -a $opts"
             fi
             ;;
         topic)
-            if [ -z "$sub" ]; then
-                opts="list create delete update"
-            else
-                case "$sub" in
-                    list) opts="-a --all --format --json" ;;
-                    create) opts="-p --partitions -r --replication-factor -s --set --if-not-exists" ;;
-                    delete) opts="-y --yes --if-exists" ;;
-                    update) opts="-p --partitions -s --set --unset" ;;
-                esac
-                opts="$opts -b --bootstrap --config -q --quiet -v --verbose -h --help"
-            fi
+            case "$sub" in
+                "") opts="list create delete update -a --all --format --json" ;;
+                list) opts="-a --all --format --json" ;;
+                create) opts="-p --partitions -r --replication-factor -s --set --if-not-exists" ;;
+                delete) opts="-y --yes --if-exists" ;;
+                update) opts="-p --partitions -s --set --unset" ;;
+            esac
+            opts="$opts -b --bootstrap --config -q --quiet -v --verbose -h --help"
             ;;
         *)
             opts="produce p consume c cluster topic group update \

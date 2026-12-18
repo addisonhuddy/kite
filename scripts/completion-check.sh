@@ -44,6 +44,54 @@ expect() { # expect NAME OUTPUT NEEDLE...
     echo "PASS $name"
 }
 
+cases=(
+    'kite topic |create delete list update'
+    'kite topic update --|--bootstrap --config --help --partitions --quiet --set --unset --verbose'
+    'kite topic update list --|--bootstrap --config --help --partitions --quiet --set --unset --verbose'
+    'kite topic --config list update --part|--partitions'
+    'kite topic list --|--all --bootstrap --config --format --help --json --quiet --verbose'
+    'kite topic list --format |json'
+    'kite consume --format |json tsv value'
+    'kite c --format |json tsv value'
+    'kite produce --format |csv json tsv value'
+    'kite group list --|--all --bootstrap --config --format --help --json --quiet --verbose'
+    'kite group list --format |json tsv'
+    'kite group describe --format |json tsv'
+    'kite cluster |init list set'
+    'kite cluster list --|--config --format --help --json --quiet --verbose'
+    'kite cluster list --format |json'
+    'kite cluster set --|--config --help --quiet --verbose'
+    'kite cluster set local-|local-a local-b'
+    'kite cluster init --|--config --help --quiet --verbose'
+)
+lines=()
+for test_case in "${cases[@]}"; do
+    lines+=("${test_case%%|*}")
+done
+
+check_cases() {
+    local shell=$1 out=$2 i=0 line candidates= actual want
+    while IFS= read -r line; do
+        if [ "$line" != '>>' ]; then
+            candidates+="$line"$'\n'
+            continue
+        fi
+        actual=$(printf '%s' "$candidates" | sed '/^$/d' | LC_ALL=C sort -u)
+        case "${lines[i]}" in
+            'kite topic ' | 'kite cluster ') actual=$(sed '/^[-@]/d' <<<"$actual") ;;
+        esac
+        want=$(printf '%s\n' ${cases[i]#*|})
+        if [ "$actual" = "$want" ]; then
+            echo "PASS $shell: ${lines[i]}"
+        else
+            fail "$shell: ${lines[i]} (expected: ${want//$'\n'/ }; got: ${actual//$'\n'/ })"
+        fi
+        candidates=
+        i=$((i + 1))
+    done <<<"$out"
+    [ "$i" -eq "${#cases[@]}" ] || fail "$shell: tested $i of ${#cases[@]} cases"
+}
+
 # ---------------------------------------------------------------- bash
 if command -v bash >/dev/null; then
     H="$TMP/bash-home"
@@ -82,6 +130,18 @@ if command -v bash >/dev/null; then
         _kite && printf "%s\n" "${COMPREPLY[@]}"
     ') || fail "bash: completion script did not load"
     expect bash "$out" --from-beginning --group --read-uncommitted --csv --txn consume @local-b cluster set init --partitions topic
+    out=$(HOME=$H bash --noprofile --norc -c '
+        source ~/.local/share/bash-completion/completions/kite
+        for COMP_LINE; do
+            read -ra COMP_WORDS <<<"$COMP_LINE"
+            [[ $COMP_LINE != *" " ]] || COMP_WORDS+=("")
+            COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
+            COMP_POINT=${#COMP_LINE}
+            _kite
+            printf "%s\n" "${COMPREPLY[@]}" ">>"
+        done
+    ' bash "${lines[@]}") || fail "bash: could not run regression cases"
+    check_cases bash "$out"
 else
     echo "SKIP bash"
 fi
@@ -152,6 +212,13 @@ EOF
     out=$(tr -d '\r' <<<"$raw" | sed -n '/<</,/>>/p' | sed 's/.*<<//; s/>>.*//' | tr -d ' ' | grep -v '^$') || true
     [ -n "$out" ] || { echo "--- zsh transcript:" >&2; cat -v "$TMP/zsh-transcript" >&2; echo >&2; }
     expect zsh "$out" --from-beginning --group --read-uncommitted --csv --txn consume cluster
+    if raw=$(HOME=$H TERM=dumb timeout 60s zsh -f "$TMP/zsh-driver.zsh" "${lines[@]}" 2>"$TMP/zsh-transcript"); then
+        out=$(tr -d '\r' <<<"$raw" | awk '/<</ { active=1; next } />>/ && active { print ">>"; active=0; next } active')
+        check_cases zsh "$out"
+    else
+        cat -v "$TMP/zsh-transcript" >&2
+        fail "zsh: could not run regression cases"
+    fi
 else
     echo "SKIP zsh"
 fi
@@ -166,6 +233,13 @@ if command -v fish >/dev/null; then
         cp '"$ROOT"'/completions/kite.fish $__fish_config_dir/completions/'
     out=$(HOME=$H XDG_CONFIG_HOME= fish -c 'complete -C "kite consume --fr"; complete -C "kite consume --gr"; complete -C "kite consume --read"; complete -C "kite produce --cs"; complete -C "kite produce --tx"; complete -C "kite con"; complete -C "kite clu"' | cut -f1)
     expect fish "$out" --from-beginning --group --read-uncommitted --csv --txn consume cluster
+    out=$(HOME=$H XDG_CONFIG_HOME= fish -c '
+        for line in $argv
+            complete -C "$line" | cut -f1
+            echo ">>"
+        end
+    ' "${lines[@]}") || fail "fish: could not run regression cases"
+    check_cases fish "$out"
 else
     echo "SKIP fish"
 fi

@@ -19,18 +19,26 @@ _kite_at_targets() {
 }
 
 _kite() {
-    local -a shared
+    local -a shared broker json list_format
+    local cmd action word
+    local -i start i
     shared=(
-        '(-b --bootstrap)'{-b,--bootstrap}'[comma-separated host:port brokers]:hosts:'
         '--config[read this properties file]:file:_files'
-        '--format[record shape]:format:(value tsv json csv)'
-        '--json[one JSON object per record (same as --format json)]'
         '(-q --quiet)'{-q,--quiet}'[suppress summary and progress lines]'
         '(-v --verbose)'{-v,--verbose}'[diagnostics on stderr]'
         '(-h --help)'{-h,--help}'[show help]'
     )
+    broker=('(-b --bootstrap)'{-b,--bootstrap}'[comma-separated host:port brokers]:hosts:')
+    json=('--json[JSON output (same as --format json)]')
+    list_format=('--format[output shape]:format:(json)' $json)
 
-    if (( CURRENT == 2 )); then
+    for (( start = 2; start < CURRENT; start++ )); do
+        case "$words[start]" in
+            -h | --help | -V | --version) continue ;;
+            *) break ;;
+        esac
+    done
+    if (( start == CURRENT )); then
         _arguments -s \
             '(-V --version)'{-V,--version}'[print version]' \
             '(-h --help)'{-h,--help}'[show help]' \
@@ -38,9 +46,27 @@ _kite() {
         return
     fi
 
-    case "$words[2]" in
+    cmd=$words[start]
+    shift $((start - 1)) words
+    (( CURRENT -= start - 1 ))
+    case "$cmd" in
+        cluster | group | topic)
+            for (( i = 2; i < CURRENT; i++ )); do
+                word=$words[i]
+                case "$word" in
+                    --config | --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset) (( i++ )); continue ;;
+                    -* | @*) continue ;;
+                esac
+                action=$word
+                break
+            done
+            ;;
+    esac
+
+    case "$cmd" in
         consume | c)
-            _arguments -s $shared \
+            _arguments -s $shared $broker $json \
+                '--format[record shape]:format:(value tsv json)' \
                 '(-g --group)'{-g,--group}'[join consumer group]:group:' \
                 '(-B --from-beginning)'{-B,--from-beginning}'[start at earliest offset]' \
                 '--offset[start at offset N]:offset:' \
@@ -52,24 +78,16 @@ _kite() {
                 '*:arg:_kite_at_targets'
             ;;
         cluster)
-            if (( CURRENT == 3 )); then
-                _arguments -s \
-                    '--config[read this config file]:file:_files' \
-                    '1:action:(list set init)'
-            elif (( CURRENT == 4 )) && [[ "$words[3]" == set ]]; then
-                _kite_clusters
-            else
-                _arguments -s \
-                    '--config[read this config file]:file:_files' \
-                    '--format[output shape]:format:(json)' \
-                    '--json[JSON output]' \
-                    '(-q --quiet)'{-q,--quiet}'[suppress the source note]' \
-                    '(-v --verbose)'{-v,--verbose}'[diagnostics]' \
-                    '(-h --help)'{-h,--help}'[show help]'
-            fi
+            case "$action" in
+                "") _arguments -s $shared '1:action:(list set init)' ;;
+                list) _arguments -s $shared $list_format '1:action:' ;;
+                set) _arguments -s $shared '1:action:' '2:cluster:_kite_clusters' ;;
+                *) _arguments -s $shared '1:action:' ;;
+            esac
             ;;
         produce | p)
-            _arguments -s $shared \
+            _arguments -s $shared $broker $json \
+                '--format[record shape]:format:(value tsv json csv)' \
                 '-H[add a name: value header]:header:' \
                 '--csv[read RFC 4180 CSV (same as --format csv)]' \
                 '--key[use CSV column as record key]:column:' \
@@ -80,43 +98,46 @@ _kite() {
             _arguments -s '(-h --help)'{-h,--help}'[show help]'
             ;;
         group)
-            if (( CURRENT == 3 )); then
-                _arguments -s '1:action:(list describe)'
-            elif [[ "$words[3]" == list ]]; then
-                _arguments -s $shared '(-a --all)'{-a,--all}'[include classic groups]' '*:arg:_kite_at_targets'
-            else
-                _arguments -s $shared '*:arg:_kite_at_targets'
-            fi
+            local -a group_args
+            group_args=($shared $broker $json '--format[output shape]:format:(tsv json)')
+            case "$action" in
+                "" | list) group_args+=('(-a --all)'{-a,--all}'[include classic groups]') ;;
+            esac
+            case "$action" in
+                "") _arguments -s $group_args '1:action:(list describe)' ;;
+                *) _arguments -s $group_args '*:arg:_kite_at_targets' ;;
+            esac
             ;;
         topic)
-            if (( CURRENT == 3 )); then
-                _arguments -s '1:action:(list create delete update)'
-            else
-                case "$words[3]" in
-                    list)
-                        _arguments -s $shared \
-                            '(-a --all)'{-a,--all}'[include internal topics]'
-                        ;;
-                    create)
-                        _arguments -s $shared \
-                            '(-p --partitions)'{-p,--partitions}'[partition count]:partitions:' \
-                            '(-r --replication-factor)'{-r,--replication-factor}'[replication factor]:factor:' \
-                            '(-s --set)'{-s,--set}'[set a topic config]:KEY=VALUE:' \
-                            '--if-not-exists[not an error when the topic exists]'
-                        ;;
-                    delete)
-                        _arguments -s $shared \
-                            '(-y --yes)'{-y,--yes}'[delete without confirming]' \
-                            '--if-exists[a missing topic is not an error]'
-                        ;;
-                    update)
-                        _arguments -s $shared \
-                            '(-p --partitions)'{-p,--partitions}'[grow partition count]:partitions:' \
-                            '(-s --set)'{-s,--set}'[set a topic config]:KEY=VALUE:' \
-                            '--unset[remove a topic config]:config:'
-                        ;;
-                esac
-            fi
+            shared+=($broker)
+            case "$action" in
+                "" | list)
+                    _arguments -s $shared $list_format \
+                        '(-a --all)'{-a,--all}'[include internal topics]' \
+                        '1:action:(list create delete update)'
+                    ;;
+                create)
+                    _arguments -s $shared \
+                        '(-p --partitions)'{-p,--partitions}'[partition count]:partitions:' \
+                        '(-r --replication-factor)'{-r,--replication-factor}'[replication factor]:factor:' \
+                        '(-s --set)'{-s,--set}'[set a topic config]:KEY=VALUE:' \
+                        '--if-not-exists[not an error when the topic exists]' \
+                        '1:action:' '2:topic:'
+                    ;;
+                delete)
+                    _arguments -s $shared \
+                        '(-y --yes)'{-y,--yes}'[delete without confirming]' \
+                        '--if-exists[a missing topic is not an error]' \
+                        '1:action:' '*:topic:'
+                    ;;
+                update)
+                    _arguments -s $shared \
+                        '(-p --partitions)'{-p,--partitions}'[grow partition count]:partitions:' \
+                        '(-s --set)'{-s,--set}'[set a topic config]:KEY=VALUE:' \
+                        '--unset[remove a topic config]:config:' \
+                        '1:action:' '2:topic:'
+                    ;;
+            esac
             ;;
     esac
 }
