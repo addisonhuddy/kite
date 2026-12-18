@@ -94,6 +94,20 @@ Kite stops so you can investigate log truncation before resetting the group.
 | `kite cluster [list\|set\|init]` | Select or save named clusters. |
 | `kite update [VERSION]` | Update the installed binary. |
 
+To produce JSON Lines, pick the input format based on what each line represents:
+
+```sh
+# Raw JSON: the entire object is the Kafka message value.
+printf '%s\n' '{"id":1,"value":"sale","price":100}' | kite produce --format value events
+
+# JSON envelope: only "sale" is the value, with a separate key and headers.
+printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --json events
+```
+
+Use `--json` for envelopes, including `kite consume --json src | kite produce --json dst`.
+The producer ignores consume metadata (`topic`, `partition`, `offset`, `timestamp`)
+and warns once per other unknown top-level field.
+
 Use `kite group list --format tsv` for headerless output on terminals.
 Listings report stdout failures. Combined topic updates validate configuration
 before growing partitions. If growth succeeds and applying settings fails,

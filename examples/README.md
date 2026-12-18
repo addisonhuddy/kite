@@ -24,6 +24,23 @@ the partition count, restart producers together to pick up the new routing.
   `vhs examples/demo.tape` (needs `kite`, `jq`, and a broker on
   `localhost:9092`).
 
+## Raw JSON values vs. JSON record envelopes
+
+```sh
+# Store the full JSON object as the record value.
+printf '%s\n' '{"id":1,"value":"sale","price":100}' | kite produce --format value events
+
+# Store "sale" as the value with a separate Kafka key and headers.
+printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --json events
+
+# Copy key, value, and headers between topics.
+kite consume -B --json events | kite produce --json events-copy
+```
+
+`--json` expects `value` or `value_b64` in the envelope. It ignores consume metadata
+and warns once per other unknown top-level field. To keep every field of a raw
+JSON object as part of the value, use `--format value`.
+
 ## Bounded reads and topic recreation
 
 `kite consume -B -n 10 -t 500ms orders` stops at ten records or after 500 ms

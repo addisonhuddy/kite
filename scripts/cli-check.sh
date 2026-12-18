@@ -60,6 +60,10 @@ cmp -s "$TMP/root-help.out" "$TMP/consume-help.out" && {
     exit 1
 }
 run_case produce-help 0 nonempty empty produce --help
+grep -Fq -- 'kite produce --format value events' "$TMP/produce-help.out" &&
+    grep -Fq -- 'kite produce --json events' "$TMP/produce-help.out" || {
+    echo "FAIL produce help omits raw JSON or JSON envelope example"; exit 1
+}
 run_case cluster-help 0 nonempty empty cluster --help
 run_case topic-help 0 nonempty empty topic --help
 run_case group-help 0 nonempty empty group --help

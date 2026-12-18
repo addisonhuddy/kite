@@ -156,6 +156,23 @@ fi
 [ "$got" = "hello" ] || fail "quickstart: expected 'hello' from the README consume line, got '$got'"
 echo "PASS quickstart"
 
+JSON_ENVELOPE="kite-json-envelope-$(date +%s)-$RANDOM"
+JSON_RAW="kite-json-raw-$(date +%s)-$RANDOM"
+zig-out/bin/kite topic create -p 1 "$JSON_ENVELOPE" >/dev/null
+raw='{"id":1,"value":"sale","price":100}'
+printf '%s\n' "$raw" '{"id":2,"value":"refund","price":50}' \
+    | zig-out/bin/kite produce --json "$JSON_ENVELOPE" 2>"$TMP/json-envelope.err"
+for field in id price; do
+    [ "$(grep -Fc "ignoring unknown JSON envelope field \"$field\"; use --format value" "$TMP/json-envelope.err")" -eq 1 ] \
+        || { cat "$TMP/json-envelope.err"; fail "json-envelope: expected one warning for $field"; }
+done
+got=$(zig-out/bin/kite consume -B -n 2 --idle 3s --format value "$JSON_ENVELOPE")
+[ "$got" = $'sale\nrefund' ] || fail "json-envelope: unexpected payloads [$got]"
+printf '%s\n' "$raw" | zig-out/bin/kite produce --format value "$JSON_RAW"
+got=$(zig-out/bin/kite consume -B -n 1 --idle 3s --format value "$JSON_RAW")
+[ "$got" = "$raw" ] || fail "json-raw: expected the whole line, got [$got]"
+echo "PASS JSON envelope warnings and raw JSON values"
+
 # Invalid UTF-8 in record fields must survive a jq pass and a JSON produce.
 B64_SRC="kite-b64-src-$(date +%s)-$RANDOM"
 B64_DST="kite-b64-dst-$(date +%s)-$RANDOM"
@@ -163,7 +180,11 @@ printf '%s\n' '{"key_b64":"gP9r","value_b64":"AYD+/w==","headers":[{"key":"trace
     | zig-out/bin/kite produce --json "$B64_SRC"
 zig-out/bin/kite consume -B -n 1 --idle 3s --json "$B64_SRC" 2>/dev/null \
     | jq -c . \
-    | zig-out/bin/kite produce --json "$B64_DST"
+    | zig-out/bin/kite produce --json "$B64_DST" 2>"$TMP/json-base64-copy.err"
+if grep -Fq 'ignoring unknown JSON envelope field' "$TMP/json-base64-copy.err"; then
+    cat "$TMP/json-base64-copy.err"
+    fail "json-base64: warnings for consume metadata"
+fi
 source_bytes=$(zig-out/bin/kite consume -B -n 1 --idle 3s --json "$B64_SRC" 2>/dev/null \
     | jq -c '[.key_b64,.headers,.value_b64]')
 destination_bytes=$(zig-out/bin/kite consume -B -n 1 --idle 3s --json "$B64_DST" 2>/dev/null \
@@ -240,6 +261,7 @@ expect_json_produce_error '{"key":"k","key_b64":"aw==","value":"x"}' 'line 1: us
 expect_json_produce_error '{"value":"x","headers":[{"key":"h","value":"x","value_b64":"eA=="}]}' \
     'line 1: use "value" or "value_b64", not both' conflicting-header-fields
 expect_json_produce_error '{"key":"k"}' 'JSON object has no "value" or "value_b64" field' missing-json-value
+expect_json_produce_error '{"id":1,"price":100}' 'use --format value to send the whole line' missing-json-value-hint
 echo "PASS json-base64 input errors"
 
 expect_json_produce_error '{"value":tru}' 'kite: line 1: invalid JSON' invalid-json-literal
