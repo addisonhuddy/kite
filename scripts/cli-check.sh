@@ -42,6 +42,11 @@ run_case root-help 0 nonempty empty --help
 grep -Fq "Precedence (highest first): flags, selected cluster settings," "$TMP/root-help.out"
 grep -Fq "environment variables, shared file settings, built-in defaults." "$TMP/root-help.out"
 cp "$TMP/root-help.out" "$TMP/root-help.long"
+run_case no-args 0 nonempty empty
+cmp -s "$TMP/root-help.out" "$TMP/no-args.out" || {
+    echo "FAIL bare kite help differs from --help"
+    exit 1
+}
 run_case root-short-help 0 nonempty empty -h
 cmp -s "$TMP/root-help.out" "$TMP/root-short-help.out" || {
     echo "FAIL root help differs between -h and --help"
@@ -67,6 +72,32 @@ cmp -s "$TMP/root-help.out" "$TMP/consume-help.out" && {
     exit 1
 }
 run_case produce-help 0 nonempty empty produce --help
+for page in "$TMP/root-help.out" "$TMP/produce-help.out"; do
+    if ! grep -Fq "printf 'hello\\n' | kite produce" "$page" ||
+        grep -Fq 'examples/' "$page"; then
+        echo "FAIL help must show a self-contained produce example"; exit 1
+    fi
+done
+grep -Fq 'Quickstart (sh/bash/zsh;' "$TMP/root-help.out" &&
+    grep -Fxq '  set topic (mktemp -u kite-quickstart-XXXXXXXX) &&' "$TMP/root-help.out" || {
+    echo "FAIL quickstart must identify the shell and show the fish replacement"; exit 1
+}
+if command -v fish >/dev/null; then
+    awk '
+        /^Quickstart/ { show=1; next }
+        show && /^$/ { show=0 }
+        /^Fish:/ { getline; fish=$0 }
+        show { line[++n]=$0 }
+        END { for (i=1; i<=n; i++) print (line[i] ~ /^  topic=/ ? fish : line[i]) }
+    ' "$TMP/root-help.out" | fish --no-config -n || {
+        echo "FAIL fish quickstart syntax"; exit 1
+    }
+    echo "PASS fish quickstart syntax"
+fi
+grep -Fq -- 'kite produce --format value events' "$TMP/produce-help.out" &&
+    grep -Fq -- 'kite produce --json events' "$TMP/produce-help.out" || {
+    echo "FAIL produce help omits raw JSON or JSON envelope example"; exit 1
+}
 for text in 'If stderr is a terminal and /dev/tty is available' \
     '(including redirected stderr), kite creates the topic without prompting.' \
     'Creation happens before stdin is read, even if input is empty or invalid.' \
@@ -145,17 +176,6 @@ for page in "$TMP/root-help.out" "$TMP/consume-help.out" "$TMP/produce-help.out"
     fi
 done
 
-# Run the true no-argument invocation separately.
-set +e
-(cd "$TMP/work" && HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg" "$BIN" >"$TMP/no-args.out" 2>"$TMP/no-args.err")
-status=$?
-set -e
-[ "$status" -eq 1 ] && grep -Fq "kite: missing command" "$TMP/no-args.err" || {
-    echo "FAIL no-args"; exit 1;
-}
-[ ! -s "$TMP/no-args.out" ] || { echo "FAIL no-args: stdout is not empty"; exit 1; }
-echo "PASS no-args"
-
 run_case consume-no-args 1 empty "kite: missing TOPIC" consume
 run_case produce-no-args 1 empty "kite: missing TOPIC" produce
 run_case alias-produce-no-args 1 empty "kite: missing TOPIC" p
@@ -210,7 +230,7 @@ run_case migrate-target 1 empty "kite: '--target NAME' was replaced by the @NAME
 run_case migrate-target-eq 1 empty "kite: '--target NAME' was replaced by the @NAME positional (e.g. @prod)" --target=prod
 run_case migrate-target-mid 1 empty "kite: '--target NAME' was replaced by the @NAME positional (e.g. @prod)" produce --target x events
 
-run_case produce-no-config 1 empty "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or create kite.properties" produce demo
+run_case produce-no-config 1 empty "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or run 'kite cluster init'" produce demo
 run_case consume-no-config 1 empty "no broker configured" consume demo
 run_case config-file-missing 1 empty "kite: config file 'nope.properties' not found" produce --config nope.properties demo
 run_case version 0 nonempty empty --version
@@ -250,6 +270,7 @@ rm "$TMP/work/kite.properties"
 # kite cluster: pick, list, or persistently select the current cluster.
 # In a script (no TTY) bare `kite cluster` prints the same list as `list`.
 run_case cluster-no-file 1 empty "kite: no config file found" cluster list
+run_case cluster-picker-no-file 1 empty "run 'kite cluster init' to create a kite.yaml" cluster
 run_case cluster-bad-action 1 empty "kite: unexpected argument 'demo'" cluster demo
 run_case cluster-topic 1 empty "kite: unexpected argument 'demo'" cluster list demo
 run_case cluster-bootstrap 1 empty "kite: --bootstrap is not valid with kite cluster" cluster -b x:1
@@ -369,10 +390,38 @@ echo "PASS init-eof"
 rm -f "$TMP/work/init.yaml" "$TMP/work/seed.yaml" "$TMP/work/f.yaml"
 
 # @NAME: named clusters in kite.yaml.
-run_case at-target-no-file 1 empty "requires a properties file" produce @x demo
+run_case at-target-no-file 1 empty "run 'kite cluster init @x' to create a kite.yaml" produce @x demo
 run_case at-target-empty 1 empty "'@' must be followed by a cluster name" produce @ demo
 run_case at-target-conflict 1 empty "kite: @prod cannot be combined with @dev" produce @prod @dev demo
-run_case at-target-repeat 1 empty "requires a properties file" produce @x @x demo
+run_case at-target-repeat 1 empty "cluster 'x' requires a config file" produce @x @x demo
+KITE_TARGET=prod run_case env-target-no-file 1 empty "run 'kite cluster init @prod' to create a kite.yaml" produce demo
+for mode in env selector custom; do
+    target=prod
+    prompt=prod
+    answer=
+    selector=()
+    if [ "$mode" = selector ]; then
+        target=dev
+        prompt=$target
+        selector=("@$target")
+    elif [ "$mode" = custom ]; then
+        target=custom
+        answer=$target
+    fi
+    printf '%s\n\n\n' "$answer" | (
+        cd "$TMP/work"
+        HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg-$mode" KITE_TARGET=prod "$BIN" cluster init "${selector[@]}"
+    ) >"$TMP/init-$mode.out" 2>"$TMP/init-$mode.err" || {
+        echo "FAIL init-$mode"; cat "$TMP/init-$mode.err"; exit 1;
+    }
+    grep -Fq "Cluster name ($prompt):" "$TMP/init-$mode.err" &&
+        grep -Fq "try: kite consume -B @$target TOPIC" "$TMP/init-$mode.err" &&
+        grep -qx "  $target:" "$TMP/xdg-$mode/kite/kite.yaml" &&
+        [ "$(cat "$TMP/xdg-$mode/kite/current")" = "$target" ] || {
+        echo "FAIL init-$mode: cluster name or follow-up command"; cat "$TMP/init-$mode.err"; exit 1;
+    }
+    echo "PASS init-$mode cluster name and follow-up command"
+done
 cat >"$TMP/work/kite.yaml" <<'EOF'
 defaults:
   linger.ms: 20

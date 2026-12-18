@@ -46,23 +46,90 @@ source builds, updates, and shell completions.
 
 ## Quickstart
 
-Use brackets for IPv6 brokers, as in `kite topic list -b '[::1]:9092'`.
-For TLS, use a DNS name covered by the broker certificate.
-Named cluster settings override matching environment variables before validation.
+Use a reachable Kafka 4.0+ broker where you can create, read, and write topics.
+If you don't have a broker, [run a local one with Docker](https://github.com/addisonhuddy/kite/wiki/Local-Kafka-and-Troubleshooting#run-a-local-broker).
+Replace `localhost:9092` with your broker's address if needed.
 
-Use a reachable Kafka 4.0+ broker and a fresh topic you can create, read, and
-write. If you don't have a broker, [run a local one with Docker](https://github.com/addisonhuddy/kite/wiki/Local-Kafka-and-Troubleshooting#run-a-local-broker).
+For sh, bash, or zsh:
 
 ```sh
 export BOOTSTRAP_SERVERS=localhost:9092
-kite topic create --if-not-exists kite-quickstart
-printf 'hello\n' | kite produce kite-quickstart
-kite consume -B -n 1 --idle 3s kite-quickstart
+topic=$(mktemp -u kite-quickstart-XXXXXXXX) &&
+  kite topic create "$topic" &&
+  printf 'hello\n' | kite produce "$topic" &&
+  kite consume -B -n 1 --idle 3s "$topic"
 ```
 
-The last command prints `hello` to stdout. Diagnostics and summaries go to
-stderr. `-B` reads existing records; `-n 1` caps the record count and
-`--idle 3s` stops the read if no record arrives.
+In fish, replace the `topic=` line with:
+
+```fish
+set topic (mktemp -u kite-quickstart-XXXXXXXX) &&
+```
+
+Each run creates a fresh topic. The last command prints `hello` to stdout.
+Diagnostics and summaries go to stderr. `-B` reads existing records;
+`-n 1` caps the record count and `--idle 3s` stops the read if no record arrives.
+
+![Demo: create a topic, produce, consume, list, and delete](examples/demo.gif)
+
+## Commands
+
+| Command | Use it to |
+| --- | --- |
+| `kite produce TOPIC` | Write plain text, TSV, JSON Lines, or CSV from stdin; optionally use a transaction. |
+| `kite consume TOPIC` | Read records to stdout, optionally joining a Kafka 4.0 consumer group with `-g GROUP`. |
+| `kite topic [list\|create\|update\|delete]` | Manage topics and topic settings. |
+| `kite group [list\|describe]` | Inspect consumer groups and lag without changing offsets. |
+| `kite cluster [list\|set\|init]` | Select or save named clusters. |
+| `kite update [VERSION]` | Update the installed binary. |
+
+To produce JSON Lines, pick the input format based on what each line represents:
+
+```sh
+# Raw JSON: the entire object is the Kafka message value.
+printf '%s\n' '{"id":1,"value":"sale","price":100}' | kite produce --format value events
+
+# JSON envelope: only "sale" is the value, with a separate key and headers.
+printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --json events
+```
+
+Use `--json` for envelopes. To copy existing records and stop after 5 seconds
+without a record:
+
+```sh
+kite consume --json -B --idle 5s src | kite produce --json dst
+```
+
+The producer ignores consume metadata (`topic`, `partition`, `offset`, `timestamp`)
+and warns once per other unknown top-level field, up to 16 distinct fields.
+
+Use `kite group list --format tsv` for headerless output on terminals.
+Listings report stdout failures. Combined topic updates validate configuration
+before growing partitions. If growth succeeds and applying settings fails,
+retry the settings alone or repeat the same combined command.
+
+When a transaction is updating a group's offsets, `kite consume -g GROUP` waits
+for the transaction to commit or abort before resuming those partitions.
+It can still read from partitions with stable offsets.
+
+`-B` starts at the beginning only for group partitions without a saved offset.
+For a caught-up group, inspect offsets with `kite group describe GROUP` or run
+`kite consume -B -n 10 --idle 3s TOPIC` without `-g` to preview history without
+changing group offsets.
+
+For compatible brokers, `kite topic list` requires Metadata v12 after the
+connection handshake. Produce and Fetch are checked for their respective commands.
+
+Run `kite --help` for an overview, or `kite help <command>`, `kite --help <command>`,
+or `kite <command> --help` for a command's flags. Leading `-h`/`--help` never
+runs the command. Run `kite --version` or `kite -V` without extra arguments.
+
+kite supports PLAINTEXT, TLS, and SASL (PLAIN and SCRAM-SHA-256/512). It doesn't manage ACLs
+or reset group offsets. For Confluent Schema Registry with JSON Schema, use
+[wing](https://github.com/addisonhuddy/wing) in the pipeline.
+
+CSV input accepts a UTF-8 BOM before the header. Column names must be unique,
+and a closing quote must be followed by a comma or the end of the row.
 
 `kite produce` checks for the topic before reading stdin. If it is missing,
 Kite prompts when stderr is a terminal and `/dev/tty` is available, even with
@@ -71,11 +138,17 @@ creates the topic without prompting. This can happen even if stdin is empty
 or the input is invalid. Use `kite produce --require-existing TOPIC` in scripts
 that should fail if a topic is missing instead of prompting or creating it.
 
+### Connecting to brokers
+
+Use brackets for IPv6 brokers, as in `kite topic list -b '[::1]:9092'`.
+For TLS, use a DNS name covered by the broker certificate.
+Named cluster settings override matching environment variables before validation.
+
+### Producer partition changes
+
 Producers use the partition count at startup for the entire stream, including
 retries. After growing a topic, drain and restart all producers together.
 Changing the partition count can move a key and affect ordering.
-
-![Demo: create a topic, produce, consume, list, and delete](examples/demo.gif)
 
 ### Consumer limits and recovery
 
@@ -92,40 +165,6 @@ Group consumers commit the leader epoch of the last consumed batch. On
 resume and after leader changes, Kite checks known epochs when the broker
 supports OffsetForLeaderEpoch v4. If the epoch ends before the saved position,
 Kite stops so you can investigate log truncation before resetting the group.
-
-## Commands
-
-| Command | Use it to |
-| --- | --- |
-| `kite produce TOPIC` | Write plain text, TSV, JSON Lines, or CSV from stdin; optionally use a transaction. |
-| `kite consume TOPIC` | Read records to stdout, optionally joining a Kafka 4.0 consumer group with `-g GROUP`. |
-| `kite topic [list\|create\|update\|delete]` | Manage topics and topic settings. |
-| `kite group [list\|describe]` | Inspect consumer groups and lag without changing offsets. |
-| `kite cluster [list\|set\|init]` | Select or save named clusters. |
-| `kite update [VERSION]` | Update the installed binary. |
-
-Use `kite group list --format tsv` for headerless output on terminals.
-Listings report stdout failures. Combined topic updates validate configuration
-before growing partitions. If growth succeeds and applying settings fails,
-retry the settings alone or repeat the same combined command.
-
-When a transaction is updating a group's offsets, `kite consume -g GROUP` waits
-for the transaction to commit or abort before resuming those partitions.
-It can still read from partitions with stable offsets.
-
-For compatible brokers, `kite topic list` requires Metadata v12 after the
-connection handshake. Produce and Fetch are checked for their respective commands.
-
-Run `kite --help` for an overview, or `kite help <command>`, `kite --help <command>`,
-or `kite <command> --help` for a command's flags. Leading `-h`/`--help` never
-runs the command. Run `kite --version` or `kite -V` without extra arguments.
-
-kite supports PLAINTEXT, TLS, and SASL (PLAIN and SCRAM-SHA-256/512). It doesn't manage ACLs
-or reset group offsets. For Confluent Schema Registry with JSON Schema, use
-[wing](https://github.com/addisonhuddy/wing) in the pipeline.
-
-CSV input accepts a UTF-8 BOM before the header. Column names must be unique,
-and a closing quote must be followed by a comma or the end of the row.
 
 ## Documentation
 

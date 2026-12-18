@@ -1269,13 +1269,16 @@ pub const Client = struct {
     }
 
     /// Map a per-topic admin response code: none = ok, the named cases are
-    /// the typed errors callers switch on, everything else is AdminFailed
-    /// with err_ctx "{api} '{topic}': {CODE} ({msg})".
+    /// the typed errors callers switch on (TopicNotFound records the code),
+    /// everything else is AdminFailed with err_ctx "{api} '{topic}': {CODE} ({msg})".
     fn adminResult(c: *Client, api: []const u8, topic: []const u8, code: protocol.ErrorCode, msg: ?[]const u8) !void {
         switch (code) {
             .none => {},
             .topic_already_exists => return error.TopicAlreadyExists,
-            .unknown_topic_or_partition, .unknown_topic_id => return error.TopicNotFound,
+            .unknown_topic_or_partition, .unknown_topic_id => {
+                c.setErr("{s}", .{code.name()});
+                return error.TopicNotFound;
+            },
             .topic_authorization_failed, .cluster_authorization_failed => return error.TopicAuthorizationFailed,
             else => {
                 if (msg) |m| {
@@ -2217,11 +2220,11 @@ pub const Client = struct {
         return unsettled or c.txn_produce_unsettled_until != null;
     }
 
-    /// A sent ProduceRequest awaiting its response. Batches stay alive in the
-    /// encoders so retriable partitions can be resent verbatim.
+    /// A ProduceRequest for exactly one partition. The encoder keeps the batch
+    /// alive so it can be resent verbatim.
     const Outstanding = struct {
         ckey: u64,
-        corr: i32, // <0 = the send never completed; all parts retriable
+        corr: i32, // <0 on a queued entry means the batch needs a retry
         pidx: []i32,
         batches: [][]const u8,
         /// Records not yet counted as acknowledged, per batch.
@@ -2417,6 +2420,18 @@ pub const Client = struct {
         return c.produceDrainUntil(topic, 0);
     }
 
+    /// Collect complete replies while waiting for input. Leave retries and
+    /// transport failures for normal delivery or transaction abort handling.
+    /// Returns true if a reply can still be collected in a later idle probe.
+    pub fn produceDrainReady(c: *Client, topic: []const u8) !bool {
+        const queued = c.outstanding.items.len;
+        var waiting = false;
+        try c.produceDrainStop(topic, .{ .complete_response = &waiting });
+        if (c.outstanding.items.len < queued)
+            c.vlog("drained {d} produce response(s) while waiting for stdin", .{queued - c.outstanding.items.len});
+        return waiting;
+    }
+
     /// Receive responses for the oldest outstanding requests while
     /// outstanding_bytes exceeds `floor` (floor 0 drains all), then retry
     /// retriable partitions. Requests left outstanding stay in flight so the
@@ -2431,6 +2446,7 @@ pub const Client = struct {
 
     const DrainStop = union(enum) {
         ready,
+        complete_response: *bool,
         /// Drain while outstanding_bytes exceeds the floor.
         bytes_floor: usize,
         /// Drain while partition pidx has more than `max` un-acked requests.
@@ -2439,7 +2455,8 @@ pub const Client = struct {
 
     fn drainStopActive(c: *Client, stop: DrainStop, done: usize) bool {
         return switch (stop) {
-            .ready => c.selectReadyResponse(c.outstanding.items[done..]),
+            .ready => c.selectReadyResponse(c.outstanding.items[done..], null),
+            .complete_response => |waiting| c.selectReadyResponse(c.outstanding.items[done..], waiting),
             .bytes_floor => |f| c.outstanding_bytes > f,
             .partition_inflight => |s| if (c.inflight.get(s.pidx)) |inf| inf.n > s.max else false,
         };
@@ -2447,16 +2464,30 @@ pub const Client = struct {
 
     // Process already-arrived quotas before filling a free pipeline slot.
     // Move only the oldest response on a given socket ahead of other sockets.
-    fn selectReadyResponse(c: *Client, queue: []Outstanding) bool {
+    fn selectReadyResponse(c: *Client, queue: []Outstanding, waiting: ?*bool) bool {
+        var pending = false;
         for (queue, 0..) |o, i| {
-            const conn = c.conns.get(o.ckey) orelse continue;
-            if (!conn.responseReady()) continue;
+            if (o.corr < 0) {
+                if (waiting != null) continue;
+            } else {
+                const conn = c.conns.get(o.ckey) orelse continue;
+                switch (conn.responseStatus()) {
+                    .complete => {},
+                    .failed => if (waiting != null) continue,
+                    .oversized => continue,
+                    .pending => {
+                        pending = true;
+                        continue;
+                    },
+                }
+            }
             const first = for (queue[0..i], 0..) |prev, j| {
                 if (prev.ckey == o.ckey) break j;
             } else i;
             std.mem.rotate(Outstanding, queue[0 .. first + 1], first);
             return true;
         }
+        if (waiting) |out| out.* = pending;
         return false;
     }
 
@@ -2479,11 +2510,16 @@ pub const Client = struct {
             c.outstanding.items.len = rest;
         }
 
+        const idle = stop == .complete_response;
         while (done < c.outstanding.items.len and (retry.items.len > 0 or c.drainStopActive(stop, done))) {
             const o = &c.outstanding.items[done];
-            done += 1;
-            c.outstanding_bytes -= o.bytes;
-            c.releaseConn(o.pidx[0]);
+            std.debug.assert(o.pidx.len == 1 and o.batches.len == 1 and o.counts.len == 1);
+            var defer_retry = false;
+            defer if (!defer_retry) {
+                done += 1;
+                c.outstanding_bytes -= o.bytes;
+                c.releaseConn(o.pidx[0]);
+            };
             if (o.corr >= 0 and c.conns.contains(o.ckey)) {
                 var results: std.AutoHashMapUnmanaged(i32, ProduceResult) = .empty;
                 defer results.deinit(c.alloc);
@@ -2504,7 +2540,10 @@ pub const Client = struct {
                             .none, .duplicate_sequence_number => {},
                             else => if (code.retriable()) {
                                 c.dropConn(o.ckey);
-                                try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count });
+                                if (idle)
+                                    defer_retry = true
+                                else
+                                    try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count });
                             } else {
                                 c.produceErr(topic, pi, result, b.len);
                                 return error.ProduceFailed;
@@ -2513,8 +2552,12 @@ pub const Client = struct {
                     }
                 } else |_| {
                     c.dropConn(o.ckey);
-                    for (o.pidx, o.batches, o.counts) |pi, b, count|
-                        try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count });
+                    if (idle) {
+                        defer_retry = true;
+                    } else {
+                        for (o.pidx, o.batches, o.counts) |pi, b, count|
+                            try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count });
+                    }
                 }
             } else {
                 for (o.pidx, o.batches, o.counts) |pi, b, count|
@@ -2995,6 +3038,10 @@ test "idempotent produce waits for the first ack before pipelining a partition" 
     var wbuf: [256]u8 = undefined;
     var writer = peer.writer(io, &wbuf);
     try writer.interface.writeAll(&len);
+    try writer.interface.flush();
+    try std.testing.expect(try c.produceDrainReady("topic"));
+    try std.testing.expectEqual(0, c.acked_records);
+    try std.testing.expectEqual(1, c.outstanding.items.len);
     try writer.interface.writeAll(body.written());
     try writer.interface.flush();
 
@@ -3004,6 +3051,69 @@ test "idempotent produce waits for the first ack before pipelining a partition" 
     try c.produceEnqueue("topic", &.{0}, records);
     try std.testing.expectEqual(2, c.outstanding.items.len);
     try std.testing.expectEqual(3, c.seqs.get(0).?.next);
+
+    try next_peer.shutdown(io, .send);
+    try std.testing.expect(!try c.produceDrainReady("topic"));
+    try std.testing.expectEqual(2, c.outstanding.items.len);
+    for (c.outstanding.items) |o| {
+        try std.testing.expect(o.corr >= 0);
+        try std.testing.expect(c.conns.get(o.ckey).?.closed);
+    }
+}
+
+test "idle produce drain defers retries without waiting for other broker replies" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+    var c = Client.init(alloc, io, &env, &cfg);
+    defer c.deinit();
+    c.txn_id = "txn";
+    c.producer_inited = true;
+    c.producer_id = 1;
+    c.producer_epoch = 0;
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    var peers: [2]std.Io.net.Stream = undefined;
+    var n_peers: usize = 0;
+    defer for (peers[0..n_peers]) |peer| peer.close(io);
+    for (0..2) |i| {
+        const pidx: i32 = @intCast(i);
+        try c.partitions.append(alloc, .{ .index = pidx, .leader = pidx });
+        try c.txn_added_parts.put(alloc, pidx, {});
+        const conn = try transport.connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), null, null);
+        try c.conns.put(alloc, Client.connKey(pidx, @intCast(i * Client.conns_per_partition)), conn);
+        peers[i] = try server.accept(io);
+        n_peers += 1;
+    }
+
+    const records: []const protocol.Record = &.{.{ .value = "value" }};
+    try c.produceEnqueue("topic", &.{ 0, 1 }, &.{ records, records });
+    for ([_]protocol.ErrorCode{ .not_leader_or_follower, .none }, 0..) |code, i| {
+        var frame = Encoder.init(alloc);
+        defer frame.deinit();
+        try frame.i32v(c.outstanding.items[i].corr);
+        try frame.tagBuffer();
+        try encodeProduceResponse(&frame, @intCast(i), code, 0);
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(frame.written().len), .big);
+        var wbuf: [256]u8 = undefined;
+        var writer = peers[i].writer(io, &wbuf);
+        try writer.interface.writeAll(&len);
+        try writer.interface.writeAll(frame.written());
+        try writer.interface.flush();
+        try std.testing.expectEqual(i == 0, try c.produceDrainReady("topic"));
+        try std.testing.expectEqual(0, c.produce_retries);
+        try std.testing.expectEqual(2 - i, c.outstanding.items.len);
+        try std.testing.expectEqual(-1, c.outstanding.items[0].corr);
+        try std.testing.expectEqual(i, c.acked_records);
+    }
+    try std.testing.expectEqual(2, c.produce_acked);
+    try std.testing.expect(c.drainStopActive(.ready, 0));
+    try std.testing.expect(!c.settleProduceBeforeAbort());
 }
 
 test "SASL renewal respects the broker minimum even when sessions are short" {
