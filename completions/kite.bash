@@ -80,7 +80,9 @@ _kite() {
     case "$cur" in
         --format=* | --config=*)
             prev=${cur%%=*}
-            value_prefix=$prev=
+            if [[ $COMP_WORDBREAKS != *=* ]]; then
+                value_prefix=$prev=
+            fi
             cur=${cur#*=}
             ;;
         *)
@@ -108,15 +110,21 @@ _kite() {
             return
             ;;
         --config)
-            if [[ $cur =~ ^\$([a-zA-Z_][a-zA-Z_0-9]*)(/.*)$ ||
-                  $cur =~ ^\$\{([a-zA-Z_][a-zA-Z_0-9]*)\}(/.*)$ ]]; then
-                local name=${BASH_REMATCH[1]}
-                if [[ -v $name ]]; then
-                    cur=${!name}${BASH_REMATCH[2]}
+            local config_var_pattern='^\$([a-zA-Z_][a-zA-Z_0-9]*)(/.*)$'
+            local config_braced_pattern='^\$\{([a-zA-Z_][a-zA-Z_0-9]*)\}(/.*)$'
+            if [[ $cur =~ $config_var_pattern || $cur =~ $config_braced_pattern ]]; then
+                if [[ ${!BASH_REMATCH[1]+set} ]]; then
+                    cur=${!BASH_REMATCH[1]}${BASH_REMATCH[2]}
                 fi
             fi
-            compopt -o filenames 2>/dev/null || :
+            local quote_config=0
+            if ! compopt -o filenames 2>/dev/null; then
+                quote_config=1
+            fi
             while IFS= read -r file; do
+                if ((quote_config)); then
+                    printf -v file '%q' "$file"
+                fi
                 COMPREPLY+=("$file")
             done < <(compgen -P "$value_prefix" -f -- "$cur")
             return

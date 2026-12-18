@@ -225,17 +225,18 @@ if command -v bash >/dev/null; then
         {
             printf '%s\n' 'source ~/.local/share/bash-completion/completions/kite
                 _kite_probe() { _kite; printf "\n<<\n"; printf "%s\n" "${COMPREPLY[@]}"; printf ">>\n"; }
-                _kite_inserted() { printf "\nINSERTED %s\n" "${READLINE_LINE% }"; }
-                complete -F _kite_probe kite
-                bind -x '"'"'"\C-x\C-k":_kite_inserted'"'"''
+                kite() { printf "INSERTED kite"; printf " %q" "$@"; printf "\n"; }
+                complete -F _kite_probe kite'
             for test_case in "${bash_cases[@]}"; do
                 printf '%s\t\025\n' "${test_case%%|*}"
             done
-            printf '%s @lo\t\030\013\025\n' "$insertion_line"
+            printf '%s @lo\t\n' "$insertion_line"
             printf '%s\n' 'complete -F _kite kite'
-            printf '%s\t\030\013\025\n' 'kite topic list --config=../team'
+            printf '%s\t\n' 'kite topic list --config=../team'
             printf '%s\n' 'cd ..'
-            printf '%s\t\030\013\025\n' 'kite topic list --config $PWD/team' 'kite topic list --config=${PWD}/team'
+            printf '%s\t\n' 'kite topic list --config $PWD/team' 'kite topic list --config=${PWD}/team'
+            printf '%s\n' 'name=$PWD'
+            printf '%s\t\n' 'kite topic update --config $name/team' 'kite topic update --config=${name}/team'
             printf 'exit\n'
         } | HOME=$H INPUTRC=/dev/null TERM=dumb bash --noprofile --norc -i 2>"$TMP/bash-transcript"
     ) || fail "bash: could not run Readline cases"
@@ -244,6 +245,8 @@ if command -v bash >/dev/null; then
     expect 'bash: Readline escapes spaces in --config=' "$(sed -n 's/^INSERTED //p' <<<"$raw")" 'kite topic list --config=../team\ blue.yaml'
     expect 'bash: Readline expands config directory variables' "$(sed -n 's/^INSERTED //p' <<<"$raw")" \
         "kite topic list --config $TMP/team\\ blue.yaml" "kite topic list --config=$TMP/team\\ blue.yaml"
+    expect 'bash: Readline expands lowercase config directory variables' "$(sed -n 's/^INSERTED //p' <<<"$raw")" \
+        "kite topic update --config $TMP/team\\ blue.yaml" "kite topic update --config=$TMP/team\\ blue.yaml"
     check_cases bash "$out" "${bash_cases[@]}" "$insertion_line @lo|@local-alt"
 else
     echo "SKIP bash"
