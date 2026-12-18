@@ -204,6 +204,14 @@ pub const Stats = struct {
                 clear, cyan, topic, reset, bold, count, reset, bold, msg_rate, reset, bold, byte_rate, reset, detail, time,
             });
         }
+        const compact_len = "  ".len + count.len + " msgs  ".len +
+            msg_rate.len + " msg/s  ".len + byte_rate.len + "/s".len + time.len;
+        if (topic.len + compact_len <= limit) {
+            const detail = if (topic.len + compact_len + offset.len <= limit) offset else "";
+            return std.fmt.bufPrint(buf, "{s}{s}{s}{s}  {s}{s}{s} msgs  {s}{s}{s} msg/s  {s}{s}{s}/s{s}{s}", .{
+                clear, cyan, topic, reset, bold, count, reset, bold, msg_rate, reset, bold, byte_rate, reset, detail, time,
+            });
+        }
         const total_len = count.len + " msgs".len;
         const name = topic[0..@min(topic.len, limit -| (total_len + 2))];
         if (total_len <= limit) return std.fmt.bufPrint(buf, "{s}{s}{s}{s}{s}{s} msgs", .{
@@ -405,6 +413,13 @@ test "throughput after the first record fits before and after shrinking from 120
     try std.testing.expectEqualStrings("\r\x1b[Korders       1 msgs       0 msg/s        13 B/s  13.2s", after);
     try std.testing.expect(before.len - "\r\x1b[K".len < 60);
     try std.testing.expect(after.len - "\r\x1b[K".len < 60);
+}
+
+test "throughput drops padding before rates and elapsed time" {
+    var buf: [256]u8 = undefined;
+    const compact = try Stats.throughputLine(&buf, 120, false, "project-production-events", "1", "1", "23 B", "  offset 0", 12.7);
+    try std.testing.expectEqualStrings("\r\x1b[Kproject-production-events  1 msgs  1 msg/s  23 B/s  12.7s", compact);
+    try std.testing.expect(compact.len - "\r\x1b[K".len < 60);
 }
 
 test "tracks last offset per partition" {
