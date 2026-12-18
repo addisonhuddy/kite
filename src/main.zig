@@ -1427,8 +1427,9 @@ fn groupCellWidth(cell: []const u8) usize {
     var codepoints = std.unicode.Utf8View.initUnchecked(cell).iterator();
     var width: usize = 0;
     var previous_width: usize = 0;
+    var joined = false;
     while (codepoints.nextCodepoint()) |cp| {
-        const cp_width: usize = switch (cp) {
+        const cp_width: usize = if (joined) 0 else switch (cp) {
             0x0300...0x036f,
             0x1ab0...0x1aff,
             0x200d,
@@ -1454,6 +1455,7 @@ fn groupCellWidth(cell: []const u8) usize {
         };
         width += cp_width;
         previous_width = if (cp == 0xfe0f) 0 else cp_width;
+        joined = cp == 0x200d;
     }
     return width;
 }
@@ -1598,6 +1600,7 @@ test "emoji and combining marks keep lag values aligned with the header" {
     const combining = "e\u{0301}" ** 20;
     const heart = "❤\u{fe0f}" ** 20;
     const text_heart = "❤\u{fe0e}" ** 20;
+    const family = "👨\u{200d}👩\u{200d}👧" ** 10;
     const cases = [_]struct { group: []const u8, group_width: usize, columns: u16, compact: bool, lag_index: usize }{
         .{ .group = emoji, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
         .{ .group = emoji, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
@@ -1606,6 +1609,8 @@ test "emoji and combining marks keep lag values aligned with the header" {
         .{ .group = heart, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
         .{ .group = heart, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
         .{ .group = text_heart, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
+        .{ .group = family, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
+        .{ .group = family, .group_width = 20, .columns = 160, .compact = false, .lag_index = 68 },
     };
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
