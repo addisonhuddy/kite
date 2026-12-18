@@ -2,7 +2,7 @@
 
 > kite is a single-binary Kafka CLI written in Zig that produces from stdin and consumes to stdout. It is built for scripts, containers, CI, and AI agents: no JVM, no librdkafka, no daemon, and unbounded piped reads stop on idle by default unless --follow is set.
 
-Consumer groups (Kafka 4.0): `kite group list [--all] [--json]` lists consumer groups on every broker (`--all` includes classic groups), warning on partial results. `kite group describe GROUP [--json]` shows group/topic/partition/committed/end/lag/member_id/client_id; classic groups show offsets only, with empty member/client IDs. Both commands print aligned columns with a header on terminals, headerless TSV when piped, or unchanged JSON with `--json`. Missing commits or unavailable end/lag are `-` in human output, null in JSON. Lag is clamped to zero after truncation and measured against the high watermark (read_uncommitted). Both commands accept @CLUSTER and common flags. These commands do not modify group offsets.
+Consumer groups (Kafka 4.0): `kite group list [--all] [--json]` lists consumer groups on every broker (`--all` includes classic groups), warning on partial results. `kite group describe GROUP [--json]` shows group/topic/partition/committed/end/lag/member_id/client_id; classic groups show offsets only, with empty member/client IDs. Both commands default to aligned columns with a header on terminals and headerless TSV when piped, or JSON with `--json`. If `LAG` would wrap, `group describe` prints a `Group: <name> (<state>)` heading instead of the repeated group column. If `LAG` still would not fit, each partition is printed vertically as labeled fields. Use `--format tsv` for stable columns even on a terminal. Missing commits or unavailable end/lag are `-` in human output, null in JSON. Lag is clamped to zero after truncation and measured against the high watermark (read_uncommitted). Both commands accept @CLUSTER and common flags. These commands do not modify group offsets.
 
 Repository: https://github.com/addisonhuddy/kite
 License: Apache-2.0
@@ -16,6 +16,8 @@ Scope: produce, consume, topic management (list/create/delete/update), consumer 
 
 On assignment, group consumers wait for pending transactional offset commits to resolve before resuming, even with `--read-uncommitted`. Use `-v` to see when Kite is waiting for stable offsets. `kite group describe` can still show the last committed position during the wait.
 
+Empty group reads distinguish saved offsets, partitions without saved offsets, and no assigned partitions. Inspect saved offsets with `kite group describe GROUP`; preview history without changing the group's offsets with `kite consume -B -n 10 --idle 3s TOPIC` (no `-g`). Transaction hints require broker evidence of hidden records or an unstable offset commit.
+
 Use one isolation mode per group. Mixing the default with --read-uncommitted can commit past records still hidden from read-committed members and make lag misleading. To replay after switching isolation modes, use a fresh group with -B; existing groups resume committed offsets.
 
 ## Install
@@ -24,9 +26,12 @@ curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/main/install.sh |
 Options: --bin-dir DIR (or KITE_BIN_DIR), --version vX.Y.Z (or KITE_VERSION). Release checksums (SHA256SUMS) are verified.
 From source: zig build (Zig 0.16.x).
 
+Help: `kite --help` shows the overview. `kite help COMMAND`, `kite --help COMMAND`, and `kite COMMAND --help` show command help. Leading -h/--help never runs the command. `kite --version` / `kite -V` takes no extra arguments.
+
 ## Configure
 
-Precedence: flags > selected cluster settings > environment > YAML defaults or properties file > built-in defaults.
+Precedence: flags > selected cluster settings > environment > shared YAML settings or properties file > built-in defaults.
+Cluster selection: @NAME > KITE_TARGET > saved current > YAML `default:`.
 Validate security.protocol and sasl.mechanism after applying overrides. Ignored tuning values preserve shared defaults.
 -b HOST:PORT[,HOST:PORT]        brokers, e.g. '[::1]:9092'
 BOOTSTRAP_SERVERS               brokers
@@ -38,9 +43,9 @@ SSL_TRUSTSTORE_LOCATION         optional PEM CA bundle
 @NAME                           named cluster from kite.yaml's `clusters:` (this run only)
 kite cluster                    interactive picker (TTY) or the same output as `list`
 kite cluster list [--json]      list clusters, `*` marks the effective one; never connects
-kite cluster set NAME           store NAME as the current cluster (beats `default:`)
-kite cluster init               wizard: add a cluster to kite.yaml by answering questions
-kite -v                         verbose: prints which config sources were used
+kite cluster set NAME           store NAME as current (below KITE_TARGET, above `default:`)
+kite cluster init [@NAME]       wizard: add a cluster; prompt defaults to @NAME or KITE_TARGET
+kite topic list -v              verbose: prints which config sources were used
 kite update [VERSION]           replace this binary with the latest (or VERSION) GitHub release
 
 ## Produce
@@ -49,11 +54,15 @@ kite produce [OPTIONS] [@CLUSTER] TOPIC   one stdin line = one record
   value                         plain value
   key<TAB>value                 keyed record
   key<TAB>name: v<TAB>value     with headers
---json                          JSON records; non-string value sent verbatim; key_b64/value_b64 and array-header value_b64 decode padded standard base64
+--format value                  Use the whole input line as the record value (including raw JSON; tabs are literal)
+--json                          JSON envelopes with required value or value_b64 and optional key and headers; non-string value sent verbatim; key_b64/value_b64 and array-header value_b64 decode padded standard base64
+JSON envelopes ignore consume metadata (topic, partition, offset, timestamp) and warn once per other unknown top-level field, up to 16 distinct fields. Use --format value for raw JSON objects, even if they have a field called value.
 --csv [--key COL]               RFC 4180 CSV rows -> JSON object values, unique header names, optional UTF-8 BOM and key column
+--require-existing              fail if the topic is missing; never prompt or create it
 -H 'name: value'                header on every record (repeatable)
 --txn ID                        produce all of stdin atomically under transactional ID (commits on EOF, aborts on error or interrupt before commit; if interrupted after commit is sent, exits 130 reporting unknown outcome instead of aborting; requires enable.idempotence=true and broker transaction.partition.verification.enable=true, default in Kafka 3.6+)
 Produce is batched and idempotent by default. stdout is never written.
+A missing topic is created before reading stdin, even for empty or invalid input. Produce prompts only when stderr is a terminal and /dev/tty is available, even with piped stdin or -q. Otherwise (including redirected stderr), it creates the topic without prompting. Pre-create topics for unattended runs.
 Partial input cannot extend the linger wait for a complete record. Produce throttling is per broker. Routing uses the initial partition count until exit, including pending batches and retries. Drain and restart producers together after growth because keys may move.
 
 ## Topics
@@ -64,6 +73,7 @@ kite topic create [-p N] [-r N] [-s KEY=VALUE]... [--if-not-exists] TOPIC
 kite topic update [-p N] [--set KEY=VALUE]... [--unset KEY]... TOPIC   (partitions can only grow)
 Combined updates validate settings first and skip growth if N is already satisfied. Retry settings alone after partial success.
 kite topic delete [-y] [--if-exists] TOPIC...   -y required when stderr is not a terminal
+The interactive delete prompt shows the selected cluster (if named) and effective bootstrap brokers, marking any -b override.
 
 ## Consume
 
@@ -71,16 +81,16 @@ kite consume [OPTIONS] [@CLUSTER] TOPIC   records on stdout
 -g, --group GROUP               join a Kafka 4.0 consumer group and resume committed offsets
 -B, --from-beginning            earliest offset (with -g, only where no offset is committed)
 --offset N  --partition P       start offset / single partition
--n, --max N                     stop after N records
+-n, --max N                     stop after N records; can wait indefinitely
 -t, --idle DUR                  stop after DUR without records (3s, 500ms, 1m)
--f, --follow                    never stop on idle
+-f, --follow                    follow new records without an idle timeout; still honors --max
 Standalone --follow stops on a changed topic ID. Restart with -B to read the replacement from the start.
 --max stops before decoding further records. Standalone --idle limits the broker wait. Leader recovery can take one extra idle interval, capped at 1s.
 With --group and --idle, Kite snapshots end offsets before the assignment starts the idle clock. If setup uses up the window before any Fetch, Kite makes a bounded zero-wait check below those offsets. Records at or beyond the snapshot are left for a later read. A partition without a usable snapshot is skipped during this check, with a warning on stderr that queued records were deferred.
 Group commits include batch leader epochs. If the broker supports OffsetForLeaderEpoch v4, Kite checks known epochs on resume and leader change and stops on log divergence. Older commits with epoch -1 resume by offset.
 --read-uncommitted              include open and aborted transactional records
 --json                          UTF-8 JSON per record; invalid UTF-8 key/value/header bytes use sibling *_b64 fields (standard padded base64), safe for jq
-Default when stdout is a pipe or file and --max, --idle, and --follow are absent: stop after 5 s idle. Pair --max with --idle to bound empty reads.
+Default when stdout is a pipe or file and --max, --idle, and --follow are absent: stop after 5 s idle. Pair --max with --idle 3s to bound empty reads.
 Without a start offset or a group commit, consume starts at the latest offset for the selected isolation level.
 Default isolation since v0.5.0, also with -g: read committed (stop at the last stable offset and skip aborted transactions). --read-uncommitted reads to the high watermark. Neither mode prints transaction markers.
 An open transaction can hold records behind the last stable offset even with -B: consume may exit 0 with no records and an (idle timeout) summary (suppressed by -q). Use --follow instead of --idle to keep waiting for the transaction to resolve.
@@ -91,7 +101,7 @@ Group list and describe honor --format tsv on terminals. Listing commands fail o
 
 stdout: data only. stderr: diagnostics and end-of-run summary.
 Exit 0 success; 1 on errors; 130 on interrupted consume or transactional produce. Usage errors include a help hint.
-A missing topic can prompt during produce when stderr has a controlling terminal; piping stdin alone does not bypass it. Pre-create topics for unattended runs. Pass -y for topic delete. Cluster set/init and update write files. NO_COLOR and KITE_COLOR control styling.
+Pass -y for topic delete. Cluster set/init and update write files. NO_COLOR and KITE_COLOR control styling.
 -q suppresses summaries; -v adds connection/retry diagnostics; KITE_DEBUG=1 adds frame/TLS traces.
 
 ## Schema Registry (wing)
@@ -104,9 +114,16 @@ Configure them separately: kite uses `BOOTSTRAP_SERVERS`; wing uses `SCHEMA_REGI
 ## Examples
 
 printf 'hello\n' | kite produce -b localhost:9092 events
+printf '%s\n' '{"id":1,"value":"sale","price":100}' | kite produce --format value events
+printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --json events
 kite consume -B -n 100 --idle 3s events
 kite consume -B --json events | jq -c .value
-kite consume -B --json src | kite produce --json dst
+
+# Copy existing records and stop after 5s without a record:
+kite consume -B --idle 5s --json src | kite produce --json dst
+# Forward only new records continuously:
+kite consume --follow --json src | kite produce --json dst
+
 kite consume -B -n 2 --idle 3s --json orders | wing read | jq -c .value
 kite produce --csv --key user_id events < users.csv
 tail -f app.log | kite produce logs

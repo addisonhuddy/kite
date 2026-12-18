@@ -39,13 +39,25 @@ run_case() {
 }
 
 run_case root-help 0 nonempty empty --help
+grep -Fq "Precedence (highest first): flags, selected cluster settings," "$TMP/root-help.out"
+grep -Fq "environment variables, shared file settings, built-in defaults." "$TMP/root-help.out"
 cp "$TMP/root-help.out" "$TMP/root-help.long"
+run_case no-args 0 nonempty empty
+cmp -s "$TMP/root-help.out" "$TMP/no-args.out" || {
+    echo "FAIL bare kite help differs from --help"
+    exit 1
+}
 run_case root-short-help 0 nonempty empty -h
 cmp -s "$TMP/root-help.out" "$TMP/root-short-help.out" || {
     echo "FAIL root help differs between -h and --help"
     exit 1
 }
 run_case consume-help 0 nonempty empty consume --help
+grep -q -- '--max MAX.*can wait indefinitely' "$TMP/consume-help.out" &&
+    grep -q -- 'Pair with --idle 3s to bound empty reads' "$TMP/consume-help.out" || {
+    echo "FAIL consume help omits how --max affects idle waits"
+    exit 1
+}
 grep -q -- '--read-uncommitted' "$TMP/consume-help.out" || {
     echo "FAIL consume help omits --read-uncommitted"
     exit 1
@@ -60,6 +72,41 @@ cmp -s "$TMP/root-help.out" "$TMP/consume-help.out" && {
     exit 1
 }
 run_case produce-help 0 nonempty empty produce --help
+for page in "$TMP/root-help.out" "$TMP/produce-help.out"; do
+    if ! grep -Fq "printf 'hello\\n' | kite produce" "$page" ||
+        grep -Fq 'examples/' "$page"; then
+        echo "FAIL help must show a self-contained produce example"; exit 1
+    fi
+done
+grep -Fq 'Quickstart (sh/bash/zsh;' "$TMP/root-help.out" &&
+    grep -Fxq '  set topic (mktemp -u kite-quickstart-XXXXXXXX) &&' "$TMP/root-help.out" || {
+    echo "FAIL quickstart must identify the shell and show the fish replacement"; exit 1
+}
+if command -v fish >/dev/null; then
+    awk '
+        /^Quickstart/ { show=1; next }
+        show && /^$/ { show=0 }
+        /^Fish:/ { getline; fish=$0 }
+        show { line[++n]=$0 }
+        END { for (i=1; i<=n; i++) print (line[i] ~ /^  topic=/ ? fish : line[i]) }
+    ' "$TMP/root-help.out" | fish --no-config -n || {
+        echo "FAIL fish quickstart syntax"; exit 1
+    }
+    echo "PASS fish quickstart syntax"
+fi
+grep -Fq -- 'kite produce --format value events' "$TMP/produce-help.out" &&
+    grep -Fq -- 'kite produce --json events' "$TMP/produce-help.out" || {
+    echo "FAIL produce help omits raw JSON or JSON envelope example"; exit 1
+}
+for text in 'If stderr is a terminal and /dev/tty is available' \
+    '(including redirected stderr), kite creates the topic without prompting.' \
+    'Creation happens before stdin is read, even if input is empty or invalid.' \
+    '--require-existing   Fail if the topic does not exist'; do
+    grep -Fq -- "$text" "$TMP/produce-help.out" || {
+        echo "FAIL produce help omits '$text'"
+        exit 1
+    }
+done
 run_case cluster-help 0 nonempty empty cluster --help
 run_case topic-help 0 nonempty empty topic --help
 run_case group-help 0 nonempty empty group --help
@@ -80,6 +127,46 @@ cmp -s "$TMP/topic-help.out" "$TMP/topic-short-help.out" || {
     echo "FAIL topic help differs between -h and --help"
     exit 1
 }
+run_case help-consume 0 nonempty empty help consume
+cmp "$TMP/consume-help.out" "$TMP/help-consume.out"
+run_case help-unknown-command 1 empty "unknown command 'comsume'; did you mean 'consume'? Usage: kite help COMMAND" help comsume
+run_case help-target-flag 1 empty "unknown command '--target' (usage: kite help COMMAND)" help --target prod
+run_case help-target-cluster 1 empty "unknown command '@prod' (usage: kite help COMMAND)" help @prod
+run_case help-bare 0 nonempty empty help
+cmp "$TMP/root-help.out" "$TMP/help-bare.out"
+run_case leading-help-unknown-command 0 nonempty empty --help comsume
+cmp "$TMP/root-help.out" "$TMP/leading-help-unknown-command.out"
+
+(
+    mkdir "$TMP/bin"
+    printf '#!/bin/sh\n: > "$KITE_TEST_UPDATER"\nexit 1\n' >"$TMP/bin/curl"
+    chmod +x "$TMP/bin/curl"
+    export PATH="$TMP/bin:$PATH"
+    export KITE_TEST_UPDATER="$TMP/updater-ran"
+    export BOOTSTRAP_SERVERS=127.0.0.1:1
+    printf 'clusters:\n  prod:\n    bootstrap.servers: 127.0.0.1:1\n' >"$TMP/leading-help.yaml"
+    for invocation in "topic create demo" "topic delete -y demo" "produce demo" "cluster set prod" "update"; do
+        read -r -a command <<<"$invocation"
+        if [ "${command[0]}" = cluster ]; then
+            command+=(--config "$TMP/leading-help.yaml")
+        fi
+        for flag in -h --help -V --version; do
+            name="leading${flag}-${invocation// /-}"
+            case "$flag" in
+                -h|--help)
+                    run_case "$name" 0 nonempty empty "$flag" "${command[@]}"
+                    cmp "$TMP/${command[0]}-help.out" "$TMP/$name.out"
+                    ;;
+                -V|--version)
+                    run_case "$name" 1 empty "kite: --version does not take arguments" "$flag" "${command[@]}"
+                    ;;
+            esac
+        done
+    done
+    [ ! -e "$TMP/xdg/kite/current" ] || { echo "FAIL leading flag wrote cluster selection"; exit 1; }
+    [ ! -e "$KITE_TEST_UPDATER" ] || { echo "FAIL leading flag ran updater"; exit 1; }
+) </dev/null
+
 for page in "$TMP/root-help.out" "$TMP/consume-help.out" "$TMP/produce-help.out" "$TMP/cluster-help.out" "$TMP/topic-help.out" "$TMP/update-help.out"; do
     if awk 'length($0) > 80 { bad=1 } END { exit bad }' "$page"; then :; else
         echo "FAIL help line exceeds 80 columns"; exit 1
@@ -88,17 +175,6 @@ for page in "$TMP/root-help.out" "$TMP/consume-help.out" "$TMP/produce-help.out"
         echo "FAIL help contains an ESC byte"; exit 1
     fi
 done
-
-# Run the true no-argument invocation separately.
-set +e
-(cd "$TMP/work" && HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg" "$BIN" >"$TMP/no-args.out" 2>"$TMP/no-args.err")
-status=$?
-set -e
-[ "$status" -eq 1 ] && grep -Fq "kite: missing command" "$TMP/no-args.err" || {
-    echo "FAIL no-args"; exit 1;
-}
-[ ! -s "$TMP/no-args.out" ] || { echo "FAIL no-args: stdout is not empty"; exit 1; }
-echo "PASS no-args"
 
 run_case consume-no-args 1 empty "kite: missing TOPIC" consume
 run_case produce-no-args 1 empty "kite: missing TOPIC" produce
@@ -116,6 +192,8 @@ run_case key-without-csv 1 empty "kite: --key requires --csv" produce --key id d
 run_case missing-txn 1 empty "kite: --txn requires a value" produce --txn
 run_case empty-txn 1 empty "kite: --txn must not be empty" produce --txn= demo
 run_case txn-in-consume 1 empty "kite: '--txn' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --txn tx1 demo
+run_case require-existing-no-topic 1 empty "kite: missing TOPIC" produce --require-existing
+run_case require-existing-in-consume 1 empty "kite: '--require-existing' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --require-existing demo
 run_case extra-topic 1 empty "kite: unexpected argument 'b'" produce a b
 run_case offset-text 1 empty "kite: --offset: 'abc' is not a non-negative integer" consume --offset abc demo
 run_case offset-negative 1 empty "kite: --offset: '-1' is not a non-negative integer" consume --offset -1 demo
@@ -152,7 +230,7 @@ run_case migrate-target 1 empty "kite: '--target NAME' was replaced by the @NAME
 run_case migrate-target-eq 1 empty "kite: '--target NAME' was replaced by the @NAME positional (e.g. @prod)" --target=prod
 run_case migrate-target-mid 1 empty "kite: '--target NAME' was replaced by the @NAME positional (e.g. @prod)" produce --target x events
 
-run_case produce-no-config 1 empty "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or create kite.properties" produce demo
+run_case produce-no-config 1 empty "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or run 'kite cluster init'" produce demo
 run_case consume-no-config 1 empty "no broker configured" consume demo
 run_case config-file-missing 1 empty "kite: config file 'nope.properties' not found" produce --config nope.properties demo
 run_case version 0 nonempty empty --version
@@ -192,6 +270,7 @@ rm "$TMP/work/kite.properties"
 # kite cluster: pick, list, or persistently select the current cluster.
 # In a script (no TTY) bare `kite cluster` prints the same list as `list`.
 run_case cluster-no-file 1 empty "kite: no config file found" cluster list
+run_case cluster-picker-no-file 1 empty "run 'kite cluster init' to create a kite.yaml" cluster
 run_case cluster-bad-action 1 empty "kite: unexpected argument 'demo'" cluster demo
 run_case cluster-topic 1 empty "kite: unexpected argument 'demo'" cluster list demo
 run_case cluster-bootstrap 1 empty "kite: --bootstrap is not valid with kite cluster" cluster -b x:1
@@ -311,10 +390,38 @@ echo "PASS init-eof"
 rm -f "$TMP/work/init.yaml" "$TMP/work/seed.yaml" "$TMP/work/f.yaml"
 
 # @NAME: named clusters in kite.yaml.
-run_case at-target-no-file 1 empty "requires a properties file" produce @x demo
+run_case at-target-no-file 1 empty "run 'kite cluster init @x' to create a kite.yaml" produce @x demo
 run_case at-target-empty 1 empty "'@' must be followed by a cluster name" produce @ demo
 run_case at-target-conflict 1 empty "kite: @prod cannot be combined with @dev" produce @prod @dev demo
-run_case at-target-repeat 1 empty "requires a properties file" produce @x @x demo
+run_case at-target-repeat 1 empty "cluster 'x' requires a config file" produce @x @x demo
+KITE_TARGET=prod run_case env-target-no-file 1 empty "run 'kite cluster init @prod' to create a kite.yaml" produce demo
+for mode in env selector custom; do
+    target=prod
+    prompt=prod
+    answer=
+    selector=()
+    if [ "$mode" = selector ]; then
+        target=dev
+        prompt=$target
+        selector=("@$target")
+    elif [ "$mode" = custom ]; then
+        target=custom
+        answer=$target
+    fi
+    printf '%s\n\n\n' "$answer" | (
+        cd "$TMP/work"
+        HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg-$mode" KITE_TARGET=prod "$BIN" cluster init "${selector[@]}"
+    ) >"$TMP/init-$mode.out" 2>"$TMP/init-$mode.err" || {
+        echo "FAIL init-$mode"; cat "$TMP/init-$mode.err"; exit 1;
+    }
+    grep -Fq "Cluster name ($prompt):" "$TMP/init-$mode.err" &&
+        grep -Fq "try: kite consume -B @$target TOPIC" "$TMP/init-$mode.err" &&
+        grep -qx "  $target:" "$TMP/xdg-$mode/kite/kite.yaml" &&
+        [ "$(cat "$TMP/xdg-$mode/kite/current")" = "$target" ] || {
+        echo "FAIL init-$mode: cluster name or follow-up command"; cat "$TMP/init-$mode.err"; exit 1;
+    }
+    echo "PASS init-$mode cluster name and follow-up command"
+done
 cat >"$TMP/work/kite.yaml" <<'EOF'
 defaults:
   linger.ms: 20
@@ -340,6 +447,64 @@ run_case cluster-list-after-set 0 nonempty empty cluster list -q
 printf 'dev\nprod *\n' | cmp -s - "$TMP/cluster-list-after-set.out" || {
     echo "FAIL cluster-list-after-set: unexpected stdout"; cat "$TMP/cluster-list-after-set.out"; exit 1;
 }
+# Exercise cluster list color with terminal and piped streams.
+(cd "$TMP/work" && HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg" python3 - "$BIN" <<'PY'
+import errno
+import os
+import pty
+import subprocess
+import sys
+
+def list_clusters(env, **streams):
+    return subprocess.run(
+        [sys.argv[1], "cluster", "list"], env=env, check=True, timeout=10, **streams,
+    )
+
+
+def list_with_pty(env, stdout_tty=False):
+    master, slave = pty.openpty()
+    try:
+        try:
+            result = list_clusters(
+                env,
+                stdout=slave if stdout_tty else subprocess.PIPE, stderr=slave,
+            )
+        finally:
+            os.close(slave)
+        terminal_output = b""
+        try:
+            while chunk := os.read(master, 4096):
+                terminal_output += chunk
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                raise
+        return result.stdout or b"", terminal_output.replace(b"\r\n", b"\n")
+    finally:
+        os.close(master)
+
+
+auto_env = os.environ.copy()
+auto_env.pop("NO_COLOR", None)
+auto_env.pop("KITE_COLOR", None)
+note = b"kite: clusters from ./kite.yaml"
+for setting, value in [("NO_COLOR", "1"), ("KITE_COLOR", "never")]:
+    for stdout_tty in (True, False):
+        stdout, terminal_output = list_with_pty(dict(auto_env, **{setting: value}), stdout_tty)
+        output = stdout + terminal_output
+        layout = "TTY stdout" if stdout_tty else "piped stdout"
+        selected = b"* prod" if stdout_tty else b"prod *"
+        if b"\x1b" in output or note not in output or selected not in output:
+            sys.exit(f"FAIL cluster-list {setting}={value} ({layout}): {output!r}")
+        print(f"PASS cluster-list {setting}={value} ({layout})")
+
+_, auto_stderr = list_with_pty(auto_env)
+always_stderr = list_clusters(dict(auto_env, KITE_COLOR="always"), capture_output=True).stderr
+for label, stderr in [("auto (TTY stderr)", auto_stderr), ("KITE_COLOR=always (piped stderr)", always_stderr)]:
+    if stderr != b"\x1b[2m" + note + b"\x1b[0m\n":
+        sys.exit(f"FAIL cluster-list {label}: {stderr!r}")
+    print(f"PASS cluster-list {label}")
+PY
+)
 # Non-TTY stdin: bare `kite cluster` falls back to the list.
 run_case cluster-fallback 0 nonempty empty cluster -q
 printf 'dev\nprod *\n' | cmp -s - "$TMP/cluster-fallback.out" || {
@@ -365,6 +530,10 @@ set -e
     echo "FAIL cluster-json"; cat "$TMP/cluster-json.out"; cat "$TMP/cluster-json.err"; exit 1;
 }
 echo "PASS cluster-json"
+KITE_TARGET=prod run_case cluster-set-overridden 0 empty "KITE_TARGET still selects active cluster '@prod'" cluster set dev
+[ "$(cat "$TMP/xdg/kite/current")" = dev ] || {
+    echo "FAIL cluster-set-overridden: current file"; exit 1;
+}
 # A current name missing from the doc warns and falls back to `default:`.
 printf 'gone\n' >"$TMP/xdg/kite/current"
 run_case cluster-stale 0 nonempty "current cluster 'gone' is not defined" cluster list
@@ -391,6 +560,9 @@ run_case cluster-properties-file 0 empty "defines no clusters" cluster list
 rm "$TMP/work/kite.properties"
 cat >"$TMP/work/kite.yaml" <<'EOF'
 default: dev
+defaults:
+  linger.ms: 20
+  bootstrap.servers: shared:1
 clusters:
   dev:
     bootstrap.servers: dev:2
@@ -399,6 +571,101 @@ run_case cluster-default 0 nonempty empty cluster list -q
 printf 'dev *\n' | cmp -s - "$TMP/cluster-default.out" || {
     echo "FAIL cluster-default: unexpected stdout"; cat "$TMP/cluster-default.out"; exit 1;
 }
+cat >>"$TMP/work/kite.yaml" <<'EOF'
+  prod:
+    bootstrap.servers: prod:3
+    sasl.mechanism: PLAIN
+    sasl.username: delete-test-user
+    sasl.password: delete-test-password
+EOF
+chmod 600 "$TMP/work/kite.yaml"
+# A controlling terminal is needed even though stdin is redirected.
+(
+    cd "$TMP/work"
+    HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg" NO_COLOR=1 python3 - "$BIN" <<'PY'
+import errno
+import os
+import pty
+import select
+import signal
+import sys
+from pathlib import Path
+
+binary = sys.argv[1]
+current = Path(os.environ["XDG_CONFIG_HOME"]) / "kite/current"
+
+def delete_case(name, args, expected, *, target="", bootstrap="", diagnostic=None, prompt=True):
+    env = dict(os.environ, KITE_TARGET=target, BOOTSTRAP_SERVERS=bootstrap, SECURITY_PROTOCOL="PLAINTEXT")
+    pid, fd = pty.fork()
+    if pid == 0:
+        stdin = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(stdin, 0)
+        os.close(stdin)
+        os.execve(binary, [binary, "topic", "delete", *args], env)
+    output = b""
+    try:
+        while True:
+            if not select.select([fd], [], [], 5)[0]:
+                os.kill(pid, signal.SIGKILL)
+                break
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError as err:
+                if err.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            if prompt and b"[y/N]" not in output and b"[y/N]" in output + chunk:
+                os.write(fd, b"n\n")
+            output += chunk
+    finally:
+        os.close(fd)
+        _, status = os.waitpid(pid, 0)
+    text = output.decode(errors="replace")
+    if (os.waitstatus_to_exitcode(status) != 1 or expected not in text
+            or ("[y/N]" in text) != prompt
+            or ("topics were not deleted" in text) != prompt
+            or (diagnostic is not None and diagnostic not in text.splitlines())
+            or any(byte < 0x20 or byte == 0x7f for byte in output.replace(b"\r\n", b""))
+            or "delete-test-user" in text or "delete-test-password" in text):
+        sys.exit(f"FAIL {name}: {text}")
+    print(f"PASS {name}")
+
+delete_case("delete-default", ["orders"],
+            "Delete 'orders' on @dev (dev:2) and all its records? [y/N]")
+current.write_text("prod\n")
+delete_case("delete-current", ["orders"],
+            "Delete 'orders' on @prod (prod:3) and all its records? [y/N]")
+delete_case("delete-env", ["orders"],
+            "Delete 'orders' on @dev (dev:2) and all its records? [y/N]", target="dev")
+delete_case("delete-explicit", ["@prod", "orders"],
+            "Delete 'orders' on @prod (prod:3) and all its records? [y/N]", target="dev")
+delete_case("delete-bootstrap-override", ["@prod", "-b", "override:4,backup:5", "-v", "orders", "other"],
+            "Delete 'orders', 'other' on @prod (override:4, backup:5; -b override) and all their records? [y/N]",
+            diagnostic="kite: config from flags > @prod (./kite.yaml) > environment > ./kite.yaml (shared)")
+delete_case("delete-unknown", ["@unknown", "orders"],
+            "no cluster 'unknown' in ./kite.yaml (available: dev, prod)", prompt=False)
+with Path("kite.yaml").open("a") as config:
+    config.write("  sandbox:\n    fetch.max.wait.ms: 50\n")
+delete_case("delete-brokers-from-env", ["@sandbox", "orders"],
+            "Delete 'orders' on @sandbox (live:19093; brokers from BOOTSTRAP_SERVERS) and all its records? [y/N]",
+            bootstrap="live:19093")
+delete_case("delete-brokers-from-shared-file", ["@sandbox", "orders"],
+            "Delete 'orders' on @sandbox (shared:1; brokers from shared file) and all its records? [y/N]")
+with Path("kite.yaml").open("ab") as config:
+    config.write(b"  unsafe:\n    bootstrap.servers: host\tname, host\r\x1b[2J:6\n")
+delete_case("delete-escapes-terminal-controls", ["@unsafe", "orders\x7f"],
+            r"Delete 'orders\x7f' on @unsafe (host\x09name, host\x0d\x1b[2J:6) and all its records? [y/N]",
+            diagnostic=r"kite: warning: bootstrap.servers entry 'host\x09name' lacks a port; using 9092")
+delete_case("delete-escapes-config-path", ["--config", "bad\x1b.yaml", "orders"],
+            r"config file 'bad\x1b.yaml' not found", prompt=False)
+current.unlink()
+Path("kite.yaml").write_bytes(b" " * ((1 << 20) + 1))
+delete_case("delete-unreadable-autodiscovered-config", ["orders"],
+            "cannot read config file './kite.yaml'", prompt=False)
+PY
+)
 printf 'default: dev\nclusters\n  dev:\n' >"$TMP/work/kite.yaml"
 run_case target-yaml-syntax 1 empty "kite.yaml:2: missing ':'" produce demo
 cat >"$TMP/work/foo.yml" <<'EOF'

@@ -34,18 +34,23 @@ _kite() {
         _arguments -s \
             '(-V --version)'{-V,--version}'[print version]' \
             '(-h --help)'{-h,--help}'[show help]' \
-            '1:command:(produce p consume c cluster topic group update)'
+            '1:command:(produce p consume c cluster topic group update help)'
         return
     fi
 
     case "$words[2]" in
+        help)
+            if (( CURRENT == 3 )); then
+                compadd produce p consume c cluster topic group update
+            fi
+            ;;
         consume | c)
             _arguments -s $shared \
                 '(-g --group)'{-g,--group}'[join consumer group]:group:' \
                 '(-B --from-beginning)'{-B,--from-beginning}'[start at earliest offset]' \
                 '--offset[start at offset N]:offset:' \
                 '--partition[read one partition]:partition:' \
-                '(-n --max)'{-n,--max}'[stop after MAX records]:max:' \
+                '(-n --max)'{-n,--max}'[stop after MAX records; pair with --idle to bound waits]:max:' \
                 '(-t --idle)'{-t,--idle}'[stop after idle duration]:duration:' \
                 '(-f --follow)'{-f,--follow}'[never stop on idle]' \
                 '--read-uncommitted[include open and aborted transactions]' \
@@ -74,6 +79,7 @@ _kite() {
                 '--csv[read RFC 4180 CSV (same as --format csv)]' \
                 '--key[use CSV column as record key]:column:' \
                 '--txn[produce stdin atomically under transactional ID]:id:' \
+                '--require-existing[fail if the topic does not exist]' \
                 '*:arg:_kite_at_targets'
             ;;
         update)

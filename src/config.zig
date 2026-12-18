@@ -1,4 +1,5 @@
 const std = @import("std");
+const term = @import("term.zig");
 const transport = @import("transport.zig");
 const yaml = @import("yaml.zig");
 
@@ -195,7 +196,7 @@ pub fn parse(alloc: std.mem.Allocator, text: []const u8) !Props {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#' or line[0] == '!') continue;
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse {
-            warn("kite.properties line {d}: ignoring line without '=': {s}", .{ lineno, line });
+            warn("kite.properties line {d}: ignoring line without '=': {f}", .{ lineno, term.escaped(line) });
             continue;
         };
         const key = std.mem.trim(u8, line[0..eq], " \t");
@@ -264,11 +265,11 @@ fn docFromYaml(alloc: std.mem.Allocator, text: []const u8, diag: *yaml.Diag) err
                     while (cit.next()) |ce| {
                         const name = ce.key_ptr.*;
                         if (!validTargetName(name)) {
-                            warn("unknown config key 'clusters.{s}' ignored", .{name});
+                            warn("unknown config key 'clusters.{f}' ignored", .{term.escaped(name)});
                             continue;
                         }
                         switch (ce.value_ptr.*) {
-                            .scalar => warn("cluster '{s}' must be a map of settings", .{name}),
+                            .scalar => warn("cluster '{f}' must be a map of settings", .{term.escaped(name)}),
                             .map => |cm| {
                                 const gop = try doc.clusters.getOrPut(alloc, name);
                                 gop.value_ptr.* = Props.init(alloc);
@@ -279,7 +280,7 @@ fn docFromYaml(alloc: std.mem.Allocator, text: []const u8, diag: *yaml.Diag) err
                 },
             }
         } else {
-            warn("unknown config key '{s}' ignored", .{key});
+            warn("unknown config key '{f}' ignored", .{term.escaped(key)});
         }
     }
     return doc;
@@ -294,9 +295,9 @@ fn collectProps(m: yaml.Map, props: *Props, ctx: []const u8) error{OutOfMemory}!
         switch (e.value_ptr.*) {
             .scalar => |v| try props.put(key, v),
             .map => if (ctx.len == 0)
-                warn("unknown config key '{s}' ignored", .{key})
+                warn("unknown config key '{f}' ignored", .{term.escaped(key)})
             else
-                warn("unknown config key '{s}.{s}' ignored", .{ ctx, key }),
+                warn("unknown config key '{f}.{f}' ignored", .{ term.escaped(ctx), term.escaped(key) }),
         }
     }
 }
@@ -429,11 +430,11 @@ fn readDoc(
         };
         source.file = path;
     } else if (try findConfigFile(io, alloc, env, overrides)) |path| {
+        source.file = path;
         text = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.ConfigFileUnreadable,
         };
-        source.file = path;
     }
 
     const body = text orelse return null;
@@ -464,13 +465,18 @@ fn sortedClusterNames(alloc: std.mem.Allocator, doc: Doc) error{OutOfMemory}![][
     return names.items;
 }
 
-/// The cluster name chosen by @NAME, then $KITE_TARGET, then the stored
-/// current cluster, then the file's `default:`.
-fn selectTarget(env: *std.process.Environ.Map, doc: ?Doc, overrides: Overrides) ?[]const u8 {
-    if (overrides.target) |t| return t;
+pub fn requestedTarget(env: *std.process.Environ.Map, target: ?[]const u8) ?[]const u8 {
+    if (target) |t| return t;
     if (env.get("KITE_TARGET")) |t| {
         if (t.len > 0) return t;
     }
+    return null;
+}
+
+/// The cluster name chosen by @NAME, then $KITE_TARGET, then the stored
+/// current cluster, then the file's `default:`.
+fn selectTarget(env: *std.process.Environ.Map, doc: ?Doc, overrides: Overrides) ?[]const u8 {
+    if (requestedTarget(env, overrides.target)) |t| return t;
     if (overrides.current) |t| return t;
     if (doc) |d| return d.default_target;
     return null;
@@ -513,7 +519,7 @@ fn validatedCurrent(io: std.Io, alloc: std.mem.Allocator, env: *std.process.Envi
     const name = readCurrentCluster(io, alloc, env) orelse return null;
     const d = doc orelse return null;
     if (!d.clusters.contains(name)) {
-        warn("current cluster '{s}' is not defined in {s}; ignoring (kite cluster set)", .{ name, source.file.? });
+        warn("current cluster '{f}' is not defined in {f}; ignoring (kite cluster set)", .{ term.escaped(name), term.escaped(source.file.?) });
         return null;
     }
     return name;
@@ -544,8 +550,8 @@ pub fn applyProps(
     if (doc) |d| source.targets = try sortedClusterNames(alloc, d);
 
     const selected = selectTarget(env, doc, overrides);
-    if (selected != null and doc == null) return error.TargetWithoutFile;
     source.target = selected;
+    if (selected != null and doc == null) return error.TargetWithoutFile;
     const target = if (selected) |name| doc.?.clusters.get(name) orelse return error.UnknownTarget else null;
 
     if (doc) |*d| {
@@ -612,12 +618,12 @@ pub fn applyProps(
 fn warnIfLoosePerms(io: std.Io, path: []const u8) void {
     const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return;
     if (stat.permissions.toMode() & 0o077 != 0)
-        warn("{s} is readable by other users; run chmod 600 {s}", .{ path, path });
+        warn("{f} is readable by other users; run chmod 600 {f}", .{ term.escaped(path), term.escaped(path) });
 }
 
 fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Origin, key: []const u8, val: []const u8) LoadError!void {
     const k = keyFromName(key) orelse {
-        warn("unknown config key '{s}' ignored", .{key});
+        warn("unknown config key '{f}' ignored", .{term.escaped(key)});
         return;
     };
     switch (k) {
@@ -628,7 +634,7 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
                 const sv = std.mem.trim(u8, s, " \t");
                 if (sv.len == 0) continue;
                 if (std.mem.lastIndexOfScalar(u8, sv, ':') == null)
-                    warn("bootstrap.servers entry '{s}' lacks a port; using 9092", .{sv});
+                    warn("bootstrap.servers entry '{f}' lacks a port; using 9092", .{term.escaped(sv)});
                 try servers.append(alloc, sv);
             }
             cfg.bootstrap_servers = servers.items;
@@ -644,35 +650,35 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
         .sasl_password => cfg.sasl_password = val,
         .ssl_truststore_location => cfg.ssl_truststore_location = val,
         .linger_ms => cfg.linger_ms = std.fmt.parseInt(u64, val, 10) catch {
-            warn("invalid linger.ms '{s}' ignored", .{val});
+            warn("invalid linger.ms '{f}' ignored", .{term.escaped(val)});
             return;
         },
         .batch_size => cfg.batch_size = std.fmt.parseInt(usize, val, 10) catch {
-            warn("invalid batch.size '{s}' ignored", .{val});
+            warn("invalid batch.size '{f}' ignored", .{term.escaped(val)});
             return;
         },
         .fetch_max_bytes => {
             const parsed = std.fmt.parseInt(usize, val, 10) catch {
-                warn("invalid fetch.max.bytes '{s}' ignored", .{val});
+                warn("invalid fetch.max.bytes '{f}' ignored", .{term.escaped(val)});
                 return;
             };
             if (parsed == 0) {
-                warn("invalid fetch.max.bytes '{s}' ignored", .{val});
+                warn("invalid fetch.max.bytes '{f}' ignored", .{term.escaped(val)});
                 return;
             }
             if (parsed > max_fetch_bytes) {
-                warn("fetch.max.bytes '{s}' exceeds maximum {d}; ignored", .{ val, max_fetch_bytes });
+                warn("fetch.max.bytes '{f}' exceeds maximum {d}; ignored", .{ term.escaped(val), max_fetch_bytes });
                 return;
             }
             cfg.fetch_max_bytes = parsed;
         },
         .fetch_max_wait_ms => {
             cfg.fetch_max_wait_ms = std.fmt.parseInt(u64, val, 10) catch {
-                warn("invalid fetch.max.wait.ms '{s}' ignored", .{val});
+                warn("invalid fetch.max.wait.ms '{f}' ignored", .{term.escaped(val)});
                 return;
             };
             if (cfg.fetch_max_wait_ms >= 15_000) {
-                warn("fetch.max.wait.ms '{s}' is too close to socket timeout; using default", .{val});
+                warn("fetch.max.wait.ms '{f}' is too close to socket timeout; using default", .{term.escaped(val)});
                 cfg.fetch_max_wait_ms = 500;
             }
         },
@@ -681,16 +687,16 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
         } else if (std.ascii.eqlIgnoreCase(val, "false")) {
             cfg.enable_idempotence = false;
         } else {
-            warn("invalid enable.idempotence '{s}' ignored", .{val});
+            warn("invalid enable.idempotence '{f}' ignored", .{term.escaped(val)});
             return;
         },
         .transaction_timeout_ms => {
             const parsed = std.fmt.parseInt(i32, val, 10) catch {
-                warn("invalid transaction.timeout.ms '{s}' ignored", .{val});
+                warn("invalid transaction.timeout.ms '{f}' ignored", .{term.escaped(val)});
                 return;
             };
             if (parsed <= 0) {
-                warn("invalid transaction.timeout.ms '{s}' ignored", .{val});
+                warn("invalid transaction.timeout.ms '{f}' ignored", .{term.escaped(val)});
                 return;
             }
             cfg.transaction_timeout_ms = parsed;

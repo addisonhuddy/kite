@@ -3,8 +3,16 @@
 
 _kite() {
     local cur prev cmd w sub
+    local commands="produce p consume c cluster topic group update"
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD - 1]}"
+    if (( COMP_CWORD > 1 )) && [ "${COMP_WORDS[1]}" = help ]; then
+        COMPREPLY=()
+        if (( COMP_CWORD == 2 )); then
+            COMPREPLY=($(compgen -W "$commands" -- "$cur"))
+        fi
+        return
+    fi
     cmd=""
     sub=""
     for w in "${COMP_WORDS[@]:1:COMP_CWORD-1}"; do
@@ -78,7 +86,7 @@ _kite() {
             ;;
         produce | p)
             opts="-b --bootstrap --config --format --json -H --csv --key --txn \
-                -q --quiet -v --verbose -h --help"
+                --require-existing -q --quiet -v --verbose -h --help"
             ;;
         update)
             opts="-h --help"
@@ -105,8 +113,7 @@ _kite() {
             fi
             ;;
         *)
-            opts="produce p consume c cluster topic group update \
-                -V --version -h --help"
+            opts="$commands help -V --version -h --help"
             ;;
     esac
     COMPREPLY=($(compgen -W "$opts" -- "$cur"))

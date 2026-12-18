@@ -11,15 +11,16 @@ SCRAM vectors, and the isolated CLI parser.
 
 ## CLI regression checks
 
-Build first, then run the offline checks:
+The offline CLI checks require Python 3 with POSIX PTY support. Build first,
+then run:
 
 ```sh
 scripts/cli-check.sh
 ```
 
 The script points `HOME`, `XDG_CONFIG_HOME`, and the working directory at an
-empty temporary tree. It captures stdout, stderr, and exit status separately,
-checking both help pages and actionable parser errors without a broker.
+empty temporary tree. It checks help pages and actionable parser errors
+without a broker, and uses Python 3 to check delete prompts in a pseudo-terminal.
 
 ## Shell completions
 
@@ -33,7 +34,8 @@ script installs the completion file into a temporary `HOME` as the
 completion machinery (`_kite` under bash, `compinit` + a zpty-driven widget
 under zsh, `complete -C` under fish) and asserts that `kite consume --fr` offers
 `--from-beginning`, `kite consume --read` offers `--read-uncommitted`, and
-`kite produce --cs` offers `--csv`.
+`kite produce --cs` offers `--csv`. They also check that
+`kite produce --req` offers `--require-existing`.
 
 ## Binary size
 
@@ -73,11 +75,15 @@ fails with offset diagnostics instead of replaying the partition.
 ### Docker harness
 
 `scripts/e2e-docker.sh` runs the full suite against a real broker with no
-setup beyond Docker and JDK 17+ (to compile the transaction fixture). It pulls
+setup beyond Docker, JDK 17+ (to compile the transaction fixture), and util-linux
+`script` (for pseudo-terminal coverage). It pulls
 `apache/kafka` (pinned tag), starts a
 single-node KRaft container on `127.0.0.1:9092`, creates a `kite-e2e` topic,
 and runs `smoke.sh` plus broker-dependent edge cases (a quickstart-style
-round trip on a fresh topic, `-n` vs `--idle` stopping behaviour, early pipe closure,
+round trip on a fresh topic, produce auto-creation with both terminal and
+redirected stderr, empty or invalid input, and `-q`; named cluster prompts;
+`--require-existing` with missing and existing topics; `-n` vs `--idle`
+stopping behaviour, early pipe closure,
 `/dev/full` write errors, and `kite topic` management: create with
 partitions/configs, `--if-not-exists`, partition growth, `--set`/`--unset`
 verified via `kafka-configs.sh`, delete with `-y`, and `--if-exists`).
@@ -105,7 +111,7 @@ This runs in CI as the `e2e` job (blocking, after the unit job).
 Behaviours worth checking by hand on a terminal (not covered by the scripts):
 
 ```sh
-kite consume EXISTING_TOPIC           # 'waiting for records' line, Ctrl-C -> summary, exit 130
+kite consume EXISTING_TOPIC           # one live waiting row, even after resizing; Ctrl-C -> summary, exit 130
 kite consume -B EXISTING_TOPIC | head -2   # exits 0 promptly once head closes the pipe
 kite consume -B EXISTING_TOPIC | wc -l     # stops after 5 s idle without -t/--idle/-f
 seq 1 100000 | kite produce EXISTING_TOPIC # live rate line, then produce summary with per-partition offsets

@@ -164,16 +164,16 @@ pub fn main(init: std.process.Init) !void {
     term.color = .{ .enabled = term.detect(io, std.Io.File.stderr(), init.environ_map) };
 
     const args = init.minimal.args.toSlice(alloc) catch fatal("out of memory", .{});
-    if (args.len == 2 and (std.mem.eql(u8, args[1], "-V") or std.mem.eql(u8, args[1], "--version"))) {
-        writeText(init, std.Io.File.stdout(), "kite " ++ cli_args.version ++ "\n");
-        return;
-    }
     const split = cli_args.splitCommand(alloc, args[1..]);
     const command_args = switch (split) {
         .err => |message| parseFatal(init, message, cli_args.overview_usage),
         .ok => |value| value,
-        .help => {
-            showHelpPage(init, alloc, cli_args.overview_help);
+        .help => |command| {
+            showHelpPage(init, alloc, if (command) |cmd| cmd.helpPage() else cli_args.overview_help);
+            return;
+        },
+        .version => {
+            writeText(init, std.Io.File.stdout(), "kite " ++ cli_args.version ++ "\n");
             return;
         },
     };
@@ -212,12 +212,14 @@ pub fn main(init: std.process.Init) !void {
     const value_mode = produce.common.format == .value;
     const csv_key_col = produce.key_col;
 
-    var cfg = loadConfig(init, alloc, produce.common, &dummy_source);
+    var source: config.Source = .{};
+    var cfg = loadConfig(init, alloc, produce.common, &source);
     if (produce.txn != null and !cfg.enable_idempotence)
         fatal("--txn requires enable.idempotence=true", .{});
     var cli = client.Client.init(std.heap.page_allocator, io, init.environ_map, &cfg);
     cli.operation = .produce;
-    connectAndResolve(&cli, topic, "write", quiet, true);
+    const error_target = ErrorTarget.init(&source, produce.common, init.environ_map);
+    connectAndResolve(&cli, alloc, topic, "write", error_target, if (produce.require_existing) .require_existing else .create);
     if (produce.txn) |txn_id| {
         installSignalHandlers();
         cli.initTransaction(txn_id) catch |err| produceFatal(&cli, err);
@@ -236,10 +238,8 @@ pub fn main(init: std.process.Init) !void {
     defer next_batch_arena.deinit();
 
     var stdin_buf: [64 * 1024]u8 = undefined;
-    const stdin_fd = std.Io.File.stdin().handle;
-    var stdin_reader = std.Io.File.stdin().reader(io, &stdin_buf);
-    var txn_stdin = InterruptibleStdin.init(stdin_fd, &stdin_buf);
-    const r: *std.Io.Reader = if (produce.txn != null) &txn_stdin.interface else &stdin_reader.interface;
+    var stdin = ProduceStdin.init(&cli, topic, std.Io.File.stdin().handle, &stdin_buf);
+    const r = &stdin.interface;
     const stderr_tty = std.Io.File.stderr().isTty(io) catch false;
     if (!quiet and stderr_tty and (std.Io.File.stdin().isTty(io) catch false))
         note("reading records from the terminal, one per line (Ctrl-D to finish)", .{});
@@ -268,6 +268,7 @@ pub fn main(init: std.process.Init) !void {
     var total: u64 = 0;
     var input_lineno: u64 = 0;
     var input_error: ?[]const u8 = null;
+    var json_field_warnings: JsonFieldWarnings = .{};
     const input_location = if (csv_mode) "csv row" else "line";
     var pending_bytes: usize = 0;
     const pending_budget = 8 << 20;
@@ -301,7 +302,7 @@ pub fn main(init: std.process.Init) !void {
             t_drain += timer.lap();
         }
         if (pending_bytes > 0) {
-            const ready = inputReady(io, stdin_fd, r, csv_mode, cfg.linger_ms) catch {
+            const ready = inputReady(&stdin, csv_mode, cfg.linger_ms) catch {
                 if (produce.txn != null and interrupted.load(.acquire)) abortInterrupted();
                 fatal("failed reading stdin", .{});
             };
@@ -330,7 +331,7 @@ pub fn main(init: std.process.Init) !void {
             input_lineno += 1;
             if (json_mode) {
                 if (std.mem.trim(u8, owned, " \t\r").len == 0) continue;
-                break :blk jsonRecord(batch_alloc, owned, static_headers);
+                break :blk jsonRecord(batch_alloc, owned, static_headers, &json_field_warnings);
             }
             if (value_mode)
                 break :blk .{ .record = .{ .value = owned, .headers = static_headers } };
@@ -344,6 +345,7 @@ pub fn main(init: std.process.Init) !void {
                 break :read_loop;
             },
         };
+        json_field_warnings.report(&stats);
         t_read += timer.lap();
         total += 1;
         const size = recordSize(rec);
@@ -484,12 +486,65 @@ const RecordParseResult = union(enum) {
 
 const JsonRecordField = enum { key, key_b64, value, value_b64, headers, topic, partition, offset, timestamp };
 
+const JsonFieldWarnings = struct {
+    const limit = 16;
+    const Entry = struct {
+        fingerprint: u64,
+        preview: [96]u8 = undefined,
+        preview_len: usize = 0,
+        truncated: bool = false,
+
+        fn init(fingerprint: u64, name: []const u8) Entry {
+            var entry: Entry = .{ .fingerprint = fingerprint };
+            var writer = std.Io.Writer.fixed(&entry.preview);
+            for (name) |byte| {
+                std.zig.stringEscape(&.{byte}, &writer) catch {
+                    entry.truncated = true;
+                    break;
+                };
+                entry.preview_len = writer.buffered().len;
+            }
+            return entry;
+        }
+
+        fn text(entry: *const Entry) []const u8 {
+            return entry.preview[0..entry.preview_len];
+        }
+    };
+
+    entries: [limit]Entry = undefined,
+    len: usize = 0,
+    reported: usize = 0,
+
+    fn add(warnings: *JsonFieldWarnings, name: []const u8) void {
+        if (warnings.len == limit) return;
+        const fingerprint = std.hash.Wyhash.hash(0, name);
+        for (warnings.entries[0..warnings.len]) |*seen| {
+            if (fingerprint == seen.fingerprint) return;
+        }
+        warnings.entries[warnings.len] = .init(fingerprint, name);
+        warnings.len += 1;
+    }
+
+    fn report(warnings: *JsonFieldWarnings, stats: *stats_mod.Stats) void {
+        if (warnings.reported == warnings.len) return;
+        stats.clearLine();
+        for (warnings.entries[warnings.reported..warnings.len]) |*entry| {
+            note("warning: ignoring unknown JSON envelope field \"{s}{s}\"; use --format value to send the whole line", .{ entry.text(), if (entry.truncated) "..." else "" });
+        }
+        warnings.reported = warnings.len;
+        if (warnings.reported == limit)
+            note("warning: further unknown JSON envelope fields will not be reported", .{});
+    }
+};
+
 /// Parse a `--json` input line. A non-string value is forwarded verbatim so
 /// JSON objects can be sent directly; headers may be an object or an array.
 fn jsonRecord(
     alloc: std.mem.Allocator,
     line: []const u8,
     static_headers: []const protocol.Header,
+    warnings: ?*JsonFieldWarnings,
 ) RecordParseResult {
     var sc = json.Scanner{ .src = line, .alloc = alloc };
     var key: ?[]const u8 = null;
@@ -503,7 +558,10 @@ fn jsonRecord(
     if (!is_obj) return .{ .invalid = "expected a JSON object (" ++ shape ++ ")" };
     var first = true;
     while (sc.nextMember(first) catch |err| return jsonScanError(err)) |m| : (first = false) {
-        const field = std.meta.stringToEnum(JsonRecordField, m.key) orelse continue;
+        const field = std.meta.stringToEnum(JsonRecordField, m.key) orelse {
+            if (warnings) |w| w.add(m.key);
+            continue;
+        };
         if (seen.contains(field)) return .{ .invalid = switch (field) {
             inline else => |f| "duplicate \"" ++ @tagName(f) ++ "\" field",
         } };
@@ -604,7 +662,7 @@ fn jsonRecord(
     }
     if (!sc.atEnd()) return jsonScanError(error.Malformed);
     if (!seen.contains(.value) and !seen.contains(.value_b64))
-        return .{ .invalid = "JSON object has no \"value\" or \"value_b64\" field" };
+        return .{ .invalid = "JSON object has no \"value\" or \"value_b64\" field; use --format value to send the whole line" };
     return .{ .record = .{
         .key = key,
         .value = value,
@@ -623,12 +681,12 @@ test "JSON produce distinguishes tombstones from empty values" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const tombstone = jsonRecord(alloc, "{\"key\":\"k\",\"value\":null}", &.{}).record;
+    const tombstone = jsonRecord(alloc, "{\"key\":\"k\",\"value\":null}", &.{}, null).record;
     try std.testing.expectEqualStrings("k", tombstone.key.?);
     try std.testing.expect(tombstone.value == null);
-    try std.testing.expect(jsonRecord(alloc, "{\"value_b64\":null}", &.{}).record.value == null);
-    try std.testing.expectEqualStrings("", jsonRecord(alloc, "{\"value\":\"\"}", &.{}).record.value.?);
-    try std.testing.expectEqualStrings("", jsonRecord(alloc, "{\"value_b64\":\"\"}", &.{}).record.value.?);
+    try std.testing.expect(jsonRecord(alloc, "{\"value_b64\":null}", &.{}, null).record.value == null);
+    try std.testing.expectEqualStrings("", jsonRecord(alloc, "{\"value\":\"\"}", &.{}, null).record.value.?);
+    try std.testing.expectEqualStrings("", jsonRecord(alloc, "{\"value_b64\":\"\"}", &.{}, null).record.value.?);
 }
 
 test "JSON produce distinguishes null and empty Base64 keys and header values" {
@@ -636,12 +694,12 @@ test "JSON produce distinguishes null and empty Base64 keys and header values" {
     defer arena.deinit();
     const rec = jsonRecord(arena.allocator(),
         \\{"key_b64":null,"value":"x","headers":[{"key":"null","value_b64":null},{"key":"empty","value_b64":""}]}
-    , &.{}).record;
+    , &.{}, null).record;
     try std.testing.expect(rec.key == null);
     try std.testing.expectEqual(@as(usize, 2), rec.headers.len);
     try std.testing.expect(rec.headers[0].value == null);
     try std.testing.expectEqualStrings("", rec.headers[1].value.?);
-    try std.testing.expectEqualStrings("", jsonRecord(arena.allocator(), "{\"key_b64\":\"\",\"value\":\"x\"}", &.{}).record.key.?);
+    try std.testing.expectEqualStrings("", jsonRecord(arena.allocator(), "{\"key_b64\":\"\",\"value\":\"x\"}", &.{}, null).record.key.?);
 }
 
 fn jsonScanError(err: json.Error) RecordParseResult {
@@ -661,11 +719,11 @@ fn jsonHeaderValue(v: json.Value) error{InvalidHeaderValue}!?[]const u8 {
 
 test "JSON record parsing returns a diagnostic without exiting" {
     const alloc = std.testing.allocator;
-    const valid = jsonRecord(alloc, "{\"value\":42}", &.{});
+    const valid = jsonRecord(alloc, "{\"value\":42}", &.{}, null);
     try std.testing.expectEqualStrings("42", valid.record.value.?);
-    const invalid = jsonRecord(alloc, "{\"value\":tru}", &.{});
+    const invalid = jsonRecord(alloc, "{\"value\":tru}", &.{}, null);
     try std.testing.expect(std.mem.startsWith(u8, invalid.invalid, "invalid JSON"));
-    const invalid_header = jsonRecord(alloc, "{\"value\":42,\"headers\":{\"x\":false}}", &.{});
+    const invalid_header = jsonRecord(alloc, "{\"value\":42,\"headers\":{\"x\":false}}", &.{}, null);
     try std.testing.expectEqualStrings("header values must be strings or null", invalid_header.invalid);
 }
 
@@ -673,12 +731,12 @@ test "JSON header entries decode binary key names and reject invalid definitions
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const valid = jsonRecord(alloc, "{\"value\":\"x\",\"headers\":[{\"key_b64\":\"/w==\",\"value\":\"v\"}]}", &.{});
+    const valid = jsonRecord(alloc, "{\"value\":\"x\",\"headers\":[{\"key_b64\":\"/w==\",\"value\":\"v\"}]}", &.{}, null);
     try std.testing.expectEqualStrings("\xff", valid.record.headers[0].key);
     try std.testing.expectEqualStrings("v", valid.record.headers[0].value.?);
-    const invalid_base64 = jsonRecord(alloc, "{\"value\":\"x\",\"headers\":[{\"key_b64\":\"!!!!\"}]}", &.{});
+    const invalid_base64 = jsonRecord(alloc, "{\"value\":\"x\",\"headers\":[{\"key_b64\":\"!!!!\"}]}", &.{}, null);
     try std.testing.expectEqualStrings("header \"key_b64\" is not valid base64", invalid_base64.invalid);
-    const conflicting = jsonRecord(alloc, "{\"value\":\"x\",\"headers\":[{\"key_b64\":\"/w==\",\"key\":\"h\"}]}", &.{});
+    const conflicting = jsonRecord(alloc, "{\"value\":\"x\",\"headers\":[{\"key_b64\":\"/w==\",\"key\":\"h\"}]}", &.{}, null);
     try std.testing.expectEqualStrings("use \"key\" or \"key_b64\", not both, in a header entry", conflicting.invalid);
 }
 
@@ -701,12 +759,53 @@ test "JSON records reject duplicate envelope fields but preserve repeated Kafka 
         .{ .line = "{\"value\":0,\"headers\":[{\"key\":\"h\",\"value_b64\":\"eA==\",\"value_b64\":\"eQ==\"}]}", .message = "duplicate \"value_b64\" field in header entry" },
     };
     for (probes) |probe| {
-        const result = jsonRecord(alloc, probe.line, &.{});
+        const result = jsonRecord(alloc, probe.line, &.{}, null);
         try std.testing.expectEqualStrings(probe.message, result.invalid);
     }
-    const valid = jsonRecord(alloc, "{\"unknown\":1,\"unknown\":2,\"value\":{\"x\":1,\"x\":2},\"headers\":[{\"key\":\"h\"},{\"key\":\"h\"}]}", &.{});
+    const valid = jsonRecord(alloc, "{\"unknown\":1,\"unknown\":2,\"value\":{\"x\":1,\"x\":2},\"headers\":[{\"key\":\"h\"},{\"key\":\"h\"}]}", &.{}, null);
     try std.testing.expectEqualStrings("{\"x\":1,\"x\":2}", valid.record.value.?);
     try std.testing.expectEqual(@as(usize, 2), valid.record.headers.len);
+}
+
+test "JSON produce identifies unknown top-level fields but not consume metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var unknown: JsonFieldWarnings = .{};
+    const result = jsonRecord(arena.allocator(),
+        \\{"topic":"events","partition":0,"offset":5,"timestamp":123,"key":"k","headers":{"source":"app"},"id":1,"value":{"price":100},"price":100}
+    , &.{}, &unknown);
+    try std.testing.expectEqualStrings("{\"price\":100}", result.record.value.?);
+    try std.testing.expectEqual(@as(usize, 2), unknown.len);
+    try std.testing.expectEqualStrings("id", unknown.entries[0].text());
+    try std.testing.expectEqualStrings("price", unknown.entries[1].text());
+}
+
+test "JSON produce caps distinct unknown envelope fields across records" {
+    var warnings: JsonFieldWarnings = .{};
+    var lines: [JsonFieldWarnings.limit + 2][64]u8 = undefined;
+    for (&lines, 0..) |*buf, i| {
+        const line = try std.fmt.bufPrint(buf, "{{\"id\":1,\"field{d}\":2,\"value\":3}}", .{i});
+        const result = jsonRecord(std.testing.failing_allocator, line, &.{}, &warnings);
+        try std.testing.expectEqualStrings("3", result.record.value.?);
+        try std.testing.expectEqual(@min(i + 2, JsonFieldWarnings.limit), warnings.len);
+    }
+    try std.testing.expectEqualStrings("id", warnings.entries[0].text());
+    try std.testing.expectEqualStrings("field14", warnings.entries[warnings.len - 1].text());
+}
+
+test "JSON produce caps escaped field previews without splitting escape sequences" {
+    var warnings: JsonFieldWarnings = .{};
+    const prefix = "a" ** 94;
+    warnings.add(prefix ++ "\x1b" ++ "different tails");
+    warnings.add(prefix ++ "\x1b" ++ "are not duplicates");
+    try std.testing.expectEqual(@as(usize, 2), warnings.len);
+    try std.testing.expectEqualStrings(prefix, warnings.entries[0].text());
+    try std.testing.expect(warnings.entries[0].truncated);
+}
+
+test "JSON produce missing value suggests raw value format" {
+    const result = jsonRecord(std.testing.allocator, "{\"id\":1}", &.{}, null);
+    try std.testing.expect(std.mem.indexOf(u8, result.invalid, "--format value") != null);
 }
 
 fn note(comptime fmt: []const u8, args: anytype) void {
@@ -748,84 +847,193 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
         .target = common.target,
     }, source) catch |err| switch (err) {
         error.ConfigNotFound => fatal(
-            "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or create kite.properties (searched {s}); see 'kite --help' for the file format",
+            "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or run 'kite cluster init' to create a kite.yaml (searched {s})",
             .{search_path_hint},
         ),
-        error.ConfigFileNotFound => fatal("config file '{s}' not found", .{source.requested.?}),
-        error.ConfigFileUnreadable => fatal("cannot read config file '{s}'", .{source.requested.?}),
+        error.ConfigFileNotFound => fatal("config file '{f}' not found", .{term.escaped(source.requested.?)}),
+        error.ConfigFileUnreadable => fatal("cannot read config file '{f}'", .{term.escaped(source.requested orelse source.file.?)}),
         error.MissingBootstrapServers => fatal(
-            "'{s}' has no bootstrap.servers; add it, or pass -b HOST:PORT / set BOOTSTRAP_SERVERS",
-            .{source.file.?},
+            "'{f}' has no bootstrap.servers; add it, or pass -b HOST:PORT / set BOOTSTRAP_SERVERS",
+            .{term.escaped(source.file.?)},
         ),
         error.InvalidSecurityProtocol => fatal("invalid security.protocol (want PLAINTEXT, SSL, SASL_SSL, or SASL_PLAINTEXT)", .{}),
         error.InvalidSaslMechanism => fatal("invalid sasl.mechanism (want PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512)", .{}),
         error.MissingSaslMechanism => fatal("security.protocol=SASL_* requires sasl.mechanism", .{}),
         error.MissingSaslCredentials => fatal("sasl.mechanism set but sasl.username/sasl.password missing", .{}),
-        error.TargetWithoutFile => fatal(
-            "@NAME requires a properties file (searched {s})",
-            .{search_path_hint},
-        ),
-        error.ConfigSyntax => fatal("{s}:{d}: {s}", .{ source.file.?, source.diag.line, source.diag.msg }),
+        error.TargetWithoutFile => {
+            const target = source.target.?;
+            if (!config.validTargetName(target))
+                fatal("'{f}' is not a valid cluster name (letters, digits, '-' and '_' only)", .{term.escaped(target)});
+            fatal("cluster '{s}' requires a config file (searched {s}); run 'kite cluster init @{s}' to create a kite.yaml", .{ target, search_path_hint, target });
+        },
+        error.ConfigSyntax => fatal("{f}:{d}: {s}", .{ term.escaped(source.file.?), source.diag.line, source.diag.msg }),
         error.UnknownTarget => unknownTargetFatal(alloc, source),
         error.OutOfMemory => fatal("out of memory", .{}),
     };
     cfg.verbose = common.verbose;
     if (common.verbose) {
-        std.debug.print("kite: config from {s}{s}{s}{s}\n", .{
-            if (source.flags) "flags" else "",
-            if (source.flags and (source.env or source.file != null)) " > " else "",
-            if (source.env) "environment" else "",
-            if (source.file) |f| f else if (!source.env and !source.flags) "(nothing)" else "",
-        });
-        if (source.env and source.file != null) std.debug.print("kite: (env overrides file)\n", .{});
-        if (source.target) |t| std.debug.print("kite: cluster '{s}'\n", .{t});
+        const file = if (source.file) |path| terminalText(alloc, path) else null;
+        var layers: std.ArrayListUnmanaged([]const u8) = .empty;
+        if (source.flags) layers.append(alloc, "flags") catch oom();
+        if (source.target) |target| {
+            const layer = std.fmt.allocPrint(alloc, "@{s} ({s})", .{ terminalText(alloc, target), file.? }) catch oom();
+            layers.append(alloc, layer) catch oom();
+        }
+        if (source.env) layers.append(alloc, "environment") catch oom();
+        if (file) |path| {
+            if (source.target == null) {
+                layers.append(alloc, path) catch oom();
+            } else if (std.mem.indexOfScalar(config.Origin, &source.origins.values, .file) != null) {
+                const layer = std.fmt.allocPrint(alloc, "{s} (shared)", .{path}) catch oom();
+                layers.append(alloc, layer) catch oom();
+            }
+        }
+        const trace = if (layers.items.len == 0) "(nothing)" else std.mem.join(alloc, " > ", layers.items) catch oom();
+        std.debug.print("kite: config from {s}\n", .{trace});
     }
     return cfg;
 }
 
 fn unknownTargetFatal(alloc: std.mem.Allocator, source: *config.Source) noreturn {
+    const target = term.escaped(source.target.?);
+    const file = term.escaped(source.file.?);
     if (source.file_kind == .properties)
-        fatal("no cluster '{s}' in {s} (properties files define a single cluster; use kite.yaml for several)", .{ source.target.?, source.file.? });
+        fatal("no cluster '{f}' in {f} (properties files define a single cluster; use kite.yaml for several)", .{ target, file });
     if (source.targets.len == 0)
-        fatal("no cluster '{s}' in {s} (file defines no clusters)", .{ source.target.?, source.file.? });
+        fatal("no cluster '{f}' in {f} (file defines no clusters)", .{ target, file });
     const names = std.mem.join(alloc, ", ", source.targets) catch fatal("out of memory", .{});
-    fatal("no cluster '{s}' in {s} (available: {s})", .{ source.target.?, source.file.?, names });
+    fatal("no cluster '{f}' in {f} (available: {s})", .{ target, file, names });
 }
 
-/// Print `fmt` on stderr and read a y/N answer from /dev/tty. Returns null
-/// when stderr is not a terminal or /dev/tty cannot be opened; the prompt
-/// reads /dev/tty rather than stdin, which may be the record pipe.
-fn confirm(io: std.Io, comptime fmt: []const u8, args: anytype) ?bool {
-    const stderr_tty = std.Io.File.stderr().isTty(io) catch false;
-    const tty: ?std.Io.File = if (stderr_tty)
-        std.Io.Dir.cwd().openFile(io, "/dev/tty", .{}) catch null
-    else
-        null;
-    const f = tty orelse return null;
-    defer f.close(io);
+const ErrorTarget = struct {
+    name: ?[]const u8,
+    config_path: ?[]const u8,
+    bootstrap: ?[]const u8,
+    quiet: bool,
+
+    fn init(source: *const config.Source, common: cli_args.Common, env: *const std.process.Environ.Map) ErrorTarget {
+        return .{
+            .name = source.target,
+            .config_path = source.requested,
+            .bootstrap = if (source.origins.get(.bootstrap_servers) == .env) env.get("BOOTSTRAP_SERVERS") else common.bootstrap,
+            .quiet = common.quiet,
+        };
+    }
+
+    fn context(target: ErrorTarget, alloc: std.mem.Allocator) []const u8 {
+        if (target.bootstrap) |bootstrap| {
+            const address = terminalText(alloc, bootstrap);
+            if (target.name) |name| return std.fmt.allocPrint(alloc, " on bootstrap '{s}' (overriding cluster '{s}')", .{
+                address, terminalText(alloc, name),
+            }) catch oom();
+            return std.fmt.allocPrint(alloc, " on bootstrap '{s}'", .{address}) catch oom();
+        }
+        const name = target.name orelse return "";
+        return std.fmt.allocPrint(alloc, " on cluster '{s}'", .{terminalText(alloc, name)}) catch oom();
+    }
+
+    fn listHint(target: ErrorTarget, alloc: std.mem.Allocator, resource: enum { group, topic }) []const u8 {
+        for ([_]?[]const u8{ target.name, target.config_path, target.bootstrap }) |value|
+            if (value) |arg| if (!isSafeHintArg(arg)) return "";
+
+        var command: std.Io.Writer.Allocating = .init(alloc);
+        const w = &command.writer;
+        w.writeAll(switch (resource) {
+            .group => "; try: kite group list --all",
+            .topic => "; try: kite topic list",
+        }) catch oom();
+        if (target.name) |name| {
+            w.writeByte(' ') catch oom();
+            writeShellArg(w, std.fmt.allocPrint(alloc, "@{s}", .{name}) catch oom()) catch oom();
+        }
+        if (target.config_path) |path| {
+            w.writeAll(" --config ") catch oom();
+            writeShellArg(w, path) catch oom();
+        }
+        if (target.bootstrap) |bootstrap| {
+            w.writeAll(" --bootstrap ") catch oom();
+            writeShellArg(w, bootstrap) catch oom();
+        }
+        return command.toOwnedSlice() catch oom();
+    }
+};
+
+fn isSafeHintArg(value: []const u8) bool {
+    const utf8 = std.unicode.Utf8View.init(value) catch return false;
+    var it = utf8.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x20 or cp == 0x7f or term.isUnicodeDisplayControl(cp)) return false;
+    }
+    return true;
+}
+
+fn missingTopic(alloc: std.mem.Allocator, target: ErrorTarget, topic: []const u8, code: []const u8, comptime extra: []const u8) []const u8 {
+    return std.fmt.allocPrint(alloc, "topic '{s}' does not exist" ++ extra ++ "{s}: {s}{s}", .{
+        terminalText(alloc, topic), target.context(alloc), code, target.listHint(alloc, .topic),
+    }) catch oom();
+}
+
+fn missingGroup(alloc: std.mem.Allocator, target: ErrorTarget, group: []const u8) noreturn {
+    fatal("consumer group '{s}' not found{s}: GROUP_ID_NOT_FOUND{s}", .{
+        terminalText(alloc, group), target.context(alloc), target.listHint(alloc, .group),
+    });
+}
+
+/// Read confirmations from /dev/tty rather than stdin, which may be a pipe.
+fn openConfirmTerminal(io: std.Io) ?std.Io.File {
+    if (!(std.Io.File.stderr().isTty(io) catch false)) return null;
+    return std.Io.Dir.cwd().openFile(io, "/dev/tty", .{}) catch null;
+}
+
+fn confirm(io: std.Io, tty: std.Io.File, comptime fmt: []const u8, args: anytype) bool {
     if (term.color.enabled)
         out(term.dim ++ "kite: " ++ fmt ++ term.reset, args)
     else
         out("kite: " ++ fmt, args);
     var buf: [256]u8 = undefined;
-    var fr = f.reader(io, &buf);
+    var fr = tty.reader(io, &buf);
     const line = fr.interface.takeDelimiter('\n') catch return false;
     const answer = std.mem.trim(u8, line orelse return false, " \t\r");
     return std.ascii.eqlIgnoreCase(answer, "y") or std.ascii.eqlIgnoreCase(answer, "yes");
 }
 
+fn formatCreationTarget(alloc: std.mem.Allocator, cfg: *const config.Config, target: ?[]const u8) ![]const u8 {
+    const bootstrap = try config.valueString(cfg, alloc, .bootstrap_servers);
+    defer alloc.free(bootstrap);
+    return if (target) |name|
+        std.fmt.allocPrint(alloc, "cluster '{s}' ({s})", .{ name, bootstrap })
+    else
+        std.fmt.allocPrint(alloc, "the cluster at {s}", .{bootstrap});
+}
+
+test "produce creation target names the selected cluster and bootstrap endpoints" {
+    const alloc = std.testing.allocator;
+    var servers = [_][]const u8{ "broker:9092", "[::1]:9092" };
+    const cfg: config.Config = .{ .bootstrap_servers = &servers };
+    const named = try formatCreationTarget(alloc, &cfg, "prod");
+    defer alloc.free(named);
+    try std.testing.expectEqualStrings("cluster 'prod' (broker:9092,[::1]:9092)", named);
+    const unnamed = try formatCreationTarget(alloc, &cfg, null);
+    defer alloc.free(unnamed);
+    try std.testing.expectEqualStrings("the cluster at broker:9092,[::1]:9092", unnamed);
+}
+
 /// True when a missing topic should be created: automatically when stderr
-/// is not a terminal (scripts, pipes) or /dev/tty cannot be opened, else
+/// is not a terminal or /dev/tty cannot be opened, else
 /// only when the user confirms at the /dev/tty prompt.
-fn shouldCreateTopic(io: std.Io, topic: []const u8) bool {
-    return confirm(io, "topic '{s}' does not exist. Create it? [y/N] ", .{topic}) orelse true;
+fn shouldCreateTopic(cli: *client.Client, topic: []const u8, target: ?[]const u8) bool {
+    const tty = openConfirmTerminal(cli.io) orelse return true;
+    defer tty.close(cli.io);
+    const label = formatCreationTarget(cli.alloc, cli.cfg, target) catch oom();
+    defer cli.alloc.free(label);
+    return confirm(cli.io, tty, "topic '{s}' does not exist on {s}. Create it? [y/N] ", .{ topic, label });
 }
 
 /// Create the missing topic, then poll metadata until the brokers agree on
 /// its partition->leader table (a fresh topic reports no leader briefly).
-fn createAndResolve(cli: *client.Client, topic: []const u8, access: []const u8, quiet: bool) void {
-    if (!shouldCreateTopic(cli.io, topic))
-        fatal("topic '{s}' does not exist and was not created (answer y to create it, or create it with your admin tooling)", .{topic});
+fn createAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget) void {
+    if (!shouldCreateTopic(cli, topic, target.name))
+        fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), " and was not created")});
     // TopicAlreadyExists counts as success: someone else won the race.
     _ = cli.createTopic(topic, .{}) catch |err| switch (err) {
         error.TopicAlreadyExists => client.Client.CreateResult{ .partitions = -1, .replication_factor = -1 },
@@ -835,8 +1043,8 @@ fn createAndResolve(cli: *client.Client, topic: []const u8, access: []const u8, 
         ),
         else => fatalErr(cli, "could not create topic"),
     };
-    if (!quiet) done("created topic '{s}'", .{topic});
-    waitForTopic(cli, topic, access, quiet);
+    if (!target.quiet) done("created topic '{s}'", .{topic});
+    waitForTopic(cli, topic, access, target.quiet);
 }
 
 /// Poll metadata until the brokers agree on the topic's partition->leader
@@ -867,11 +1075,14 @@ fn waitForTopic(cli: *client.Client, topic: []const u8, access: []const u8, quie
     }
 }
 
+const MissingTopic = enum {
+    fail,
+    require_existing,
+    create,
+};
+
 /// Bootstrap and fetch topic metadata, exiting with a mode-aware message.
-/// When `create_missing` (produce only) a missing topic is created on the
-/// spot — after confirmation on a terminal, silently otherwise; consume
-/// treats it as a plain error.
-fn connectAndResolve(cli: *client.Client, topic: []const u8, access: []const u8, quiet: bool, create_missing: bool) void {
+fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget, missing: MissingTopic) void {
     cli.bootstrap() catch fatalErr(cli, "could not reach any bootstrap server");
     var retry: client.Retry = .{};
     while (true) {
@@ -880,10 +1091,11 @@ fn connectAndResolve(cli: *client.Client, topic: []const u8, access: []const u8,
                 if (retry.pause(cli)) continue;
                 fatalErr(cli, "metadata lookup failed");
             },
-            error.TopicNotFound => if (create_missing)
-                createAndResolve(cli, topic, access, quiet)
-            else
-                fatal("topic '{s}' does not exist", .{topic}),
+            error.TopicNotFound => switch (missing) {
+                .fail => fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), "")}),
+                .require_existing => fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), " (--require-existing prevents creation)")}),
+                .create => createAndResolve(cli, alloc, topic, access, target),
+            },
             error.TopicAuthorizationFailed => fatal(
                 "not authorized to {s} topic '{s}' (check ACLs for this principal; on managed clusters this is also what a missing topic looks like)",
                 .{ access, topic },
@@ -892,6 +1104,54 @@ fn connectAndResolve(cli: *client.Client, topic: []const u8, access: []const u8,
         };
         return;
     }
+}
+
+fn writeShellArg(w: *std.Io.Writer, arg: []const u8) std.Io.Writer.Error!void {
+    if (arg.len > 0) {
+        for (arg) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "_-./:,@", ch) == null) break;
+        } else return w.writeAll(arg);
+    }
+    try w.writeByte('\'');
+    var parts = std.mem.splitScalar(u8, arg, '\'');
+    try w.writeAll(parts.first());
+    while (parts.next()) |part| {
+        try w.writeAll("'\\''");
+        try w.writeAll(part);
+    }
+    try w.writeByte('\'');
+}
+
+fn consumeHintArgs(alloc: std.mem.Allocator, name: []const u8, common: cli_args.Common) ![]const u8 {
+    var args: std.Io.Writer.Allocating = .init(alloc);
+    defer args.deinit();
+    const w = &args.writer;
+    try writeShellArg(w, name);
+    if (common.target) |target| {
+        try w.writeAll(" @");
+        try writeShellArg(w, target);
+    }
+    if (common.bootstrap) |bootstrap| {
+        try w.writeAll(" --bootstrap ");
+        try writeShellArg(w, bootstrap);
+    }
+    if (common.config_path) |path| {
+        try w.writeAll(" --config ");
+        try writeShellArg(w, path);
+    }
+    return args.toOwnedSlice();
+}
+
+test "consume hint arguments preserve explicit connection options" {
+    const alloc = std.testing.allocator;
+    const args = try consumeHintArgs(alloc, "sales group", .{
+        .bootstrap = "[::1]:9092,localhost:9092",
+        .config_path = "broker's config.yaml",
+        .target = "staging",
+        .verbose = true,
+    });
+    defer alloc.free(args);
+    try std.testing.expectEqualStrings("'sales group' @staging --bootstrap '[::1]:9092,localhost:9092' --config 'broker'\\''s config.yaml'", args);
 }
 
 fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.Allocator) noreturn {
@@ -916,14 +1176,13 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         alloc;
     var cli = client.Client.init(client_alloc, init.io, init.environ_map, &cfg);
     cli.operation = .consume;
-    connectAndResolve(&cli, topic_name, "read", quiet, false);
+    const target = ErrorTarget.init(&dummy_source, consume.common, init.environ_map);
+    connectAndResolve(&cli, alloc, topic_name, "read", target, .fail);
 
     const stdout_tty = std.Io.File.stdout().isTty(init.io) catch false;
     const stdout_color = term.detect(init.io, std.Io.File.stdout(), init.environ_map);
     const stderr_tty = std.Io.File.stderr().isTty(init.io) catch false;
-    // Unbounded reads only make sense on a terminal (or with --follow); a
-    // pipe/file consumer without a bound stops after a short idle so scripts
-    // and agents never hang.
+    // An explicit record cap or --follow disables the default piped idle bound.
     const idle_ms: ?u64 = if (consume.follow)
         null
     else if (consume.idle_ms) |ms|
@@ -932,6 +1191,12 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         default_idle_ms
     else
         null;
+    const limits: stats_mod.ConsumeLimits = .{
+        .max_records = consume.max_records,
+        .idle_ms = idle_ms,
+        .follow = consume.follow,
+        .default_idle = idle_ms != null and consume.idle_ms == null,
+    };
 
     var stdout_buf: [64 * 1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &stdout_buf);
@@ -940,20 +1205,21 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     defer stats.deinit();
     live_stats = &stats;
     stats.clear_before_output = stdout_tty;
-    stats.waiting_hint = switch (consume.start) {
-        .latest => " (new records only; use -B for history)",
-        .earliest => " from the beginning",
-        .offset => " from the given offset",
+    stats.consume_limits = limits;
+    stats.waiting = if (consume.group != null) .group_assignment else switch (consume.start) {
+        .latest => .latest,
+        .earliest => .earliest,
+        .offset => .offset,
     };
     if (verbose) {
-        if (idle_ms) |ms|
-            std.debug.print("kite: consuming '{s}', stop after {d} idle ms{s}\n", .{
-                topic_name, ms, if (consume.idle_ms == null) " (default for non-terminal stdout)" else "",
-            })
-        else
-            std.debug.print("kite: consuming '{s}' until Ctrl-C\n", .{topic_name});
+        var line: [128]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&line);
+        limits.writeVerbose(&w) catch unreachable;
+        std.debug.print("kite: consuming '{s}'{s}\n", .{ topic_name, w.buffered() });
     }
     installSignalHandlers();
+    if (consume.max_records != 0 and !stdoutClosed()) stats.maybeRender();
+    var diagnostics: consumer.Diagnostics = .{};
     const consumed = consumer.run(&cli, .{
         .topic = topic_name,
         .group = consume.group,
@@ -967,15 +1233,22 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         .idle_fence = consume.idle_ms != null,
         .format = consume.common.format,
         .stats = &stats,
+        .diagnostics = &diagnostics,
         .stop = &interrupted,
         .sink_closed = stdoutClosed,
         .color = stdout_color,
     }, &stdout.interface) catch |err| switch (err) {
-        error.PartitionNotFound => fatal("partition {d} not found in topic '{s}'", .{ consume.partition orelse -1, topic_name }),
+        error.PartitionNotFound => fatal("partition {d} not found in topic '{s}'{s}; valid partitions: 0..{d}", .{
+            consume.partition.?, terminalText(alloc, topic_name), target.context(alloc), cli.partitionCount() - 1,
+        }),
+        error.GroupNotFound => missingGroup(alloc, target, consume.group.?),
         error.OffsetOutOfRange => fatalErr(&cli, "cannot start consuming"),
         error.WriteFailed => {
             const write_err = stdout.err orelse error.Unexpected;
-            if (write_err == error.BrokenPipe or stdoutClosed()) std.process.exit(0);
+            if (write_err == error.BrokenPipe or stdoutClosed()) {
+                stats.clearLine();
+                std.process.exit(0);
+            }
             fatal("cannot write stdout: {s}", .{@errorName(write_err)});
         },
         error.FetchFailed => fatalErr(&cli, "consume failed"),
@@ -983,7 +1256,10 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         else => fatalErr(&cli, "consume failed"),
     };
     stdout.flush() catch |err| switch (err) {
-        error.BrokenPipe => std.process.exit(0),
+        error.BrokenPipe => {
+            stats.clearLine();
+            std.process.exit(0);
+        },
         else => fatal("cannot write stdout: {s}", .{@errorName(err)}),
     };
     const stopped_by_signal = interrupted.load(.acquire);
@@ -1020,11 +1296,53 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
             std.debug.print("{d} record(s) consumed from '{s}'{s}\n", .{ consumed, topic_name, old_reason });
         stats.finish();
     }
-    if (consumed == 0 and !stats.live and !quiet) {
-        if (consume.start == .latest)
+    if (consumed == 0 and !quiet) {
+        if (consume.group) |group| {
+            if (!diagnostics.assignment_seen) {
+                note("no records arrived; the group did not receive a partition assignment", .{});
+            } else if (!diagnostics.saved and !diagnostics.saved_offsets_reset and !diagnostics.fresh and !diagnostics.pending) {
+                note("no records arrived; this group member has no partitions assigned", .{});
+            }
+            if (diagnostics.saved) {
+                const resumed = if (diagnostics.fresh or diagnostics.saved_offsets_reset or diagnostics.pending)
+                    "the group resumed some partitions at saved offsets"
+                else
+                    "no records arrived; the group resumed at its saved offsets";
+                if (group[0] == '@' or group[0] == '-') {
+                    note("{s}; inspect the group's offsets", .{resumed});
+                } else {
+                    const describe_args = consumeHintArgs(alloc, group, consume.common) catch fatal("out of memory", .{});
+                    note("{s}; inspect them with kite group describe {s}", .{ resumed, describe_args });
+                }
+            }
+            if (diagnostics.fresh) {
+                if (consume.start == .latest)
+                    note("assigned partitions without saved offsets started at latest", .{})
+                else
+                    note("assigned partitions without saved offsets started from the beginning", .{});
+            }
+            if (diagnostics.saved_offsets_reset) {
+                if (consume.start == .latest)
+                    note("assigned partitions with out-of-range saved offsets restarted at latest", .{})
+                else
+                    note("assigned partitions with out-of-range saved offsets restarted from the beginning", .{});
+            }
+            if (diagnostics.saved or ((diagnostics.fresh or diagnostics.saved_offsets_reset) and consume.start == .latest)) {
+                const preview_args = consumeHintArgs(alloc, topic_name, consume.common) catch fatal("out of memory", .{});
+                const isolation_arg = if (consume.isolation == .read_uncommitted) " --read-uncommitted" else "";
+                note("preview history without changing group offsets: kite consume -B -n 10 --idle 3s {s}{s}", .{ preview_args, isolation_arg });
+            }
+            if (diagnostics.pending) {
+                if (diagnostics.unstable_commit)
+                    note("some group offsets are waiting for a transactional commit to resolve; use --follow to wait", .{})
+                else
+                    note("some assigned partitions did not resolve their starting offsets", .{});
+            }
+        } else if (!stats.live and consume.start == .latest) {
             note("no records arrived; consume starts at the latest offset, use -B to read existing records", .{});
-        if (std.mem.eql(u8, reason, "idle timeout") and consume.isolation == .read_committed)
-            note("open transactions can hide records even with -B; use --follow to wait for them to resolve", .{});
+        }
+        if (std.mem.eql(u8, reason, "idle timeout") and diagnostics.hidden_records)
+            note("open transactions are hiding records; use --follow to wait for them to resolve", .{});
     }
     cli.deinit();
     std.process.exit(if (stopped_by_signal) 130 else 0);
@@ -1050,10 +1368,10 @@ fn runCluster(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     const targets = config.listTargets(init.io, alloc, init.environ_map, .{
         .config_path = common.config_path,
     }, &source) catch |err| switch (err) {
-        error.ConfigNotFound => fatal("no config file found (searched {s}); see 'kite --help' for the file format", .{search_path_hint}),
-        error.ConfigFileNotFound => fatal("config file '{s}' not found", .{source.requested.?}),
-        error.ConfigFileUnreadable => fatal("cannot read config file '{s}'", .{source.requested.?}),
-        error.ConfigSyntax => fatal("{s}:{d}: {s}", .{ source.file.?, source.diag.line, source.diag.msg }),
+        error.ConfigNotFound => fatal("no config file found (searched {s}); run 'kite cluster init' to create a kite.yaml", .{search_path_hint}),
+        error.ConfigFileNotFound => fatal("config file '{f}' not found", .{term.escaped(source.requested.?)}),
+        error.ConfigFileUnreadable => fatal("cannot read config file '{f}'", .{term.escaped(source.requested orelse source.file.?)}),
+        error.ConfigSyntax => fatal("{f}:{d}: {s}", .{ term.escaped(source.file.?), source.diag.line, source.diag.msg }),
         error.UnknownTarget => unknownTargetFatal(alloc, &source),
         error.OutOfMemory => fatal("out of memory", .{}),
         else => unreachable,
@@ -1128,7 +1446,6 @@ fn runCluster(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
             outw.writeByte('\n') catch stdoutFailed();
         }
         if (!common.quiet) {
-            term.color.enabled = std.Io.File.stderr().isTty(init.io) catch false;
             if (targets.names.len == 0)
                 note("{s} defines no clusters", .{source.file.?})
             else
@@ -1143,7 +1460,6 @@ fn runCluster(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
             outw.writeByte('\n') catch stdoutFailed();
         }
         if (!common.quiet) {
-            term.color.enabled = std.Io.File.stderr().isTty(init.io) catch false;
             if (targets.names.len == 0)
                 note("{s} defines no clusters", .{source.file.?})
             else
@@ -1217,9 +1533,9 @@ fn showHelpPage(init: std.process.Init, alloc: std.mem.Allocator, text: []const 
     } else writeText(init, std.Io.File.stdout(), text);
 }
 
-fn updateErr(cli: *client.Client, alloc: std.mem.Allocator, name: []const u8, err: anyerror) noreturn {
+fn updateErr(cli: *client.Client, alloc: std.mem.Allocator, target: ErrorTarget, name: []const u8, err: anyerror) noreturn {
     switch (err) {
-        error.TopicNotFound => fatal("{s}", .{cli_args.errCat(alloc, &.{ "topic '", name, "' does not exist" })}),
+        error.TopicNotFound => fatal("{s}", .{missingTopic(alloc, target, name, cli.errDetail(), "")}),
         error.TopicAuthorizationFailed => fatal("{s}", .{cli_args.errCat(alloc, &.{ "not authorized to alter topic '", name, "' (check ACLs for this principal)" })}),
         else => fatalErr(cli, "could not update topic"),
     }
@@ -1235,6 +1551,7 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
         .ok => |v| v,
     };
     var cfg = loadConfig(init, alloc, opts.common, &dummy_source);
+    const target = ErrorTarget.init(&dummy_source, opts.common, init.environ_map);
     var c = client.Client.init(alloc, init.io, init.environ_map, &cfg);
     c.operation = if (opts.action == .list) .list_groups else .describe_group;
     c.bootstrap() catch fatalErr(&c, "could not reach any bootstrap server");
@@ -1255,7 +1572,7 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
                 outw.writeAll(",\"type\":") catch stdoutFailed();
                 json.writeString(outw, g.group_type) catch stdoutFailed();
                 outw.writeAll("}\n") catch stdoutFailed();
-            } else human_rows.append(alloc, .{ groupText(alloc, g.group), groupText(alloc, g.state) }) catch oom();
+            } else human_rows.append(alloc, .{ terminalText(alloc, g.group), terminalText(alloc, g.state) }) catch oom();
         }
         if (!as_json) writeGroupTable(2, outw, .{ "GROUP", "STATE" }, human_rows.items, tty) catch stdoutFailed();
         outw.flush() catch stdoutFailed();
@@ -1263,9 +1580,15 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
         std.process.exit(0);
     }
     const group = opts.group.?;
-    const group_text = groupText(alloc, group);
-    const described = c.describeGroup(alloc, group) catch fatalErr(&c, "could not describe group");
-    const fetched = c.fetchGroupOffsets(alloc, .{ .group = group }) catch fatalErr(&c, "could not fetch group offsets");
+    const group_text = terminalText(alloc, group);
+    const described = c.describeGroup(alloc, group) catch |err| switch (err) {
+        error.GroupNotFound => missingGroup(alloc, target, group),
+        else => fatalErr(&c, "could not describe group"),
+    };
+    const fetched = c.fetchGroupOffsets(alloc, .{ .group = group }) catch |err| switch (err) {
+        error.GroupNotFound => missingGroup(alloc, target, group),
+        else => fatalErr(&c, "could not fetch group offsets"),
+    };
     const Row = struct { topic: []const u8, partition: i32, committed: i64 = -1, member: []const u8 = "", client_id: []const u8 = "" };
     var rows: std.ArrayList(Row) = .empty;
     for (fetched.offsets) |p| rows.append(alloc, .{ .topic = p.topic, .partition = p.partition, .committed = p.offset }) catch oom();
@@ -1291,7 +1614,7 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
     var i: usize = 0;
     while (i < rows.items.len) {
         const topic = rows.items[i].topic;
-        const topic_text = groupText(alloc, topic);
+        const topic_text = terminalText(alloc, topic);
         const available = if (c.refreshMetadata(topic)) |_| true else |err| switch (err) {
             error.TopicNotFound => false,
             error.TopicAuthorizationFailed => {
@@ -1344,15 +1667,22 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
                     groupNumber(alloc, if (r.committed < 0) null else r.committed),
                     groupNumber(alloc, end),
                     groupNumber(alloc, lag),
-                    if (r.member.len == 0) "-" else groupText(alloc, r.member),
-                    if (r.client_id.len == 0) "-" else groupText(alloc, r.client_id),
+                    if (r.member.len == 0) "-" else terminalText(alloc, r.member),
+                    if (r.client_id.len == 0) "-" else terminalText(alloc, r.client_id),
                 }) catch oom();
             }
         }
     }
-    if (!as_json) writeGroupTable(8, outw, .{ "GROUP", "TOPIC", "PARTITION", "COMMITTED", "END", "LAG", "MEMBER_ID", "CLIENT_ID" }, human_rows.items, tty) catch stdoutFailed();
+    const state_text = if (tty or !opts.common.quiet) terminalText(alloc, described.state) else "";
+    const terminal_columns = if (tty) term.columns(.stdout()) orelse 80 else null;
+    const compact = if (!as_json)
+        writeGroupDescription(outw, human_rows.items, group_text, state_text, terminal_columns) catch stdoutFailed()
+    else
+        false;
     outw.flush() catch stdoutFailed();
-    if (!opts.common.quiet) note("{s}: {s}, {d} partition(s)", .{ group_text, groupText(alloc, described.state), reported });
+    if (!opts.common.quiet) {
+        if (compact) note("{d} partition(s)", .{reported}) else note("{s}: {s}, {d} partition(s)", .{ group_text, state_text, reported });
+    }
     std.process.exit(0);
 }
 
@@ -1360,77 +1690,116 @@ fn groupNumber(alloc: std.mem.Allocator, value: ?i64) []const u8 {
     return if (value) |number| std.fmt.allocPrint(alloc, "{d}", .{number}) catch oom() else "-";
 }
 
-fn groupText(alloc: std.mem.Allocator, value: []const u8) []const u8 {
-    var escaped: std.Io.Writer.Allocating = .init(alloc);
-    defer escaped.deinit();
-    const writer = &escaped.writer;
-    var start: usize = 0;
-    var i: usize = 0;
-    while (i < value.len) {
-        const byte = value[i];
-        const len = std.unicode.utf8ByteSequenceLength(byte) catch 0;
-        const cp = if (len != 0 and len <= value.len - i)
-            std.unicode.utf8Decode(value[i..][0..len]) catch null
-        else
-            null;
-        const unicode_control = switch (cp orelse 0) {
-            0x0080...0x009f, 0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069 => true,
-            else => false,
-        };
-        const next = i + if (cp != null) @as(usize, len) else 1;
-        if (!unicode_control and cp != null and !std.ascii.isControl(byte) and byte != '\\') {
-            i = next;
-            continue;
-        }
-        writer.writeAll(value[start..i]) catch oom();
-        if (unicode_control) {
-            writer.print("\\u{{{x:0>4}}}", .{cp.?}) catch oom();
-        } else if (byte == '\\') {
-            writer.writeAll("\\\\") catch oom();
-        } else {
-            writer.writeAll("\\x") catch oom();
-            writer.writeAll(&std.fmt.hex(byte)) catch oom();
-        }
-        i = next;
-        start = next;
-    }
-    if (start == 0) return value;
-    writer.writeAll(value[start..]) catch oom();
-    return escaped.toOwnedSlice() catch oom();
+fn terminalText(alloc: std.mem.Allocator, value: []const u8) []const u8 {
+    return term.escapeText(alloc, value) catch oom();
 }
 
 test "group text escapes row separators and terminal controls but preserves UTF-8" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    try std.testing.expectEqualStrings("café", groupText(alloc, "café"));
-    try std.testing.expectEqualStrings("member\\x09cell\\x0aforged\\x0d\\x1b[2J\\x7f\\\\", groupText(alloc, "member\tcell\nforged\r\x1b[2J\x7f\\"));
-    try std.testing.expectEqualStrings("café\\u{0085}\\u{2028}\\u{2029}雪", groupText(alloc, "café\u{85}\u{2028}\u{2029}雪"));
+    try std.testing.expectEqualStrings("café", terminalText(alloc, "café"));
+    try std.testing.expectEqualStrings("member\\x09cell\\x0aforged\\x0d\\x1b[2J\\x7f\\\\", terminalText(alloc, "member\tcell\nforged\r\x1b[2J\x7f\\"));
+    try std.testing.expectEqualStrings("café\\u{0085}\\u{2028}\\u{2029}雪", terminalText(alloc, "café\u{85}\u{2028}\u{2029}雪"));
     try std.testing.expectEqualStrings(
         "\\u{061c}\\u{200e}\\u{200f}\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}",
-        groupText(alloc, "\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}"),
+        terminalText(alloc, "\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}"),
     );
-    try std.testing.expectEqualStrings("\\xe2(\\xa1\\xff猫\\xe2\\x80", groupText(alloc, "\xe2(\xa1\xff猫\xe2\x80"));
+    try std.testing.expectEqualStrings("\\xe2(\\xa1\\xff猫\\xe2\\x80", terminalText(alloc, "\xe2(\xa1\xff猫\xe2\x80"));
 }
 
 fn writeGroupTable(comptime columns: usize, writer: *std.Io.Writer, headers: [columns][]const u8, rows: []const [columns][]const u8, tty: bool) !void {
+    try writeGroupTableRows(columns, writer, headers, rows, if (tty) groupTableWidths(columns, headers, rows) else null, 0);
+}
+
+fn groupCellWidth(cell: []const u8) usize {
+    var codepoints = std.unicode.Utf8View.initUnchecked(cell).iterator();
+    var width: usize = 0;
+    var previous_width: usize = 0;
+    var previous_emoji = false;
+    var joined = false;
+    while (codepoints.nextCodepoint()) |cp| {
+        const emoji_base = cp >= 0x1f300 and cp <= 0x1faff;
+        const cp_width: usize = if (emoji_base) (if (joined) 0 else 2) else switch (cp) {
+            0x0300...0x036f,
+            0x1ab0...0x1aff,
+            0x200d,
+            0x20d0...0x20ff,
+            0xfe00...0xfe0e,
+            0xfe20...0xfe2f,
+            => 0,
+            0xfe0f => @intFromBool(previous_width == 1),
+            0x1100...0x115f,
+            0x2329...0x232a,
+            0x2e80...0x303e,
+            0x3040...0xa4cf,
+            0xac00...0xd7a3,
+            0xf900...0xfaff,
+            0xfe10...0xfe19,
+            0xfe30...0xfe6f,
+            0xff01...0xff60,
+            0xffe0...0xffe6,
+            0x20000...0x3fffd,
+            => 2,
+            else => 1,
+        };
+        width += cp_width;
+        previous_width = if (cp == 0xfe0f) 0 else cp_width;
+        if (cp_width != 0) previous_emoji = emoji_base or cp == 0xfe0f;
+        joined = cp == 0x200d and previous_emoji;
+    }
+    return width;
+}
+
+fn groupTableWidths(comptime columns: usize, headers: [columns][]const u8, rows: []const [columns][]const u8) [columns]usize {
     var widths: [columns]usize = undefined;
     for (headers, 0..) |header, i| widths[i] = header.len;
-    if (tty) {
-        for (rows) |row| for (row, 0..) |cell, i| {
-            widths[i] = @max(widths[i], cell.len);
-        };
-    }
-    const header_rows: []const [columns][]const u8 = if (tty) &.{headers} else &.{};
+    for (rows) |row| for (row, 0..) |cell, i| {
+        widths[i] = @max(widths[i], groupCellWidth(cell));
+    };
+    return widths;
+}
+
+fn writeGroupTableRows(comptime columns: usize, writer: *std.Io.Writer, headers: [columns][]const u8, rows: []const [columns][]const u8, widths: ?[columns]usize, first_column: usize) !void {
+    const header_rows: []const [columns][]const u8 = if (widths != null) &.{headers} else &.{};
     for ([_][]const [columns][]const u8{ header_rows, rows }) |section| for (section) |row| {
-        for (row, 0..) |cell, i| {
+        for (row[first_column..], first_column..) |cell, i| {
             try writer.writeAll(cell);
             if (i + 1 < columns) {
-                if (tty) try writer.splatByteAll(' ', widths[i] - cell.len + 2) else try writer.writeByte('\t');
+                if (widths) |w| try writer.splatByteAll(' ', w[i] - groupCellWidth(cell) + 2) else try writer.writeByte('\t');
             }
         }
         try writer.writeByte('\n');
     };
+}
+
+const group_description_headers: [8][]const u8 = .{ "GROUP", "TOPIC", "PARTITION", "COMMITTED", "END", "LAG", "MEMBER_ID", "CLIENT_ID" };
+
+fn writeGroupDescription(writer: *std.Io.Writer, rows: []const [8][]const u8, group: []const u8, state: []const u8, terminal_columns: ?u16) !bool {
+    const headers = group_description_headers;
+    const widths = if (terminal_columns != null) groupTableWidths(headers.len, headers, rows) else null;
+    if (widths) |w| {
+        const lag_column = 5;
+        var compact_lag_end = w[lag_column];
+        for (w[1..lag_column]) |width| compact_lag_end += width + 2;
+        const full_lag_end = w[0] + 2 + compact_lag_end;
+        if (full_lag_end > terminal_columns.?) {
+            try writer.print("Group: {s} ({s})\n", .{ group, state });
+            if (compact_lag_end <= terminal_columns.?) {
+                try writeGroupTableRows(headers.len, writer, headers, rows, widths, 1);
+            } else {
+                for (rows, 0..) |row, i| {
+                    if (i != 0) try writer.writeByte('\n');
+                    for (headers[1..], row[1..]) |header, cell| {
+                        try writer.print("{s}: {s}\n", .{ header, cell });
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    try writeGroupTableRows(headers.len, writer, headers, rows, widths, 0);
+    return false;
 }
 
 test "group tables align terminal headers and rows and preserve piped TSV" {
@@ -1471,6 +1840,93 @@ test "group tables align terminal headers and rows and preserve piped TSV" {
     try std.testing.expectError(error.WriteFailed, writeGroupTable(2, &full, .{ "GROUP", "STATE" }, &.{}, true));
 }
 
+test "group description moves the group above the table only when lag would not fit" {
+    const group = "orders-inventory-reconciliation-service-production-west";
+    const rows: []const [8][]const u8 = &.{
+        .{ group, "events", "0", "10", "13", "3", "-", "-" },
+        .{ group, "events", "1", "2", "1234567890", "1234567888", "member", "client" },
+    };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    try std.testing.expect(try writeGroupDescription(&output.writer, rows, group, "Stable", 80));
+    try std.testing.expectEqualStrings(
+        "Group: " ++ group ++ " (Stable)\n" ++
+            "TOPIC   PARTITION  COMMITTED  END         LAG         MEMBER_ID  CLIENT_ID\n" ++
+            "events  0          10         13          3           -          -\n" ++
+            "events  1          2          1234567890  1234567888  member     client\n",
+        output.written(),
+    );
+    output.clearRetainingCapacity();
+    try std.testing.expect(!try writeGroupDescription(&output.writer, rows, group, "Stable", 160));
+    var wide: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer wide.deinit();
+    try writeGroupTable(8, &wide.writer, group_description_headers, rows, true);
+    try std.testing.expectEqualStrings(wide.written(), output.written());
+    output.clearRetainingCapacity();
+    try std.testing.expect(!try writeGroupDescription(&output.writer, rows, group, "Stable", null));
+    try std.testing.expectEqualStrings(
+        group ++ "\tevents\t0\t10\t13\t3\t-\t-\n" ++
+            group ++ "\tevents\t1\t2\t1234567890\t1234567888\tmember\tclient\n",
+        output.written(),
+    );
+}
+
+test "group descriptions measure multibyte names in terminal cells" {
+    const group = "é" ** 18 ++ "猫";
+    const rows: []const [8][]const u8 = &.{.{ group, "events", "0", "10", "13", "3", "-", "-" }};
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    try std.testing.expect(!try writeGroupDescription(&output.writer, rows, group, "Empty", 60));
+    try std.testing.expectEqualStrings(
+        "GROUP                 TOPIC   PARTITION  COMMITTED  END  LAG  MEMBER_ID  CLIENT_ID\n" ++
+            group ++ "  events  0          10         13   3    -          -\n",
+        output.written(),
+    );
+    output.clearRetainingCapacity();
+    try std.testing.expect(try writeGroupDescription(&output.writer, rows, group, "Empty", 59));
+}
+
+test "emoji and combining marks keep lag values aligned with the header" {
+    const emoji = "😀" ** 20;
+    const combining = "e\u{0301}" ** 20;
+    const heart = "❤\u{fe0f}" ** 20;
+    const text_heart = "❤\u{fe0e}" ** 20;
+    const family = "👨\u{200d}👩\u{200d}👧" ** 10;
+    const joined_text = "a\u{200d}b" ** 20;
+    const joined_heart = "❤\u{fe0f}\u{200d}🔥" ** 10;
+    const joined_emoji_and_text = "😀\u{200d}b" ** 14;
+    const cases = [_]struct { group: []const u8, group_width: usize, columns: u16, compact: bool, lag_index: usize }{
+        .{ .group = emoji, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
+        .{ .group = emoji, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
+        .{ .group = combining, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
+        .{ .group = combining, .group_width = 20, .columns = 160, .compact = false, .lag_index = 68 },
+        .{ .group = heart, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
+        .{ .group = heart, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
+        .{ .group = text_heart, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
+        .{ .group = family, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
+        .{ .group = family, .group_width = 20, .columns = 160, .compact = false, .lag_index = 68 },
+        .{ .group = joined_text, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
+        .{ .group = joined_text, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
+        .{ .group = joined_heart, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
+        .{ .group = joined_emoji_and_text, .group_width = 42, .columns = 80, .compact = true, .lag_index = 46 },
+    };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    for (cases) |case| {
+        const rows: []const [8][]const u8 = &.{.{ case.group, "kite-group-resume", "0", "1", "13", "12", "-", "-" }};
+        try std.testing.expectEqual(case.compact, try writeGroupDescription(&output.writer, rows, case.group, "Empty", case.columns));
+        var lines = std.mem.tokenizeScalar(u8, output.written(), '\n');
+        if (case.compact) _ = lines.next().?;
+        const header = lines.next().?;
+        const row = lines.next().?;
+        const value_index = std.mem.indexOf(u8, row, "12").?;
+        const value_cell = if (case.compact) value_index else value_index - case.group.len + case.group_width;
+        try std.testing.expectEqual(case.lag_index, std.mem.indexOf(u8, header, "LAG").?);
+        try std.testing.expectEqual(case.lag_index, value_cell);
+        output.clearRetainingCapacity();
+    }
+}
+
 fn groupLag(committed: i64, end: ?i64) ?i64 {
     if (committed < 0) return null;
     return @max(0, (end orelse return null) - committed);
@@ -1498,25 +1954,46 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
     };
     const quiet = topic.common.quiet;
 
-    // Deleting is destructive: confirm on a terminal before touching config
-    // or the network, so a piped `kite topic delete x` fails fast offline.
-    if (topic.action == .delete and !topic.yes) {
+    const confirm_tty = if (topic.action == .delete and !topic.yes)
+        openConfirmTerminal(init.io) orelse fatal("refusing to delete without --yes when stderr is not a terminal", .{})
+    else
+        null;
+
+    var source: config.Source = .{};
+    var cfg = loadConfig(init, alloc, topic.common, &source);
+    if (confirm_tty) |tty| {
+        defer tty.close(init.io);
         var quoted: std.ArrayListUnmanaged(u8) = .empty;
         for (topic.topics, 0..) |t, i| {
             if (i > 0) quoted.appendSlice(alloc, ", ") catch oom();
             quoted.append(alloc, '\'') catch oom();
-            quoted.appendSlice(alloc, t) catch oom();
+            quoted.appendSlice(alloc, terminalText(alloc, t)) catch oom();
             quoted.append(alloc, '\'') catch oom();
         }
+        const bootstrap = std.mem.join(alloc, ", ", cfg.bootstrap_servers) catch oom();
+        const bootstrap_origin = switch (source.origins.get(.bootstrap_servers)) {
+            .flag => "; -b override",
+            .env => if (source.target != null) "; brokers from BOOTSTRAP_SERVERS" else "",
+            .file => if (source.target != null) "; brokers from shared file" else "",
+            .target, .default => "",
+        };
         const ok = confirm(
             init.io,
-            "Delete {s} {s}? This removes all of its records. [y/N] ",
-            .{ if (topic.topics.len == 1) "topic" else "topics", quoted.items },
-        ) orelse fatal("refusing to delete without --yes when stderr is not a terminal", .{});
+            tty,
+            "Delete {s} on {s}{s} ({s}{s}) and all {s} records? [y/N] ",
+            .{
+                quoted.items,
+                if (source.target != null) "@" else "",
+                if (source.target) |target| terminalText(alloc, target) else "brokers",
+                terminalText(alloc, bootstrap),
+                bootstrap_origin,
+                if (topic.topics.len == 1) "its" else "their",
+            },
+        );
         if (!ok) fatal("topics were not deleted", .{});
     }
 
-    var cfg = loadConfig(init, alloc, topic.common, &dummy_source);
+    const target = ErrorTarget.init(&source, topic.common, init.environ_map);
     var cli = client.Client.init(alloc, init.io, init.environ_map, &cfg);
     cli.operation = switch (topic.action) {
         .list => .metadata,
@@ -1638,7 +2115,7 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
                             continue;
                         } else {
                             failed = true;
-                            errLine("{s}", .{cli_args.errCat(alloc, &.{ "topic '", name, "' does not exist" })});
+                            errLine("{s}", .{missingTopic(alloc, target, name, cli.errDetail(), "")});
                         },
                         error.TopicAuthorizationFailed => {
                             failed = true;
@@ -1661,11 +2138,11 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
             var grew = false;
             if (topic.partitions) |n| {
                 if (nconfigs > 0) {
-                    cli.alterTopicConfigs(name, topic.set, topic.unset, true) catch |err| updateErr(&cli, alloc, name, err);
+                    cli.alterTopicConfigs(name, topic.set, topic.unset, true) catch |err| updateErr(&cli, alloc, target, name, err);
                 }
                 grew = true;
                 cli.createPartitions(name, n) catch |err| {
-                    if (nconfigs == 0 or err != error.PartitionsUnchanged) updateErr(&cli, alloc, name, err);
+                    if (nconfigs == 0 or err != error.PartitionsUnchanged) updateErr(&cli, alloc, target, name, err);
                     grew = false;
                 };
                 if (!quiet) done("topic '{s}' now has {d} partition(s)", .{ name, n });
@@ -1673,7 +2150,7 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
             if (nconfigs > 0) {
                 cli.alterTopicConfigs(name, topic.set, topic.unset, false) catch |err| {
                     if (grew) errLine("partitions increased on '{s}', retry the config changes without --partitions", .{name});
-                    updateErr(&cli, alloc, name, err);
+                    updateErr(&cli, alloc, target, name, err);
                 };
                 if (!quiet) done("updated {d} config(s) on topic '{s}'", .{ nconfigs, name });
             }
@@ -1689,6 +2166,11 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
     const io = init.io;
     const env = init.environ_map;
     term.color.enabled = term.detect(io, std.Io.File.stderr(), env);
+    const requested_name = config.requestedTarget(env, common.target);
+    if (requested_name) |name| {
+        if (!config.validTargetName(name))
+            fatal("'{f}' is not a valid cluster name (letters, digits, '-' and '_' only)", .{term.escaped(name)});
+    }
 
     const path = (config.findConfigFile(io, alloc, env, .{ .config_path = common.config_path }) catch
         oom()) orelse
@@ -1705,7 +2187,7 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
     // Fail early on syntax errors before asking anything.
     var diag: yaml.Diag = .{};
     const top = yaml.parse(alloc, existing, &diag) catch
-        fatal("{s}:{d}: {s}", .{ path, diag.line, diag.msg });
+        fatal("{f}:{d}: {s}", .{ term.escaped(path), diag.line, diag.msg });
     var known: std.ArrayListUnmanaged([]const u8) = .empty;
     if (top.get("clusters")) |node| switch (node) {
         .scalar => {},
@@ -1723,10 +2205,12 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
     const name = name_blk: {
         var n: usize = 2;
         var default_buf: [64]u8 = undefined;
-        var default: []const u8 = "local";
-        while (hasName(known.items, default)) {
-            default = std.fmt.bufPrint(&default_buf, "local-{d}", .{n}) catch unreachable;
-            n += 1;
+        var default = requested_name orelse "local";
+        if (requested_name == null) {
+            while (hasName(known.items, default)) {
+                default = std.fmt.bufPrint(&default_buf, "local-{d}", .{n}) catch unreachable;
+                n += 1;
+            }
         }
         while (true) {
             const answer = ask(r, alloc, "Cluster name ({s}): ", .{default}) orelse fatal("aborted", .{});
@@ -1786,8 +2270,8 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
 
     // Defensive: the file we just wrote must parse and list cleanly.
     var src2: config.Source = .{};
-    _ = config.listTargets(io, alloc, env, .{ .config_path = path }, &src2) catch |err| switch (err) {
-        error.ConfigSyntax => fatal("{s}:{d}: {s}", .{ path, src2.diag.line, src2.diag.msg }),
+    _ = config.listTargets(io, alloc, env, .{ .config_path = path, .target = name }, &src2) catch |err| switch (err) {
+        error.ConfigSyntax => fatal("{f}:{d}: {s}", .{ term.escaped(path), src2.diag.line, src2.diag.msg }),
         error.OutOfMemory => oom(),
         else => fatal("wrote {s} but it did not re-parse cleanly ({s})", .{ path, @errorName(err) }),
     };
@@ -1797,7 +2281,7 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
         fatal("cannot store current cluster ({s})", .{@errorName(err)});
     if (!common.quiet) {
         done("cluster set to '{s}'", .{name});
-        note("try: kite consume -B TOPIC", .{});
+        note("try: kite consume -B @{s} TOPIC", .{name});
     }
     std.process.exit(0);
 }
@@ -2044,7 +2528,13 @@ fn setCurrentCluster(
     }
     config.writeCurrentCluster(init.io, alloc, init.environ_map, name) catch |err|
         fatal("cannot store current cluster ({s})", .{@errorName(err)});
-    if (!common.quiet) done("cluster set to '{s}'", .{name});
+    if (!common.quiet) {
+        done("cluster set to '{s}'", .{name});
+        if (init.environ_map.get("KITE_TARGET")) |target| {
+            if (target.len > 0 and !std.mem.eql(u8, target, name))
+                note("KITE_TARGET still selects active cluster '@{s}'", .{target});
+        }
+    }
 }
 
 /// Idle bound applied to `kite consume` when stdout is not a terminal and no
@@ -2184,15 +2674,12 @@ fn stripCr(s: []const u8) []const u8 {
 
 /// Read only into the reusable stdin buffer until a complete record is ready.
 /// A partial write must not restart the timer or pin the pending batch arena.
-fn inputReady(io: std.Io, fd: std.posix.fd_t, r: *std.Io.Reader, csv_mode: bool, linger_ms: u64) !bool {
+fn inputReady(stdin: *ProduceStdin, csv_mode: bool, linger_ms: u64) !bool {
+    const r = &stdin.interface;
     if (recordReady(r, csv_mode)) return true;
-    const end = std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(@min(linger_ms, std.math.maxInt(i32))));
+    const end = std.Io.Timestamp.now(stdin.client.io, .awake).addDuration(.fromMilliseconds(@min(linger_ms, std.math.maxInt(i32))));
     while (r.buffered().len < r.buffer.len) {
-        const left = std.Io.Timestamp.now(io, .awake).durationTo(end).nanoseconds;
-        if (left <= 0) return false;
-        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        const ms = std.math.divCeil(i96, left, std.time.ns_per_ms) catch unreachable;
-        if (try std.posix.poll(&fds, @intCast(ms)) == 0) return false;
+        if (!try stdin.waitReady(end)) return false;
         r.fillMore() catch |err| switch (err) {
             error.EndOfStream => {
                 // Terminal EOF is a single event. Finish any unterminated
@@ -2212,15 +2699,19 @@ fn recordReady(r: *std.Io.Reader, csv_mode: bool) bool {
     return if (csv_mode) csv.rowReady(r) else std.mem.indexOfScalar(u8, r.buffered(), '\n') != null;
 }
 
-/// Stdin reader for transactional produce that polls before reading so
-/// SIGINT/SIGTERM wakes up even when a pipe stalls mid-line or mid-CSV row.
-const InterruptibleStdin = struct {
+/// Service broker replies and transactional interrupts even when stdin stalls
+/// mid-line or mid-CSV row.
+const ProduceStdin = struct {
     fd: std.posix.fd_t,
+    client: *client.Client,
+    topic: []const u8,
     interface: std.Io.Reader,
 
-    fn init(fd: std.posix.fd_t, buf: []u8) InterruptibleStdin {
+    fn init(c: *client.Client, topic: []const u8, fd: std.posix.fd_t, buf: []u8) ProduceStdin {
         return .{
             .fd = fd,
+            .client = c,
+            .topic = topic,
             .interface = .{
                 .vtable = &.{ .stream = stream },
                 .buffer = buf,
@@ -2230,17 +2721,33 @@ const InterruptibleStdin = struct {
         };
     }
 
-    fn stream(io_r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
-        const self: *InterruptibleStdin = @fieldParentPtr("interface", io_r);
+    fn waitReady(self: *ProduceStdin, deadline: ?std.Io.Timestamp) error{ReadFailed}!bool {
+        const c = self.client;
         while (true) {
-            if (interrupted.load(.acquire)) return error.ReadFailed;
+            if (c.produce_stop) |stop| if (stop.load(.acquire)) return error.ReadFailed;
+            const waiting = if (c.outstanding_bytes != 0)
+                c.produceDrainReady(self.topic) catch |err| produceFatal(c, err)
+            else
+                false;
+            var timeout: i32 = if (deadline) |end| blk: {
+                const left = std.Io.Timestamp.now(c.io, .awake).durationTo(end).nanoseconds;
+                if (left <= 0) return false;
+                break :blk @intCast(std.math.divCeil(i96, left, std.time.ns_per_ms) catch unreachable);
+            } else std.math.maxInt(i32);
+            // Probe without blocking on incomplete broker frames or idle stdin.
+            if (waiting) timeout = @min(timeout, 5);
+            if (c.produce_stop != null) timeout = @min(timeout, 100);
             var fds = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            const nready = std.posix.poll(&fds, 100) catch {
-                if (interrupted.load(.acquire)) return error.ReadFailed;
-                continue;
-            };
-            if (interrupted.load(.acquire)) return error.ReadFailed;
-            if (nready == 0) continue;
+            const nready = std.posix.poll(&fds, timeout) catch return error.ReadFailed;
+            if (c.produce_stop) |stop| if (stop.load(.acquire)) return error.ReadFailed;
+            if (nready != 0) return true;
+        }
+    }
+
+    fn stream(io_r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *ProduceStdin = @fieldParentPtr("interface", io_r);
+        while (true) {
+            _ = try self.waitReady(null);
             const dest = limit.slice(try w.writableSliceGreedy(1));
             const rc = std.posix.system.read(self.fd, dest.ptr, dest.len);
             switch (std.posix.errno(rc)) {
@@ -2250,10 +2757,7 @@ const InterruptibleStdin = struct {
                     w.advance(n);
                     return n;
                 },
-                .INTR => {
-                    if (interrupted.load(.acquire)) return error.ReadFailed;
-                    continue;
-                },
+                .INTR => continue,
                 else => return error.ReadFailed,
             }
         }

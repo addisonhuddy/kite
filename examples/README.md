@@ -24,6 +24,23 @@ the partition count, restart producers together to pick up the new routing.
   `vhs examples/demo.tape` (needs `kite`, `jq`, and a broker on
   `localhost:9092`).
 
+## Raw JSON values vs. JSON record envelopes
+
+```sh
+# Store the full JSON object as the record value.
+printf '%s\n' '{"id":1,"value":"sale","price":100}' | kite produce --format value events
+
+# Store "sale" as the value with a separate Kafka key and headers.
+printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --json events
+
+# Copy existing records and stop after 5 seconds without a record.
+kite consume --json -B --idle 5s events | kite produce --json events-copy
+```
+
+`--json` expects `value` or `value_b64` in the envelope. It ignores consume metadata
+and warns once per other unknown top-level field, up to 16 distinct fields.
+To keep every field of a raw JSON object as part of the value, use `--format value`.
+
 ## Bounded reads and topic recreation
 
 `kite consume -B -n 10 -t 500ms orders` stops at ten records or after 500 ms
@@ -31,8 +48,8 @@ of inactivity. Leader recovery can take up to 500 ms more in this example.
 If `kite consume --follow orders` reports a recreated topic,
 run `kite consume -B --follow orders` to include its first records.
 
-See the [Common recipes](../README.md#common-recipes) section in the main
-README for the canonical cookbook.
+See [Records and pipelines](https://github.com/addisonhuddy/kite/wiki/Records-and-Pipelines)
+for more recipes.
 
 To inspect a broker that exposes only metadata after the handshake, run
 `kite topic list -b localhost:9092`. Listing requires Metadata v12.

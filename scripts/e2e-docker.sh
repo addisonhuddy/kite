@@ -79,6 +79,22 @@ docker exec "$NAME" /opt/kafka/bin/kafka-topics.sh \
 export BOOTSTRAP_SERVERS=127.0.0.1:9092
 [ -x zig-out/bin/kite ] || zig build
 
+zig-out/bin/kite topic create kite-quickstart
+printf 'older record\n' | zig-out/bin/kite produce kite-quickstart
+mkdir "$TMP/quickstart"
+install -m 755 zig-out/bin/kite "$TMP/quickstart/kite"
+quickstart=$(zig-out/bin/kite --help | awk '
+    /^Quickstart/ { show=1; next }
+    show && /^$/ { exit }
+    show { sub(/^  /, ""); print }
+')
+for run in 1 2; do
+    (cd "$TMP/quickstart" && env -i HOME="$PWD" PATH="$PWD:$PATH" bash -ec "$quickstart") \
+        >"$TMP/quickstart.out" || fail "quickstart run $run"
+    cmp "$TMP/quickstart.out" <(printf 'hello\n') || fail "quickstart run $run did not print hello"
+done
+echo "PASS standalone quickstart prints hello on both runs"
+
 SASL_TOPIC="kite-sasl-$(date +%s)-$RANDOM"
 printf 'before\n' | zig-out/bin/kite produce "$SASL_TOPIC"
 (
@@ -156,6 +172,123 @@ fi
 [ "$got" = "hello" ] || fail "quickstart: expected 'hello' from the README consume line, got '$got'"
 echo "PASS quickstart"
 
+JSON_ENVELOPE="kite-json-envelope-$(date +%s)-$RANDOM"
+JSON_RAW="kite-json-raw-$(date +%s)-$RANDOM"
+zig-out/bin/kite topic create -p 1 "$JSON_ENVELOPE" >/dev/null
+raw='{"id":1,"value":"sale","price":100}'
+printf '%s\n' "$raw" '{"id":2,"value":"refund","price":50}' \
+    | zig-out/bin/kite produce --json "$JSON_ENVELOPE" 2>"$TMP/json-envelope.err"
+for field in id price; do
+    [ "$(grep -Fc "ignoring unknown JSON envelope field \"$field\"; use --format value" "$TMP/json-envelope.err")" -eq 1 ] \
+        || { cat "$TMP/json-envelope.err"; fail "json-envelope: expected one warning for $field"; }
+done
+got=$(zig-out/bin/kite consume -B -n 2 --idle 3s --format value "$JSON_ENVELOPE")
+[ "$got" = $'sale\nrefund' ] || fail "json-envelope: unexpected payloads [$got]"
+printf '%s\n' "$raw" | zig-out/bin/kite produce --format value "$JSON_RAW"
+got=$(zig-out/bin/kite consume -B -n 1 --idle 3s --format value "$JSON_RAW")
+[ "$got" = "$raw" ] || fail "json-raw: expected the whole line, got [$got]"
+echo "PASS JSON envelope warnings and raw JSON values"
+
+JSON_WIDE="kite-json-wide-$(date +%s)-$RANDOM"
+python3 -c '
+import sys
+padding = b"x" * (4 << 20)
+for index in [0, 1, 2, 0, *range(3, 18)]:
+    sys.stdout.buffer.write(b"{\"wide-%02d-" % index + padding + b"\":1,\"value\":\"ok\"}\n")
+' | (ulimit -v 65536; exec timeout 30s zig-out/bin/kite produce --json "$JSON_WIDE") \
+    2>"$TMP/json-wide.err" || { tail -c 2048 "$TMP/json-wide.err"; fail "json-wide: produce under 64 MiB"; }
+grep -Fq '19 record(s) produced' "$TMP/json-wide.err" || fail "json-wide: expected to produce all records"
+awk '
+    /ignoring unknown JSON envelope field/ {
+        warnings++
+        if (length($0) > 200 || $0 !~ /\.\.\."/ || $0 ~ /"wide-1[67]-/) bad = 1
+        if ($0 ~ /"wide-00-/) first++
+    }
+    /further unknown JSON envelope fields will not be reported/ { final++ }
+    END { exit !(warnings == 16 && first == 1 && final == 1 && !bad) }
+' "$TMP/json-wide.err" || fail "json-wide: expected 16 bounded warnings and one suppression notice"
+echo "PASS wide JSON envelope fields across produce batches under 64 MiB"
+
+CREATE_TOPIC="kite-auto-create-$(date +%s)-$RANDOM"
+export CREATE_TOPIC
+prompt="topic '$CREATE_TOPIC-tty' does not exist on the cluster at $BOOTSTRAP_SERVERS. Create it? [y/N]"
+rc=0
+printf 'n\n' | KITE_COLOR=never timeout 15s script -qec \
+    'printf "hello\n" | zig-out/bin/kite produce -q "$CREATE_TOPIC-tty"' /dev/null \
+    >"$TMP/create-declined.out" || rc=$?
+[ "$rc" -eq 1 ] || fail "produce auto-create: declining with -q exited $rc, want 1"
+grep -Fq "$prompt" "$TMP/create-declined.out" || fail "produce auto-create: -q prompt missing topic or endpoint"
+topics=$(zig-out/bin/kite topic list)
+if grep -Fxq "$CREATE_TOPIC-tty" <<<"$topics"; then
+    fail "produce auto-create: declining created the topic"
+fi
+printf 'y\n' | KITE_COLOR=never timeout 15s script -qec \
+    'printf "hello\n" | zig-out/bin/kite produce -q "$CREATE_TOPIC-tty"' /dev/null \
+    >"$TMP/create-accepted.out" || fail "produce auto-create: accepting the prompt failed"
+grep -Fq "$prompt" "$TMP/create-accepted.out" || fail "produce auto-create: missing prompt on acceptance"
+
+export CREATE_CONFIG="$TMP/create.yaml"
+printf 'default: default-cluster\nclusters:\n  default-cluster:\n    bootstrap.servers: %s\n  explicit-cluster:\n    bootstrap.servers: %s\n' \
+    "$BOOTSTRAP_SERVERS" "$BOOTSTRAP_SERVERS" >"$CREATE_CONFIG"
+for target in default-cluster explicit-cluster; do
+    export CREATE_SELECTOR=""
+    if [ "$target" = explicit-cluster ]; then CREATE_SELECTOR="@explicit-cluster"; fi
+    rc=0
+    printf 'n\n' | env -u KITE_TARGET XDG_CONFIG_HOME="$TMP" KITE_COLOR=never timeout 15s script -qec \
+        'printf "hello\n" | zig-out/bin/kite produce --config "$CREATE_CONFIG" ${CREATE_SELECTOR:+"$CREATE_SELECTOR"} "$CREATE_TOPIC-named"' /dev/null \
+        >"$TMP/create-named.out" || rc=$?
+    [ "$rc" -eq 1 ] || fail "produce auto-create: declining on $target exited $rc, want 1"
+    grep -Fq "topic '$CREATE_TOPIC-named' does not exist on cluster '$target' ($BOOTSTRAP_SERVERS). Create it? [y/N]" \
+        "$TMP/create-named.out" || fail "produce auto-create: missing cluster name or endpoint for $target"
+done
+
+CREATE_STDERR="$TMP/create-redirected.err" timeout 15s script -qec \
+    'printf "hello\n" | zig-out/bin/kite produce -q "$CREATE_TOPIC-redirected" 2>"$CREATE_STDERR"' /dev/null \
+    </dev/null >"$TMP/create-redirected.out" || fail "produce auto-create: redirected stderr failed"
+[ ! -s "$TMP/create-redirected.err" ] || fail "produce auto-create: redirected stderr was not quiet"
+for suffix in tty redirected; do
+    got=$(zig-out/bin/kite consume -q -B -n 1 --idle 3s --format value "$CREATE_TOPIC-$suffix")
+    [ "$got" = hello ] || fail "produce auto-create: $suffix did not write the piped record"
+done
+
+zig-out/bin/kite produce -q "$CREATE_TOPIC-empty" </dev/null 2>"$TMP/create-empty.err" \
+    || fail "produce auto-create: empty input failed"
+[ ! -s "$TMP/create-empty.err" ] || fail "produce auto-create: empty input was not quiet"
+rc=0
+printf '%s\n' '{"value":tru}' | zig-out/bin/kite produce -q --json "$CREATE_TOPIC-invalid" 2>"$TMP/create-invalid.err" || rc=$?
+[ "$rc" -eq 1 ] || fail "produce auto-create: malformed JSON exited $rc, want 1"
+grep -Fq 'kite: line 1: invalid JSON' "$TMP/create-invalid.err" || fail "produce auto-create: missing JSON error with -q"
+topics=$(zig-out/bin/kite topic list)
+for suffix in empty invalid; do
+    grep -Fxq "$CREATE_TOPIC-$suffix" <<<"$topics" || fail "produce auto-create: missing topic after $suffix input"
+done
+echo "PASS produce auto-create: terminal prompts, redirected stderr, quiet, empty and malformed input"
+
+rc=0
+printf 'hello\n' | zig-out/bin/kite produce --require-existing "$CREATE_TOPIC-strict-pipe" \
+    2>"$TMP/create-strict-pipe.err" || rc=$?
+[ "$rc" -eq 1 ] || fail "produce require-existing: redirected stderr exited $rc, want 1"
+grep -Fq "topic '$CREATE_TOPIC-strict-pipe' does not exist (--require-existing prevents creation)" \
+    "$TMP/create-strict-pipe.err" || fail "produce require-existing: missing error with redirected stderr"
+rc=0
+printf 'y\n' | KITE_COLOR=never timeout 15s script -qec \
+    'printf "hello\n" | zig-out/bin/kite produce --require-existing "$CREATE_TOPIC-strict-tty"' /dev/null \
+    >"$TMP/create-strict-tty.out" || rc=$?
+[ "$rc" -eq 1 ] || fail "produce require-existing: terminal stderr exited $rc, want 1"
+grep -Fq "topic '$CREATE_TOPIC-strict-tty' does not exist (--require-existing prevents creation)" \
+    "$TMP/create-strict-tty.out" || fail "produce require-existing: missing terminal error"
+if grep -Fq 'Create it?' "$TMP/create-strict-tty.out"; then
+    fail "produce require-existing: prompted with terminal stderr"
+fi
+topics=$(zig-out/bin/kite topic list)
+if grep -Fxq -e "$CREATE_TOPIC-strict-pipe" -e "$CREATE_TOPIC-strict-tty" <<<"$topics"; then
+    fail "produce require-existing: created a missing topic"
+fi
+printf 'strict\n' | zig-out/bin/kite produce -q --require-existing "$CREATE_TOPIC-redirected"
+got=$(zig-out/bin/kite consume -q -B -n 2 --idle 3s --format value "$CREATE_TOPIC-redirected")
+[ "$got" = $'hello\nstrict' ] || fail "produce require-existing: did not write to the existing topic"
+echo "PASS produce require-existing: refuses missing topics and writes to existing topics"
+
 # Invalid UTF-8 in record fields must survive a jq pass and a JSON produce.
 B64_SRC="kite-b64-src-$(date +%s)-$RANDOM"
 B64_DST="kite-b64-dst-$(date +%s)-$RANDOM"
@@ -163,7 +296,11 @@ printf '%s\n' '{"key_b64":"gP9r","value_b64":"AYD+/w==","headers":[{"key":"trace
     | zig-out/bin/kite produce --json "$B64_SRC"
 zig-out/bin/kite consume -B -n 1 --idle 3s --json "$B64_SRC" 2>/dev/null \
     | jq -c . \
-    | zig-out/bin/kite produce --json "$B64_DST"
+    | zig-out/bin/kite produce --json "$B64_DST" 2>"$TMP/json-base64-copy.err"
+if grep -Fq 'ignoring unknown JSON envelope field' "$TMP/json-base64-copy.err"; then
+    cat "$TMP/json-base64-copy.err"
+    fail "json-base64: warnings for consume metadata"
+fi
 source_bytes=$(zig-out/bin/kite consume -B -n 1 --idle 3s --json "$B64_SRC" 2>/dev/null \
     | jq -c '[.key_b64,.headers,.value_b64]')
 destination_bytes=$(zig-out/bin/kite consume -B -n 1 --idle 3s --json "$B64_DST" 2>/dev/null \
@@ -240,6 +377,7 @@ expect_json_produce_error '{"key":"k","key_b64":"aw==","value":"x"}' 'line 1: us
 expect_json_produce_error '{"value":"x","headers":[{"key":"h","value":"x","value_b64":"eA=="}]}' \
     'line 1: use "value" or "value_b64", not both' conflicting-header-fields
 expect_json_produce_error '{"key":"k"}' 'JSON object has no "value" or "value_b64" field' missing-json-value
+expect_json_produce_error '{"id":1,"price":100}' 'use --format value to send the whole line' missing-json-value-hint
 echo "PASS json-base64 input errors"
 
 expect_json_produce_error '{"value":tru}' 'kite: line 1: invalid JSON' invalid-json-literal
@@ -309,23 +447,129 @@ assert {r["partition"] for r in records} == {0}
 print("PASS linger with partial stdin and fixed routing across partition growth")
 PY
 
+python3 - <<'PY'
+import re
+import subprocess
+import time
+import uuid
+
+kite = "zig-out/bin/kite"
+topic = "kite-ack-latency-" + uuid.uuid4().hex
+subprocess.run([kite, "topic", "create", "-p", "1", topic], check=True)
+with subprocess.Popen([kite, "produce", topic], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as stream:
+    stream.stdin.write("first\n")
+    stream.stdin.flush()
+    first = subprocess.check_output([kite, "consume", "-B", "-n", "1", "--idle", "5s", topic], timeout=10)
+    assert first == b"first\n", first
+    time.sleep(3)
+    _, stderr = stream.communicate(timeout=10)
+    assert stream.returncode == 0, stderr
+latency = re.search(r"([0-9.]+)ms avg ack latency", stderr)
+assert latency and float(latency[1]) < 1000, stderr
+print(f"PASS ack latency: {latency[1]}ms with stdin open for 3s after delivery")
+PY
+
 # Stopping bounds: `-n 1` on an empty topic bounds records, not time, so it
-# must still be running after 3s; `-n 1 --idle 500ms` must stop on its own.
+# must outlast the default 5s piped idle timeout; explicit idle still stops it.
 EMPTY_TOPIC="kite-empty-$(date +%s)-$RANDOM"
 docker exec "$NAME" /opt/kafka/bin/kafka-topics.sh \
     --bootstrap-server localhost:9092 --create --topic "$EMPTY_TOPIC" \
     --partitions 1 --replication-factor 1 >/dev/null
 set +e
-timeout 3s zig-out/bin/kite consume -B -n 1 "$EMPTY_TOPIC" >/dev/null 2>&1
+timeout -k 2s 7s zig-out/bin/kite consume -v -B -n 1 "$EMPTY_TOPIC" >/dev/null 2>"$TMP/cap.err"
 rc=$?
 set -e
-[ "$rc" -eq 124 ] || fail "bounds: 'kite consume -n 1' on an empty topic exited $rc within 3s; -n should only bound records"
+[ "$rc" -eq 124 ] || fail "bounds: 'kite consume -n 1' on an empty topic exited $rc before 7s; -n should only bound records"
+grep -Fxq "kite: consuming '$EMPTY_TOPIC'; stop after 1 record; no idle timeout" "$TMP/cap.err" \
+    || fail "bounds: missing cap-only diagnostic: $(<"$TMP/cap.err")"
 set +e
-timeout 10s zig-out/bin/kite consume -B -n 1 --idle 500ms "$EMPTY_TOPIC" >/dev/null 2>&1
+timeout 10s zig-out/bin/kite consume -v -B -n 1 --idle 500ms "$EMPTY_TOPIC" >/dev/null 2>"$TMP/cap-idle.err"
 rc=$?
 set -e
 [ "$rc" -eq 0 ] || fail "bounds: 'kite consume -n 1 --idle 500ms' on an empty topic exited $rc; expected a clean idle stop"
+grep -Fxq "kite: consuming '$EMPTY_TOPIC'; stop after 1 record; idle timeout: 500 ms" "$TMP/cap-idle.err" \
+    || fail "bounds: missing cap-and-idle diagnostic: $(<"$TMP/cap-idle.err")"
 echo "PASS bounds"
+
+STATUS_TOPIC="kite-status-$(date +%s)-$RANDOM"
+zig-out/bin/kite topic create -p 1 -r 1 "$STATUS_TOPIC"
+printf 'one\ntwo\n' | zig-out/bin/kite produce "$STATUS_TOPIC"
+python3 - "$EMPTY_TOPIC" "$STATUS_TOPIC" <<'PY'
+import errno
+import os
+import pty
+import re
+import select
+import subprocess
+import sys
+import termios
+
+empty, topic = sys.argv[1:]
+kite = ["zig-out/bin/kite", "consume"]
+env = dict(os.environ, NO_COLOR="1")
+
+def with_status(args, cols=80, stdout=subprocess.PIPE):
+    master, slave = pty.openpty()
+    termios.tcsetwinsize(slave, (24, cols))
+    try:
+        proc = subprocess.Popen(kite + args, stdout=stdout, stderr=slave, env=env)
+    finally:
+        os.close(slave)
+    return proc, master
+
+def finish(proc, master):
+    try:
+        out, _ = proc.communicate(timeout=12)
+        err = bytearray()
+        try:
+            while chunk := os.read(master, 4096):
+                err.extend(chunk)
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                raise
+        assert proc.returncode == 0, err
+        return out, bytes(err)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+
+read_end, write_end = os.pipe()
+os.close(read_end)
+proc, master = with_status(["-B", "-n", "1", topic], stdout=write_end)
+os.close(write_end)
+_, err = finish(proc, master)
+assert err == b"", err
+
+proc, master = with_status(["-n", "1", empty])
+try:
+    assert select.select([master], [], [], 8)[0], "no waiting status"
+    assert b"waiting for 1 record" in os.read(master, 4096)
+finally:
+    proc.stdout.close()
+_, err = finish(proc, master)
+assert err.endswith(b"\r\x1b[K"), err
+print("PASS consume clears status on closed stdout")
+
+proc, master = with_status(["-B", topic])
+out, err = finish(proc, master)
+assert out == b"one\ntwo\n", out
+frames = re.findall(rb"\r\x1b\[K([^\r\n]+)", err)
+assert any(b"2 msgs  idle 5000 ms" in frame for frame in frames), frames
+assert all(len(frame) < 80 for frame in frames), frames
+assert b"default for non-terminal stdout" not in err, err
+print("PASS consume status fits an 80-column PTY")
+
+group = topic + "-group"
+first = subprocess.check_output(kite + ["-q", "-g", group, "-B", "-n", "1", "--idle", "8s", topic], timeout=12)
+assert first == b"one\n", first
+proc, master = with_status(["-g", group, "-n", "1", "--idle", "8s", topic], cols=120)
+out, err = finish(proc, master)
+assert out == b"two\n" and b"waiting for 1 record" in err, (out, err)
+assert b"new records only" not in err and b"use -B for history" not in err, err
+print("PASS consume group resumes after its committed record without a misleading hint")
+PY
 
 FOLLOW_TOPIC="kite-follow-$(date +%s)-$RANDOM"
 zig-out/bin/kite topic create -p 1 -r 1 "$FOLLOW_TOPIC" >/dev/null
@@ -524,6 +768,72 @@ while (( (remaining = deadline - SECONDS) > 0 )); do
 done
 grep -q '"partitions":5,' <<<"$line" || fail "topic: partitions not 5 after update: [$line]"
 
+diagnostic_config="$TMP/diagnostic config's.yaml"
+diagnostic_config_arg="'$TMP/diagnostic config'\\''s.yaml'"
+diagnostic_bin_dir="$PWD/zig-out/bin"
+printf 'default: e2e\nclusters:\n  e2e:\n    bootstrap.servers: %s\n  e2e-env:\n    bootstrap.servers: %s\n  e2e-other:\n    bootstrap.servers: 127.0.0.1:1\n' "$BOOTSTRAP_SERVERS" "$BOOTSTRAP_SERVERS" >"$diagnostic_config"
+expect_missing_error() {
+    local expected=$1 rc=0
+    shift
+    KITE_COLOR=never "$diagnostic_bin_dir/kite" "$@" >"$TMP/missing.out" 2>"$TMP/missing.err" || rc=$?
+    if [ "$rc" -ne 1 ] || [ -s "$TMP/missing.out" ] || ! cmp -s "$TMP/missing.err" <(printf '%s\n' "$expected"); then
+        cat "$TMP/missing.out" "$TMP/missing.err"
+        fail "missing resource: $* exited $rc; expected exit 1, empty stdout and stderr line: $expected"
+    fi
+}
+replay_list_hint() {
+    local hint
+    hint=$(sed -n 's/^.*; try: //p' "$TMP/missing.err")
+    env -u KITE_TARGET -u KAFKA_PROPERTIES -u BOOTSTRAP_SERVERS \
+        PATH="$diagnostic_bin_dir:$PATH" KITE_COLOR=never bash -c "$hint --verbose" \
+        >"$TMP/replay.out" 2>"$TMP/replay.err" \
+        || { cat "$TMP/replay.err"; fail "missing resource: list hint did not replay: $hint"; }
+    if [ "$#" -gt 0 ]; then
+        grep -Fq "@$1 ($diagnostic_config)" "$TMP/replay.err" || fail "missing resource: list hint did not use cluster '$1': $hint"
+    fi
+    grep -Fxq "$TT" "$TMP/replay.out" || fail "missing resource: list hint did not reach the fixture broker: $hint"
+}
+expect_missing_error "kite: consumer group 'kite-e2e-ghost' not found on cluster 'e2e': GROUP_ID_NOT_FOUND; try: kite group list --all @e2e --config $diagnostic_config_arg" \
+    group describe kite-e2e-ghost @e2e --config "$diagnostic_config"
+KITE_TARGET= expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on cluster 'e2e': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list @e2e --config $diagnostic_config_arg" \
+    consume kite-e2e-missing --config "$diagnostic_config"
+KITE_TARGET=e2e-env expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on cluster 'e2e-env': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list @e2e-env --config $diagnostic_config_arg" \
+    consume kite-e2e-missing --config "$diagnostic_config"
+replay_list_hint e2e-env
+(
+    mkdir "$TMP/env-config"
+    cd "$TMP/env-config"
+    printf 'clusters:\n  e2e-env:\n    bootstrap.servers: 127.0.0.1:1\n' >kite.yaml
+    KAFKA_PROPERTIES="$diagnostic_config" KITE_TARGET=e2e-env BOOTSTRAP_SERVERS=127.0.0.1:1 \
+        expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on cluster 'e2e-env': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list @e2e-env --config $diagnostic_config_arg" \
+        consume kite-e2e-missing
+    replay_list_hint e2e-env
+)
+(
+    mkdir "$TMP/env-bootstrap"
+    cd "$TMP/env-bootstrap"
+    printf 'bootstrap.servers=127.0.0.1:1\n' >kite.properties
+    KAFKA_PROPERTIES= KITE_TARGET= BOOTSTRAP_SERVERS="$BOOTSTRAP_SERVERS" \
+        expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on bootstrap '$BOOTSTRAP_SERVERS': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list --bootstrap $BOOTSTRAP_SERVERS" \
+        consume kite-e2e-missing
+    replay_list_hint
+)
+expect_missing_error "kite: partition 9 not found in topic '$TT' on cluster 'e2e'; valid partitions: 0..4" \
+    consume --partition 9 "$TT" @e2e --config "$diagnostic_config"
+expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on bootstrap '$BOOTSTRAP_SERVERS': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list --bootstrap $BOOTSTRAP_SERVERS" \
+    topic update --partitions 2 kite-e2e-missing --bootstrap "$BOOTSTRAP_SERVERS"
+expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on bootstrap '$BOOTSTRAP_SERVERS' (overriding cluster 'e2e-other'): UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list @e2e-other --config $diagnostic_config_arg --bootstrap $BOOTSTRAP_SERVERS" \
+    consume kite-e2e-missing @e2e-other --config "$diagnostic_config" --bootstrap "$BOOTSTRAP_SERVERS"
+replay_list_hint e2e-other
+expect_missing_error "kite: topic 'kite-e2e-missing' does not exist (--require-existing prevents creation) on cluster 'e2e': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list @e2e --config $diagnostic_config_arg" \
+    produce --require-existing kite-e2e-missing @e2e --config "$diagnostic_config"
+for unsafe_path in "$TMP/"$'new\nline.yaml' "$TMP/"$'bidi\u202e.yaml'; do
+    cp "$diagnostic_config" "$unsafe_path"
+    expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on cluster 'e2e': UNKNOWN_TOPIC_OR_PARTITION" \
+        consume kite-e2e-missing @e2e --config "$unsafe_path"
+done
+echo "PASS missing resource diagnostics"
+
 zig-out/bin/kite topic update -p 5 --set retention.ms=7200000 "$TT" 2>/dev/null \
     || fail "topic: update --set failed"
 docker exec "$NAME" /opt/kafka/bin/kafka-configs.sh \
@@ -558,6 +868,8 @@ rc=$?
 set -e
 [ "$rc" -eq 1 ] && grep -q "topic '$TT' does not exist" <<<"$err" \
     || fail "topic: second delete exited $rc, want 1 'does not exist' ($err)"
+grep -Eq 'UNKNOWN_TOPIC_(OR_PARTITION|ID); try: kite topic list' <<<"$err" \
+    || fail "topic: missing Kafka code or list hint after second delete ($err)"
 zig-out/bin/kite topic delete -y --if-exists "$TT" 2>/dev/null \
     || fail "topic: delete --if-exists did not exit 0"
 
