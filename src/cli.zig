@@ -370,7 +370,12 @@ pub const produce_help =
     "  kite produce --csv --key user_id events < examples/data/events.csv\n" ++
     "  kite produce @prod events < examples/data/lines.txt\n" ++
     "  kite produce --txn import-1 events < examples/data/lines.txt\n" ++
-    "  kite consume --json src | kite produce --json dst\n" ++
+    "\n" ++
+    "  Copy existing records and stop after 5s without a record:\n" ++
+    "  kite consume -B --idle 5s --json src | kite produce --json dst\n" ++
+    "\n" ++
+    "  Forward only new records continuously:\n" ++
+    "  kite consume --follow --json src | kite produce --json dst\n" ++
     "\n" ++
     config_help;
 
