@@ -128,7 +128,7 @@ _kite() {
                     _arguments -s $shared \
                         '(-p --partitions)'{-p,--partitions}'[partition count]:partitions:' \
                         '(-r --replication-factor)'{-r,--replication-factor}'[replication factor]:factor:' \
-                        '(-s --set)'{-s,--set}'[set a topic config]:KEY=VALUE:' \
+                        '*'{-s,--set}'[set a topic config]:KEY=VALUE:' \
                         '--if-not-exists[not an error when the topic exists]' \
                         '1:action:' '2:topic:'
                     ;;
@@ -141,8 +141,8 @@ _kite() {
                 update)
                     _arguments -s $shared \
                         '(-p --partitions)'{-p,--partitions}'[grow partition count]:partitions:' \
-                        '(-s --set)'{-s,--set}'[set a topic config]:KEY=VALUE:' \
-                        '--unset[remove a topic config]:config:' \
+                        '*'{-s,--set}'[set a topic config]:KEY=VALUE:' \
+                        '*--unset[remove a topic config]:config:' \
                         '1:action:' '2:topic:'
                     ;;
             esac

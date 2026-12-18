@@ -252,6 +252,10 @@ EOF
     zsh_cases=(
         'kite group --json @lo|@local-a @local-b'
         'kite group --json d|describe'
+        'kite topic create example --set cleanup.policy=compact --se|--set'
+        'kite topic update example --set cleanup.policy=compact -s|-s'
+        'kite topic update example -s cleanup.policy=compact --se|--set'
+        'kite topic update example --unset cleanup.policy --uns|--unset'
         "${equals_format_cases[@]}"
     )
     zsh_lines=("${lines[@]}")
