@@ -156,6 +156,43 @@ fi
 [ "$got" = "hello" ] || fail "quickstart: expected 'hello' from the README consume line, got '$got'"
 echo "PASS quickstart"
 
+JSON_ENVELOPE="kite-json-envelope-$(date +%s)-$RANDOM"
+JSON_RAW="kite-json-raw-$(date +%s)-$RANDOM"
+zig-out/bin/kite topic create -p 1 "$JSON_ENVELOPE" >/dev/null
+raw='{"id":1,"value":"sale","price":100}'
+printf '%s\n' "$raw" '{"id":2,"value":"refund","price":50}' \
+    | zig-out/bin/kite produce --json "$JSON_ENVELOPE" 2>"$TMP/json-envelope.err"
+for field in id price; do
+    [ "$(grep -Fc "ignoring unknown JSON envelope field \"$field\"; use --format value" "$TMP/json-envelope.err")" -eq 1 ] \
+        || { cat "$TMP/json-envelope.err"; fail "json-envelope: expected one warning for $field"; }
+done
+got=$(zig-out/bin/kite consume -B -n 2 --idle 3s --format value "$JSON_ENVELOPE")
+[ "$got" = $'sale\nrefund' ] || fail "json-envelope: unexpected payloads [$got]"
+printf '%s\n' "$raw" | zig-out/bin/kite produce --format value "$JSON_RAW"
+got=$(zig-out/bin/kite consume -B -n 1 --idle 3s --format value "$JSON_RAW")
+[ "$got" = "$raw" ] || fail "json-raw: expected the whole line, got [$got]"
+echo "PASS JSON envelope warnings and raw JSON values"
+
+JSON_WIDE="kite-json-wide-$(date +%s)-$RANDOM"
+python3 -c '
+import sys
+padding = b"x" * (4 << 20)
+for index in [0, 1, 2, 0, *range(3, 18)]:
+    sys.stdout.buffer.write(b"{\"wide-%02d-" % index + padding + b"\":1,\"value\":\"ok\"}\n")
+' | (ulimit -v 65536; exec timeout 30s zig-out/bin/kite produce --json "$JSON_WIDE") \
+    2>"$TMP/json-wide.err" || { tail -c 2048 "$TMP/json-wide.err"; fail "json-wide: produce under 64 MiB"; }
+grep -Fq '19 record(s) produced' "$TMP/json-wide.err" || fail "json-wide: expected to produce all records"
+awk '
+    /ignoring unknown JSON envelope field/ {
+        warnings++
+        if (length($0) > 200 || $0 !~ /\.\.\."/ || $0 ~ /"wide-1[67]-/) bad = 1
+        if ($0 ~ /"wide-00-/) first++
+    }
+    /further unknown JSON envelope fields will not be reported/ { final++ }
+    END { exit !(warnings == 16 && first == 1 && final == 1 && !bad) }
+' "$TMP/json-wide.err" || fail "json-wide: expected 16 bounded warnings and one suppression notice"
+echo "PASS wide JSON envelope fields across produce batches under 64 MiB"
+
 CREATE_TOPIC="kite-auto-create-$(date +%s)-$RANDOM"
 export CREATE_TOPIC
 prompt="topic '$CREATE_TOPIC-tty' does not exist on the cluster at $BOOTSTRAP_SERVERS. Create it? [y/N]"
@@ -243,7 +280,11 @@ printf '%s\n' '{"key_b64":"gP9r","value_b64":"AYD+/w==","headers":[{"key":"trace
     | zig-out/bin/kite produce --json "$B64_SRC"
 zig-out/bin/kite consume -B -n 1 --idle 3s --json "$B64_SRC" 2>/dev/null \
     | jq -c . \
-    | zig-out/bin/kite produce --json "$B64_DST"
+    | zig-out/bin/kite produce --json "$B64_DST" 2>"$TMP/json-base64-copy.err"
+if grep -Fq 'ignoring unknown JSON envelope field' "$TMP/json-base64-copy.err"; then
+    cat "$TMP/json-base64-copy.err"
+    fail "json-base64: warnings for consume metadata"
+fi
 source_bytes=$(zig-out/bin/kite consume -B -n 1 --idle 3s --json "$B64_SRC" 2>/dev/null \
     | jq -c '[.key_b64,.headers,.value_b64]')
 destination_bytes=$(zig-out/bin/kite consume -B -n 1 --idle 3s --json "$B64_DST" 2>/dev/null \
@@ -320,6 +361,7 @@ expect_json_produce_error '{"key":"k","key_b64":"aw==","value":"x"}' 'line 1: us
 expect_json_produce_error '{"value":"x","headers":[{"key":"h","value":"x","value_b64":"eA=="}]}' \
     'line 1: use "value" or "value_b64", not both' conflicting-header-fields
 expect_json_produce_error '{"key":"k"}' 'JSON object has no "value" or "value_b64" field' missing-json-value
+expect_json_produce_error '{"id":1,"price":100}' 'use --format value to send the whole line' missing-json-value-hint
 echo "PASS json-base64 input errors"
 
 expect_json_produce_error '{"value":tru}' 'kite: line 1: invalid JSON' invalid-json-literal

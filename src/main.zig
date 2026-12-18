@@ -272,6 +272,7 @@ pub fn main(init: std.process.Init) !void {
     var total: u64 = 0;
     var input_lineno: u64 = 0;
     var input_error: ?[]const u8 = null;
+    var json_field_warnings: JsonFieldWarnings = .{};
     const input_location = if (csv_mode) "csv row" else "line";
     var pending_bytes: usize = 0;
     const pending_budget = 8 << 20;
@@ -334,7 +335,7 @@ pub fn main(init: std.process.Init) !void {
             input_lineno += 1;
             if (json_mode) {
                 if (std.mem.trim(u8, owned, " \t\r").len == 0) continue;
-                break :blk jsonRecord(batch_alloc, owned, static_headers);
+                break :blk jsonRecord(batch_alloc, owned, static_headers, &json_field_warnings);
             }
             if (value_mode)
                 break :blk .{ .record = .{ .value = owned, .headers = static_headers } };
@@ -348,6 +349,7 @@ pub fn main(init: std.process.Init) !void {
                 break :read_loop;
             },
         };
+        json_field_warnings.report(&stats);
         t_read += timer.lap();
         total += 1;
         const size = recordSize(rec);
@@ -488,12 +490,65 @@ const RecordParseResult = union(enum) {
 
 const JsonRecordField = enum { key, key_b64, value, value_b64, headers, topic, partition, offset, timestamp };
 
+const JsonFieldWarnings = struct {
+    const limit = 16;
+    const Entry = struct {
+        fingerprint: u64,
+        preview: [96]u8 = undefined,
+        preview_len: usize = 0,
+        truncated: bool = false,
+
+        fn init(fingerprint: u64, name: []const u8) Entry {
+            var entry: Entry = .{ .fingerprint = fingerprint };
+            var writer = std.Io.Writer.fixed(&entry.preview);
+            for (name) |byte| {
+                std.zig.stringEscape(&.{byte}, &writer) catch {
+                    entry.truncated = true;
+                    break;
+                };
+                entry.preview_len = writer.buffered().len;
+            }
+            return entry;
+        }
+
+        fn text(entry: *const Entry) []const u8 {
+            return entry.preview[0..entry.preview_len];
+        }
+    };
+
+    entries: [limit]Entry = undefined,
+    len: usize = 0,
+    reported: usize = 0,
+
+    fn add(warnings: *JsonFieldWarnings, name: []const u8) void {
+        if (warnings.len == limit) return;
+        const fingerprint = std.hash.Wyhash.hash(0, name);
+        for (warnings.entries[0..warnings.len]) |*seen| {
+            if (fingerprint == seen.fingerprint) return;
+        }
+        warnings.entries[warnings.len] = .init(fingerprint, name);
+        warnings.len += 1;
+    }
+
+    fn report(warnings: *JsonFieldWarnings, stats: *stats_mod.Stats) void {
+        if (warnings.reported == warnings.len) return;
+        stats.clearLine();
+        for (warnings.entries[warnings.reported..warnings.len]) |*entry| {
+            note("warning: ignoring unknown JSON envelope field \"{s}{s}\"; use --format value to send the whole line", .{ entry.text(), if (entry.truncated) "..." else "" });
+        }
+        warnings.reported = warnings.len;
+        if (warnings.reported == limit)
+            note("warning: further unknown JSON envelope fields will not be reported", .{});
+    }
+};
+
 /// Parse a `--json` input line. A non-string value is forwarded verbatim so
 /// JSON objects can be sent directly; headers may be an object or an array.
 fn jsonRecord(
     alloc: std.mem.Allocator,
     line: []const u8,
     static_headers: []const protocol.Header,
+    warnings: ?*JsonFieldWarnings,
 ) RecordParseResult {
     var sc = json.Scanner{ .src = line, .alloc = alloc };
     var key: ?[]const u8 = null;
@@ -507,7 +562,10 @@ fn jsonRecord(
     if (!is_obj) return .{ .invalid = "expected a JSON object (" ++ shape ++ ")" };
     var first = true;
     while (sc.nextMember(first) catch |err| return jsonScanError(err)) |m| : (first = false) {
-        const field = std.meta.stringToEnum(JsonRecordField, m.key) orelse continue;
+        const field = std.meta.stringToEnum(JsonRecordField, m.key) orelse {
+            if (warnings) |w| w.add(m.key);
+            continue;
+        };
         if (seen.contains(field)) return .{ .invalid = switch (field) {
             inline else => |f| "duplicate \"" ++ @tagName(f) ++ "\" field",
         } };
@@ -608,7 +666,7 @@ fn jsonRecord(
     }
     if (!sc.atEnd()) return jsonScanError(error.Malformed);
     if (!seen.contains(.value) and !seen.contains(.value_b64))
-        return .{ .invalid = "JSON object has no \"value\" or \"value_b64\" field" };
+        return .{ .invalid = "JSON object has no \"value\" or \"value_b64\" field; use --format value to send the whole line" };
     return .{ .record = .{
         .key = key,
         .value = value,
@@ -627,12 +685,12 @@ test "JSON produce distinguishes tombstones from empty values" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const tombstone = jsonRecord(alloc, "{\"key\":\"k\",\"value\":null}", &.{}).record;
+    const tombstone = jsonRecord(alloc, "{\"key\":\"k\",\"value\":null}", &.{}, null).record;
     try std.testing.expectEqualStrings("k", tombstone.key.?);
     try std.testing.expect(tombstone.value == null);
-    try std.testing.expect(jsonRecord(alloc, "{\"value_b64\":null}", &.{}).record.value == null);
-    try std.testing.expectEqualStrings("", jsonRecord(alloc, "{\"value\":\"\"}", &.{}).record.value.?);
-    try std.testing.expectEqualStrings("", jsonRecord(alloc, "{\"value_b64\":\"\"}", &.{}).record.value.?);
+    try std.testing.expect(jsonRecord(alloc, "{\"value_b64\":null}", &.{}, null).record.value == null);
+    try std.testing.expectEqualStrings("", jsonRecord(alloc, "{\"value\":\"\"}", &.{}, null).record.value.?);
+    try std.testing.expectEqualStrings("", jsonRecord(alloc, "{\"value_b64\":\"\"}", &.{}, null).record.value.?);
 }
 
 test "JSON produce distinguishes null and empty Base64 keys and header values" {
@@ -640,12 +698,12 @@ test "JSON produce distinguishes null and empty Base64 keys and header values" {
     defer arena.deinit();
     const rec = jsonRecord(arena.allocator(),
         \\{"key_b64":null,"value":"x","headers":[{"key":"null","value_b64":null},{"key":"empty","value_b64":""}]}
-    , &.{}).record;
+    , &.{}, null).record;
     try std.testing.expect(rec.key == null);
     try std.testing.expectEqual(@as(usize, 2), rec.headers.len);
     try std.testing.expect(rec.headers[0].value == null);
     try std.testing.expectEqualStrings("", rec.headers[1].value.?);
-    try std.testing.expectEqualStrings("", jsonRecord(arena.allocator(), "{\"key_b64\":\"\",\"value\":\"x\"}", &.{}).record.key.?);
+    try std.testing.expectEqualStrings("", jsonRecord(arena.allocator(), "{\"key_b64\":\"\",\"value\":\"x\"}", &.{}, null).record.key.?);
 }
 
 fn jsonScanError(err: json.Error) RecordParseResult {
@@ -665,11 +723,11 @@ fn jsonHeaderValue(v: json.Value) error{InvalidHeaderValue}!?[]const u8 {
 
 test "JSON record parsing returns a diagnostic without exiting" {
     const alloc = std.testing.allocator;
-    const valid = jsonRecord(alloc, "{\"value\":42}", &.{});
+    const valid = jsonRecord(alloc, "{\"value\":42}", &.{}, null);
     try std.testing.expectEqualStrings("42", valid.record.value.?);
-    const invalid = jsonRecord(alloc, "{\"value\":tru}", &.{});
+    const invalid = jsonRecord(alloc, "{\"value\":tru}", &.{}, null);
     try std.testing.expect(std.mem.startsWith(u8, invalid.invalid, "invalid JSON"));
-    const invalid_header = jsonRecord(alloc, "{\"value\":42,\"headers\":{\"x\":false}}", &.{});
+    const invalid_header = jsonRecord(alloc, "{\"value\":42,\"headers\":{\"x\":false}}", &.{}, null);
     try std.testing.expectEqualStrings("header values must be strings or null", invalid_header.invalid);
 }
 
@@ -677,12 +735,12 @@ test "JSON header entries decode binary key names and reject invalid definitions
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const valid = jsonRecord(alloc, "{\"value\":\"x\",\"headers\":[{\"key_b64\":\"/w==\",\"value\":\"v\"}]}", &.{});
+    const valid = jsonRecord(alloc, "{\"value\":\"x\",\"headers\":[{\"key_b64\":\"/w==\",\"value\":\"v\"}]}", &.{}, null);
     try std.testing.expectEqualStrings("\xff", valid.record.headers[0].key);
     try std.testing.expectEqualStrings("v", valid.record.headers[0].value.?);
-    const invalid_base64 = jsonRecord(alloc, "{\"value\":\"x\",\"headers\":[{\"key_b64\":\"!!!!\"}]}", &.{});
+    const invalid_base64 = jsonRecord(alloc, "{\"value\":\"x\",\"headers\":[{\"key_b64\":\"!!!!\"}]}", &.{}, null);
     try std.testing.expectEqualStrings("header \"key_b64\" is not valid base64", invalid_base64.invalid);
-    const conflicting = jsonRecord(alloc, "{\"value\":\"x\",\"headers\":[{\"key_b64\":\"/w==\",\"key\":\"h\"}]}", &.{});
+    const conflicting = jsonRecord(alloc, "{\"value\":\"x\",\"headers\":[{\"key_b64\":\"/w==\",\"key\":\"h\"}]}", &.{}, null);
     try std.testing.expectEqualStrings("use \"key\" or \"key_b64\", not both, in a header entry", conflicting.invalid);
 }
 
@@ -705,12 +763,53 @@ test "JSON records reject duplicate envelope fields but preserve repeated Kafka 
         .{ .line = "{\"value\":0,\"headers\":[{\"key\":\"h\",\"value_b64\":\"eA==\",\"value_b64\":\"eQ==\"}]}", .message = "duplicate \"value_b64\" field in header entry" },
     };
     for (probes) |probe| {
-        const result = jsonRecord(alloc, probe.line, &.{});
+        const result = jsonRecord(alloc, probe.line, &.{}, null);
         try std.testing.expectEqualStrings(probe.message, result.invalid);
     }
-    const valid = jsonRecord(alloc, "{\"unknown\":1,\"unknown\":2,\"value\":{\"x\":1,\"x\":2},\"headers\":[{\"key\":\"h\"},{\"key\":\"h\"}]}", &.{});
+    const valid = jsonRecord(alloc, "{\"unknown\":1,\"unknown\":2,\"value\":{\"x\":1,\"x\":2},\"headers\":[{\"key\":\"h\"},{\"key\":\"h\"}]}", &.{}, null);
     try std.testing.expectEqualStrings("{\"x\":1,\"x\":2}", valid.record.value.?);
     try std.testing.expectEqual(@as(usize, 2), valid.record.headers.len);
+}
+
+test "JSON produce identifies unknown top-level fields but not consume metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var unknown: JsonFieldWarnings = .{};
+    const result = jsonRecord(arena.allocator(),
+        \\{"topic":"events","partition":0,"offset":5,"timestamp":123,"key":"k","headers":{"source":"app"},"id":1,"value":{"price":100},"price":100}
+    , &.{}, &unknown);
+    try std.testing.expectEqualStrings("{\"price\":100}", result.record.value.?);
+    try std.testing.expectEqual(@as(usize, 2), unknown.len);
+    try std.testing.expectEqualStrings("id", unknown.entries[0].text());
+    try std.testing.expectEqualStrings("price", unknown.entries[1].text());
+}
+
+test "JSON produce caps distinct unknown envelope fields across records" {
+    var warnings: JsonFieldWarnings = .{};
+    var lines: [JsonFieldWarnings.limit + 2][64]u8 = undefined;
+    for (&lines, 0..) |*buf, i| {
+        const line = try std.fmt.bufPrint(buf, "{{\"id\":1,\"field{d}\":2,\"value\":3}}", .{i});
+        const result = jsonRecord(std.testing.failing_allocator, line, &.{}, &warnings);
+        try std.testing.expectEqualStrings("3", result.record.value.?);
+        try std.testing.expectEqual(@min(i + 2, JsonFieldWarnings.limit), warnings.len);
+    }
+    try std.testing.expectEqualStrings("id", warnings.entries[0].text());
+    try std.testing.expectEqualStrings("field14", warnings.entries[warnings.len - 1].text());
+}
+
+test "JSON produce caps escaped field previews without splitting escape sequences" {
+    var warnings: JsonFieldWarnings = .{};
+    const prefix = "a" ** 94;
+    warnings.add(prefix ++ "\x1b" ++ "different tails");
+    warnings.add(prefix ++ "\x1b" ++ "are not duplicates");
+    try std.testing.expectEqual(@as(usize, 2), warnings.len);
+    try std.testing.expectEqualStrings(prefix, warnings.entries[0].text());
+    try std.testing.expect(warnings.entries[0].truncated);
+}
+
+test "JSON produce missing value suggests raw value format" {
+    const result = jsonRecord(std.testing.allocator, "{\"id\":1}", &.{}, null);
+    try std.testing.expect(std.mem.indexOf(u8, result.invalid, "--format value") != null);
 }
 
 fn note(comptime fmt: []const u8, args: anytype) void {

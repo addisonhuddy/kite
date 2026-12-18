@@ -52,7 +52,9 @@ kite produce [OPTIONS] [@CLUSTER] TOPIC   one stdin line = one record
   value                         plain value
   key<TAB>value                 keyed record
   key<TAB>name: v<TAB>value     with headers
---json                          JSON records; non-string value sent verbatim; key_b64/value_b64 and array-header value_b64 decode padded standard base64
+--format value                  Use the whole input line as the record value (including raw JSON; tabs are literal)
+--json                          JSON envelopes with required value or value_b64 and optional key and headers; non-string value sent verbatim; key_b64/value_b64 and array-header value_b64 decode padded standard base64
+JSON envelopes ignore consume metadata (topic, partition, offset, timestamp) and warn once per other unknown top-level field, up to 16 distinct fields. Use --format value for raw JSON objects, even if they have a field called value.
 --csv [--key COL]               RFC 4180 CSV rows -> JSON object values, unique header names, optional UTF-8 BOM and key column
 --require-existing              fail if the topic is missing; never prompt or create it
 -H 'name: value'                header on every record (repeatable)
@@ -109,6 +111,8 @@ Configure them separately: kite uses `BOOTSTRAP_SERVERS`; wing uses `SCHEMA_REGI
 ## Examples
 
 printf 'hello\n' | kite produce -b localhost:9092 events
+printf '%s\n' '{"id":1,"value":"sale","price":100}' | kite produce --format value events
+printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --json events
 kite consume -B -n 100 --idle 3s events
 kite consume -B --json events | jq -c .value
 

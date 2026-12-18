@@ -397,8 +397,10 @@ pub const produce_help =
     "\n" ++
     "Input format:\n" ++
     "  auto/tsv              value | key<TAB>value | key<TAB>h: v<TAB>value\n" ++
-    "  value                 The whole line is the value; TAB is not special.\n" ++
-    "  json                  JSON record per line; *_b64 fields decode standard\n" ++
+    "  value                 The whole line is the value, including raw JSON.\n" ++
+    "                        TAB is not special.\n" ++
+    "  json                  Envelope with value (or value_b64), optional key\n" ++
+    "                        and headers. *_b64 fields decode standard\n" ++
     "                        padded base64 (including array header values).\n" ++
     "\n" ++
     "Examples:\n" ++
@@ -408,6 +410,9 @@ pub const produce_help =
     "  kite produce --csv --key user_id events < examples/data/events.csv\n" ++
     "  kite produce @prod events < examples/data/lines.txt\n" ++
     "  kite produce --txn import-1 events < examples/data/lines.txt\n" ++
+    "  printf '%s\\n' '{\"id\":1,\"value\":\"sale\"}' | kite produce --format value events\n" ++
+    "  printf '%s\\n' '{\"key\":\"1\",\"value\":\"sale\",\"headers\":{\"src\":\"app\"}}' |\n" ++
+    "    kite produce --json events\n" ++
     "\n" ++
     "  Copy existing records and stop after 5s without a record:\n" ++
     "  kite consume -B --idle 5s --json src | kite produce --json dst\n" ++
