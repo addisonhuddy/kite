@@ -340,6 +340,44 @@ run_case cluster-list-after-set 0 nonempty empty cluster list -q
 printf 'dev\nprod *\n' | cmp -s - "$TMP/cluster-list-after-set.out" || {
     echo "FAIL cluster-list-after-set: unexpected stdout"; cat "$TMP/cluster-list-after-set.out"; exit 1;
 }
+# Exercise both list layouts with stderr attached to a terminal.
+(cd "$TMP/work" && HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg" python3 - "$BIN" <<'PY'
+import errno
+import os
+import pty
+import subprocess
+import sys
+
+for setting, value in [("NO_COLOR", "1"), ("KITE_COLOR", "never")]:
+    env = os.environ.copy()
+    env.pop("NO_COLOR", None)
+    env.pop("KITE_COLOR", None)
+    env[setting] = value
+    for stdout_tty in (True, False):
+        master, slave = pty.openpty()
+        try:
+            result = subprocess.run(
+                [sys.argv[1], "cluster", "list"], env=env, check=True, timeout=10,
+                stdout=slave if stdout_tty else subprocess.PIPE, stderr=slave,
+            )
+        finally:
+            os.close(slave)
+        output = result.stdout or b""
+        try:
+            while chunk := os.read(master, 4096):
+                output += chunk
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                raise
+        finally:
+            os.close(master)
+        layout = "TTY stdout" if stdout_tty else "piped stdout"
+        selected = b"* prod" if stdout_tty else b"prod *"
+        if b"\x1b" in output or b"kite: clusters from ./kite.yaml" not in output or selected not in output:
+            sys.exit(f"FAIL cluster-list {setting}={value} ({layout}): {output!r}")
+        print(f"PASS cluster-list {setting}={value} ({layout})")
+PY
+)
 # Non-TTY stdin: bare `kite cluster` falls back to the list.
 run_case cluster-fallback 0 nonempty empty cluster -q
 printf 'dev\nprod *\n' | cmp -s - "$TMP/cluster-fallback.out" || {
