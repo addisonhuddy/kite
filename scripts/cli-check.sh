@@ -71,6 +71,22 @@ for page in "$TMP/root-help.out" "$TMP/produce-help.out"; do
         echo "FAIL help must show a self-contained produce example"; exit 1
     fi
 done
+grep -Fq 'Quickstart (sh/bash/zsh;' "$TMP/root-help.out" &&
+    grep -Fxq '  set topic (mktemp -u kite-quickstart-XXXXXXXX) &&' "$TMP/root-help.out" || {
+    echo "FAIL quickstart must identify the shell and show the fish replacement"; exit 1
+}
+if command -v fish >/dev/null; then
+    awk '
+        /^Quickstart/ { show=1; next }
+        show && /^$/ { show=0 }
+        /^Fish:/ { getline; fish=$0 }
+        show { line[++n]=$0 }
+        END { for (i=1; i<=n; i++) print (line[i] ~ /^  topic=/ ? fish : line[i]) }
+    ' "$TMP/root-help.out" | fish --no-config -n || {
+        echo "FAIL fish quickstart syntax"; exit 1
+    }
+    echo "PASS fish quickstart syntax"
+fi
 run_case cluster-help 0 nonempty empty cluster --help
 run_case topic-help 0 nonempty empty topic --help
 run_case group-help 0 nonempty empty group --help

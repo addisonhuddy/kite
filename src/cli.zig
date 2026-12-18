@@ -301,12 +301,15 @@ const config_help =
 pub const overview_help =
     "kite - Ultra-lightweight Kafka CLI: produce, consume, and manage topics\n" ++
     "\n" ++
-    "Quickstart (replace localhost:9092 with your broker):\n" ++
+    "Quickstart (sh/bash/zsh; replace localhost:9092 with your broker):\n" ++
     "  export BOOTSTRAP_SERVERS=localhost:9092\n" ++
     "  topic=$(mktemp -u kite-quickstart-XXXXXXXX) &&\n" ++
     "    kite topic create \"$topic\" &&\n" ++
     "    printf 'hello\\n' | kite produce \"$topic\" &&\n" ++
     "    kite consume -B -n 1 --idle 3s \"$topic\"\n" ++
+    "\n" ++
+    "Fish: replace the topic= line with:\n" ++
+    "  set topic (mktemp -u kite-quickstart-XXXXXXXX) &&\n" ++
     "\n" ++
     "Usage:\n" ++
     "  kite produce [OPTIONS] [@CLUSTER] TOPIC   Write stdin records to TOPIC.\n" ++

@@ -50,6 +50,8 @@ Use a reachable Kafka 4.0+ broker where you can create, read, and write topics.
 If you don't have a broker, [run a local one with Docker](https://github.com/addisonhuddy/kite/wiki/Local-Kafka-and-Troubleshooting#run-a-local-broker).
 Replace `localhost:9092` with your broker's address if needed.
 
+For sh, bash, or zsh:
+
 ```sh
 export BOOTSTRAP_SERVERS=localhost:9092
 topic=$(mktemp -u kite-quickstart-XXXXXXXX) &&
@@ -58,10 +60,15 @@ topic=$(mktemp -u kite-quickstart-XXXXXXXX) &&
   kite consume -B -n 1 --idle 3s "$topic"
 ```
 
+In fish, replace the `topic=` line with:
+
+```fish
+set topic (mktemp -u kite-quickstart-XXXXXXXX) &&
+```
+
 Each run creates a fresh topic. The last command prints `hello` to stdout.
 Diagnostics and summaries go to stderr. `-B` reads existing records;
-`-n 1` caps the record count and
-`--idle 3s` stops the read if no record arrives.
+`-n 1` caps the record count and `--idle 3s` stops the read if no record arrives.
 
 ![Demo: create a topic, produce, consume, list, and delete](examples/demo.gif)
 
