@@ -815,16 +815,20 @@ fn confirm(io: std.Io, comptime fmt: []const u8, args: anytype) ?bool {
 }
 
 /// True when a missing topic should be created: automatically when stderr
-/// is not a terminal (scripts, pipes) or /dev/tty cannot be opened, else
+/// is not a terminal or /dev/tty cannot be opened, else
 /// only when the user confirms at the /dev/tty prompt.
-fn shouldCreateTopic(io: std.Io, topic: []const u8) bool {
-    return confirm(io, "topic '{s}' does not exist. Create it? [y/N] ", .{topic}) orelse true;
+fn shouldCreateTopic(cli: *client.Client, topic: []const u8) bool {
+    const bootstrap = config.valueString(cli.cfg, cli.alloc, .bootstrap_servers) catch oom();
+    defer cli.alloc.free(bootstrap);
+    return confirm(cli.io, "topic '{s}' does not exist on the cluster at {s}. Create it? [y/N] ", .{
+        topic, bootstrap,
+    }) orelse true;
 }
 
 /// Create the missing topic, then poll metadata until the brokers agree on
 /// its partition->leader table (a fresh topic reports no leader briefly).
 fn createAndResolve(cli: *client.Client, topic: []const u8, access: []const u8, quiet: bool) void {
-    if (!shouldCreateTopic(cli.io, topic))
+    if (!shouldCreateTopic(cli, topic))
         fatal("topic '{s}' does not exist and was not created (answer y to create it, or create it with your admin tooling)", .{topic});
     // TopicAlreadyExists counts as success: someone else won the race.
     _ = cli.createTopic(topic, .{}) catch |err| switch (err) {
@@ -869,7 +873,7 @@ fn waitForTopic(cli: *client.Client, topic: []const u8, access: []const u8, quie
 
 /// Bootstrap and fetch topic metadata, exiting with a mode-aware message.
 /// When `create_missing` (produce only) a missing topic is created on the
-/// spot — after confirmation on a terminal, silently otherwise; consume
+/// spot — after confirmation when a terminal is available; consume
 /// treats it as a plain error.
 fn connectAndResolve(cli: *client.Client, topic: []const u8, access: []const u8, quiet: bool, create_missing: bool) void {
     cli.bootstrap() catch fatalErr(cli, "could not reach any bootstrap server");

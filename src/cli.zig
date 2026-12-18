@@ -335,6 +335,12 @@ pub const produce_help =
     "Usage:\n" ++
     "  kite produce [OPTIONS] [@CLUSTER] TOPIC   ('p' works too)\n" ++
     "\n" ++
+    "Missing topics:\n" ++
+    "  If stderr is a terminal and /dev/tty is available, kite prompts there\n" ++
+    "  before creating a missing topic, even with piped stdin or -q. Otherwise\n" ++
+    "  (including redirected stderr), kite creates the topic without prompting.\n" ++
+    "  Creation happens before stdin is read, even if input is empty or invalid.\n" ++
+    "\n" ++
     "Options:\n" ++
     "  -b, --bootstrap HOSTS\n" ++
     "                        Comma-separated host:port brokers.\n" ++

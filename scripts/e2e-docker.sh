@@ -156,6 +156,46 @@ fi
 [ "$got" = "hello" ] || fail "quickstart: expected 'hello' from the README consume line, got '$got'"
 echo "PASS quickstart"
 
+CREATE_TOPIC="kite-auto-create-$(date +%s)-$RANDOM"
+export CREATE_TOPIC
+prompt="topic '$CREATE_TOPIC-tty' does not exist on the cluster at $BOOTSTRAP_SERVERS. Create it? [y/N]"
+rc=0
+printf 'n\n' | KITE_COLOR=never timeout 15s script -qec \
+    'printf "hello\n" | zig-out/bin/kite produce -q "$CREATE_TOPIC-tty"' /dev/null \
+    >"$TMP/create-declined.out" || rc=$?
+[ "$rc" -eq 1 ] || fail "produce auto-create: declining with -q exited $rc, want 1"
+grep -Fq "$prompt" "$TMP/create-declined.out" || fail "produce auto-create: -q prompt missing topic or endpoint"
+topics=$(zig-out/bin/kite topic list)
+if grep -Fxq "$CREATE_TOPIC-tty" <<<"$topics"; then
+    fail "produce auto-create: declining created the topic"
+fi
+printf 'y\n' | KITE_COLOR=never timeout 15s script -qec \
+    'printf "hello\n" | zig-out/bin/kite produce -q "$CREATE_TOPIC-tty"' /dev/null \
+    >"$TMP/create-accepted.out" || fail "produce auto-create: accepting the prompt failed"
+grep -Fq "$prompt" "$TMP/create-accepted.out" || fail "produce auto-create: missing prompt on acceptance"
+
+CREATE_STDERR="$TMP/create-redirected.err" timeout 15s script -qec \
+    'printf "hello\n" | zig-out/bin/kite produce -q "$CREATE_TOPIC-redirected" 2>"$CREATE_STDERR"' /dev/null \
+    </dev/null >"$TMP/create-redirected.out" || fail "produce auto-create: redirected stderr failed"
+[ ! -s "$TMP/create-redirected.err" ] || fail "produce auto-create: redirected stderr was not quiet"
+for suffix in tty redirected; do
+    got=$(zig-out/bin/kite consume -q -B -n 1 --idle 3s --format value "$CREATE_TOPIC-$suffix")
+    [ "$got" = hello ] || fail "produce auto-create: $suffix did not write the piped record"
+done
+
+zig-out/bin/kite produce -q "$CREATE_TOPIC-empty" </dev/null 2>"$TMP/create-empty.err" \
+    || fail "produce auto-create: empty input failed"
+[ ! -s "$TMP/create-empty.err" ] || fail "produce auto-create: empty input was not quiet"
+rc=0
+printf '%s\n' '{"value":tru}' | zig-out/bin/kite produce -q --json "$CREATE_TOPIC-invalid" 2>"$TMP/create-invalid.err" || rc=$?
+[ "$rc" -eq 1 ] || fail "produce auto-create: malformed JSON exited $rc, want 1"
+grep -Fq 'kite: line 1: invalid JSON' "$TMP/create-invalid.err" || fail "produce auto-create: missing JSON error with -q"
+topics=$(zig-out/bin/kite topic list)
+for suffix in empty invalid; do
+    grep -Fxq "$CREATE_TOPIC-$suffix" <<<"$topics" || fail "produce auto-create: missing topic after $suffix input"
+done
+echo "PASS produce auto-create: terminal prompts, redirected stderr, quiet, empty and malformed input"
+
 # Invalid UTF-8 in record fields must survive a jq pass and a JSON produce.
 B64_SRC="kite-b64-src-$(date +%s)-$RANDOM"
 B64_DST="kite-b64-dst-$(date +%s)-$RANDOM"

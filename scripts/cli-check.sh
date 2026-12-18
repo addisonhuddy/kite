@@ -60,6 +60,14 @@ cmp -s "$TMP/root-help.out" "$TMP/consume-help.out" && {
     exit 1
 }
 run_case produce-help 0 nonempty empty produce --help
+for text in 'If stderr is a terminal and /dev/tty is available' \
+    '(including redirected stderr), kite creates the topic without prompting.' \
+    'Creation happens before stdin is read, even if input is empty or invalid.'; do
+    grep -Fq "$text" "$TMP/produce-help.out" || {
+        echo "FAIL produce help omits '$text'"
+        exit 1
+    }
+done
 run_case cluster-help 0 nonempty empty cluster --help
 run_case topic-help 0 nonempty empty topic --help
 run_case group-help 0 nonempty empty group --help
