@@ -479,6 +479,10 @@ delete_case("delete-bootstrap-override", ["@prod", "-b", "override:4,backup:5", 
             diagnostic="kite: config from flags > environment > ./kite.yaml")
 delete_case("delete-unknown", ["@unknown", "orders"],
             "no cluster 'unknown' in ./kite.yaml (available: dev, prod)", prompt=False)
+with Path("kite.yaml").open("ab") as config:
+    config.write(b"  unsafe:\n    bootstrap.servers: host\r\x1b[2J:6\n")
+delete_case("delete-escapes-terminal-controls", ["@unsafe", "orders\x7f"],
+            r"Delete 'orders\x7f' on @unsafe (host\x0d\x1b[2J:6) and all its records? [y/N]")
 current.unlink()
 PY
 )

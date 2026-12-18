@@ -1253,7 +1253,7 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
                 outw.writeAll(",\"type\":") catch stdoutFailed();
                 json.writeString(outw, g.group_type) catch stdoutFailed();
                 outw.writeAll("}\n") catch stdoutFailed();
-            } else human_rows.append(alloc, .{ groupText(alloc, g.group), groupText(alloc, g.state) }) catch oom();
+            } else human_rows.append(alloc, .{ terminalText(alloc, g.group), terminalText(alloc, g.state) }) catch oom();
         }
         if (!as_json) writeGroupTable(2, outw, .{ "GROUP", "STATE" }, human_rows.items, tty) catch stdoutFailed();
         outw.flush() catch stdoutFailed();
@@ -1261,7 +1261,7 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
         std.process.exit(0);
     }
     const group = opts.group.?;
-    const group_text = groupText(alloc, group);
+    const group_text = terminalText(alloc, group);
     const described = c.describeGroup(alloc, group) catch fatalErr(&c, "could not describe group");
     const fetched = c.fetchGroupOffsets(alloc, .{ .group = group }) catch fatalErr(&c, "could not fetch group offsets");
     const Row = struct { topic: []const u8, partition: i32, committed: i64 = -1, member: []const u8 = "", client_id: []const u8 = "" };
@@ -1289,7 +1289,7 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
     var i: usize = 0;
     while (i < rows.items.len) {
         const topic = rows.items[i].topic;
-        const topic_text = groupText(alloc, topic);
+        const topic_text = terminalText(alloc, topic);
         const available = if (c.refreshMetadata(topic)) |_| true else |err| switch (err) {
             error.TopicNotFound => false,
             error.TopicAuthorizationFailed => {
@@ -1342,15 +1342,15 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
                     groupNumber(alloc, if (r.committed < 0) null else r.committed),
                     groupNumber(alloc, end),
                     groupNumber(alloc, lag),
-                    if (r.member.len == 0) "-" else groupText(alloc, r.member),
-                    if (r.client_id.len == 0) "-" else groupText(alloc, r.client_id),
+                    if (r.member.len == 0) "-" else terminalText(alloc, r.member),
+                    if (r.client_id.len == 0) "-" else terminalText(alloc, r.client_id),
                 }) catch oom();
             }
         }
     }
     if (!as_json) writeGroupTable(8, outw, .{ "GROUP", "TOPIC", "PARTITION", "COMMITTED", "END", "LAG", "MEMBER_ID", "CLIENT_ID" }, human_rows.items, tty) catch stdoutFailed();
     outw.flush() catch stdoutFailed();
-    if (!opts.common.quiet) note("{s}: {s}, {d} partition(s)", .{ group_text, groupText(alloc, described.state), reported });
+    if (!opts.common.quiet) note("{s}: {s}, {d} partition(s)", .{ group_text, terminalText(alloc, described.state), reported });
     std.process.exit(0);
 }
 
@@ -1358,7 +1358,7 @@ fn groupNumber(alloc: std.mem.Allocator, value: ?i64) []const u8 {
     return if (value) |number| std.fmt.allocPrint(alloc, "{d}", .{number}) catch oom() else "-";
 }
 
-fn groupText(alloc: std.mem.Allocator, value: []const u8) []const u8 {
+fn terminalText(alloc: std.mem.Allocator, value: []const u8) []const u8 {
     var escaped: std.Io.Writer.Allocating = .init(alloc);
     defer escaped.deinit();
     const writer = &escaped.writer;
@@ -1401,14 +1401,14 @@ test "group text escapes row separators and terminal controls but preserves UTF-
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    try std.testing.expectEqualStrings("café", groupText(alloc, "café"));
-    try std.testing.expectEqualStrings("member\\x09cell\\x0aforged\\x0d\\x1b[2J\\x7f\\\\", groupText(alloc, "member\tcell\nforged\r\x1b[2J\x7f\\"));
-    try std.testing.expectEqualStrings("café\\u{0085}\\u{2028}\\u{2029}雪", groupText(alloc, "café\u{85}\u{2028}\u{2029}雪"));
+    try std.testing.expectEqualStrings("café", terminalText(alloc, "café"));
+    try std.testing.expectEqualStrings("member\\x09cell\\x0aforged\\x0d\\x1b[2J\\x7f\\\\", terminalText(alloc, "member\tcell\nforged\r\x1b[2J\x7f\\"));
+    try std.testing.expectEqualStrings("café\\u{0085}\\u{2028}\\u{2029}雪", terminalText(alloc, "café\u{85}\u{2028}\u{2029}雪"));
     try std.testing.expectEqualStrings(
         "\\u{061c}\\u{200e}\\u{200f}\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}",
-        groupText(alloc, "\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}"),
+        terminalText(alloc, "\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}"),
     );
-    try std.testing.expectEqualStrings("\\xe2(\\xa1\\xff猫\\xe2\\x80", groupText(alloc, "\xe2(\xa1\xff猫\xe2\x80"));
+    try std.testing.expectEqualStrings("\\xe2(\\xa1\\xff猫\\xe2\\x80", terminalText(alloc, "\xe2(\xa1\xff猫\xe2\x80"));
 }
 
 fn writeGroupTable(comptime columns: usize, writer: *std.Io.Writer, headers: [columns][]const u8, rows: []const [columns][]const u8, tty: bool) !void {
@@ -1509,7 +1509,7 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
         for (topic.topics, 0..) |t, i| {
             if (i > 0) quoted.appendSlice(alloc, ", ") catch oom();
             quoted.append(alloc, '\'') catch oom();
-            quoted.appendSlice(alloc, t) catch oom();
+            quoted.appendSlice(alloc, terminalText(alloc, t)) catch oom();
             quoted.append(alloc, '\'') catch oom();
         }
         const bootstrap = std.mem.join(alloc, ", ", cfg.bootstrap_servers) catch oom();
@@ -1520,8 +1520,8 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
             .{
                 quoted.items,
                 if (source.target != null) "@" else "",
-                source.target orelse "brokers",
-                bootstrap,
+                if (source.target) |target| terminalText(alloc, target) else "brokers",
+                terminalText(alloc, bootstrap),
                 if (source.flags) "; -b override" else "",
                 if (topic.topics.len == 1) "its" else "their",
             },
