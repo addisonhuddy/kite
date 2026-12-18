@@ -894,6 +894,54 @@ fn connectAndResolve(cli: *client.Client, topic: []const u8, access: []const u8,
     }
 }
 
+fn writeShellArg(w: *std.Io.Writer, arg: []const u8) std.Io.Writer.Error!void {
+    if (arg.len > 0) {
+        for (arg) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "_-./:,@=", ch) == null) break;
+        } else return w.writeAll(arg);
+    }
+    try w.writeByte('\'');
+    var parts = std.mem.splitScalar(u8, arg, '\'');
+    try w.writeAll(parts.first());
+    while (parts.next()) |part| {
+        try w.writeAll("'\\''");
+        try w.writeAll(part);
+    }
+    try w.writeByte('\'');
+}
+
+fn consumeHintArgs(alloc: std.mem.Allocator, name: []const u8, common: cli_args.Common) ![]const u8 {
+    var args: std.Io.Writer.Allocating = .init(alloc);
+    defer args.deinit();
+    const w = &args.writer;
+    try writeShellArg(w, name);
+    if (common.target) |target| {
+        try w.writeAll(" @");
+        try writeShellArg(w, target);
+    }
+    if (common.bootstrap) |bootstrap| {
+        try w.writeAll(" --bootstrap ");
+        try writeShellArg(w, bootstrap);
+    }
+    if (common.config_path) |path| {
+        try w.writeAll(" --config ");
+        try writeShellArg(w, path);
+    }
+    return args.toOwnedSlice();
+}
+
+test "consume hint arguments preserve explicit connection options" {
+    const alloc = std.testing.allocator;
+    const args = try consumeHintArgs(alloc, "sales group", .{
+        .bootstrap = "[::1]:9092,localhost:9092",
+        .config_path = "broker's config.yaml",
+        .target = "staging",
+        .verbose = true,
+    });
+    defer alloc.free(args);
+    try std.testing.expectEqualStrings("'sales group' @staging --bootstrap '[::1]:9092,localhost:9092' --config 'broker'\\''s config.yaml'", args);
+}
+
 fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.Allocator) noreturn {
     const parsed = cli_args.parseConsume(alloc, args);
     const consume = switch (parsed) {
@@ -1029,11 +1077,13 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
                 note("no records arrived; this group member has no partitions assigned", .{});
             }
             if (diagnostics.saved) {
+                const describe_args = consumeHintArgs(alloc, group, consume.common) catch fatal("out of memory", .{});
+                const preview_args = consumeHintArgs(alloc, topic_name, consume.common) catch fatal("out of memory", .{});
                 if (diagnostics.fresh or diagnostics.pending)
-                    note("the group resumed some partitions at saved offsets; inspect them with kite group describe {s}", .{group})
+                    note("the group resumed some partitions at saved offsets; inspect them with kite group describe {s}", .{describe_args})
                 else
-                    note("no records arrived; the group resumed at its saved offsets; inspect them with kite group describe {s}", .{group});
-                note("preview history without changing group offsets: kite consume -B -n 10 --idle 3s {s}", .{topic_name});
+                    note("no records arrived; the group resumed at its saved offsets; inspect them with kite group describe {s}", .{describe_args});
+                note("preview history without changing group offsets: kite consume -B -n 10 --idle 3s {s}", .{preview_args});
             }
             if (diagnostics.fresh) {
                 if (consume.start == .latest)

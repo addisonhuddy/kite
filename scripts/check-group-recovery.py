@@ -824,6 +824,11 @@ def check_hints():
             try:
                 args = [sys.argv[1], "consume", "-g", "g", "--idle", "250ms", *flags, "example"]
                 env = {**os.environ, "BOOTSTRAP_SERVERS": f"127.0.0.1:{broker.server_address[1]}", "NO_COLOR": "1"}
+                if kind == "saved" and not flags:
+                    bootstrap = env["BOOTSTRAP_SERVERS"]
+                    env["BOOTSTRAP_SERVERS"] = "127.0.0.1:1"
+                    args.extend(["--bootstrap", bootstrap])
+                    expected = [s if s not in (describe, preview) else f"{s} --bootstrap {bootstrap}" for s in expected]
                 if live:
                     master, slave = pty.openpty()
                     try:
