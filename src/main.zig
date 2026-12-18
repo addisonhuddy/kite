@@ -1034,6 +1034,54 @@ fn connectAndResolve(cli: *client.Client, topic: []const u8, access: []const u8,
     }
 }
 
+fn writeShellArg(w: *std.Io.Writer, arg: []const u8) std.Io.Writer.Error!void {
+    if (arg.len > 0) {
+        for (arg) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "_-./:,@=", ch) == null) break;
+        } else return w.writeAll(arg);
+    }
+    try w.writeByte('\'');
+    var parts = std.mem.splitScalar(u8, arg, '\'');
+    try w.writeAll(parts.first());
+    while (parts.next()) |part| {
+        try w.writeAll("'\\''");
+        try w.writeAll(part);
+    }
+    try w.writeByte('\'');
+}
+
+fn consumeHintArgs(alloc: std.mem.Allocator, name: []const u8, common: cli_args.Common) ![]const u8 {
+    var args: std.Io.Writer.Allocating = .init(alloc);
+    defer args.deinit();
+    const w = &args.writer;
+    try writeShellArg(w, name);
+    if (common.target) |target| {
+        try w.writeAll(" @");
+        try writeShellArg(w, target);
+    }
+    if (common.bootstrap) |bootstrap| {
+        try w.writeAll(" --bootstrap ");
+        try writeShellArg(w, bootstrap);
+    }
+    if (common.config_path) |path| {
+        try w.writeAll(" --config ");
+        try writeShellArg(w, path);
+    }
+    return args.toOwnedSlice();
+}
+
+test "consume hint arguments preserve explicit connection options" {
+    const alloc = std.testing.allocator;
+    const args = try consumeHintArgs(alloc, "sales group", .{
+        .bootstrap = "[::1]:9092,localhost:9092",
+        .config_path = "broker's config.yaml",
+        .target = "staging",
+        .verbose = true,
+    });
+    defer alloc.free(args);
+    try std.testing.expectEqualStrings("'sales group' @staging --bootstrap '[::1]:9092,localhost:9092' --config 'broker'\\''s config.yaml'", args);
+}
+
 fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.Allocator) noreturn {
     const parsed = cli_args.parseConsume(alloc, args);
     const consume = switch (parsed) {
@@ -1085,7 +1133,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     live_stats = &stats;
     stats.clear_before_output = stdout_tty;
     stats.consume_limits = limits;
-    stats.waiting = if (consume.group != null) .unspecified else switch (consume.start) {
+    stats.waiting = if (consume.group != null) .group_assignment else switch (consume.start) {
         .latest => .latest,
         .earliest => .earliest,
         .offset => .offset,
@@ -1098,6 +1146,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     }
     installSignalHandlers();
     if (consume.max_records != 0 and !stdoutClosed()) stats.maybeRender();
+    var diagnostics: consumer.Diagnostics = .{};
     const consumed = consumer.run(&cli, .{
         .topic = topic_name,
         .group = consume.group,
@@ -1110,6 +1159,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         .idle_ms = idle_ms,
         .format = consume.common.format,
         .stats = &stats,
+        .diagnostics = &diagnostics,
         .stop = &interrupted,
         .sink_closed = stdoutClosed,
         .color = stdout_color,
@@ -1169,11 +1219,53 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
             std.debug.print("{d} record(s) consumed from '{s}'{s}\n", .{ consumed, topic_name, old_reason });
         stats.finish();
     }
-    if (consumed == 0 and !stats.live and !quiet) {
-        if (consume.start == .latest)
+    if (consumed == 0 and !quiet) {
+        if (consume.group) |group| {
+            if (!diagnostics.assignment_seen) {
+                note("no records arrived; the group did not receive a partition assignment", .{});
+            } else if (!diagnostics.saved and !diagnostics.saved_offsets_reset and !diagnostics.fresh and !diagnostics.pending) {
+                note("no records arrived; this group member has no partitions assigned", .{});
+            }
+            if (diagnostics.saved) {
+                const resumed = if (diagnostics.fresh or diagnostics.saved_offsets_reset or diagnostics.pending)
+                    "the group resumed some partitions at saved offsets"
+                else
+                    "no records arrived; the group resumed at its saved offsets";
+                if (group[0] == '@' or group[0] == '-') {
+                    note("{s}; inspect the group's offsets", .{resumed});
+                } else {
+                    const describe_args = consumeHintArgs(alloc, group, consume.common) catch fatal("out of memory", .{});
+                    note("{s}; inspect them with kite group describe {s}", .{ resumed, describe_args });
+                }
+            }
+            if (diagnostics.fresh) {
+                if (consume.start == .latest)
+                    note("assigned partitions without saved offsets started at latest", .{})
+                else
+                    note("assigned partitions without saved offsets started from the beginning", .{});
+            }
+            if (diagnostics.saved_offsets_reset) {
+                if (consume.start == .latest)
+                    note("assigned partitions with out-of-range saved offsets restarted at latest", .{})
+                else
+                    note("assigned partitions with out-of-range saved offsets restarted from the beginning", .{});
+            }
+            if (diagnostics.saved or ((diagnostics.fresh or diagnostics.saved_offsets_reset) and consume.start == .latest)) {
+                const preview_args = consumeHintArgs(alloc, topic_name, consume.common) catch fatal("out of memory", .{});
+                const isolation_arg = if (consume.isolation == .read_uncommitted) " --read-uncommitted" else "";
+                note("preview history without changing group offsets: kite consume -B -n 10 --idle 3s {s}{s}", .{ preview_args, isolation_arg });
+            }
+            if (diagnostics.pending) {
+                if (diagnostics.unstable_commit)
+                    note("some group offsets are waiting for a transactional commit to resolve; use --follow to wait", .{})
+                else
+                    note("some assigned partitions did not resolve their starting offsets", .{});
+            }
+        } else if (!stats.live and consume.start == .latest) {
             note("no records arrived; consume starts at the latest offset, use -B to read existing records", .{});
-        if (std.mem.eql(u8, reason, "idle timeout") and consume.isolation == .read_committed)
-            note("open transactions can hide records even with -B; use --follow to wait for them to resolve", .{});
+        }
+        if (std.mem.eql(u8, reason, "idle timeout") and diagnostics.hidden_records)
+            note("open transactions are hiding records; use --follow to wait for them to resolve", .{});
     }
     cli.deinit();
     std.process.exit(if (stopped_by_signal) 130 else 0);

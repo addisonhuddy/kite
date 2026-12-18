@@ -68,7 +68,43 @@ pub const Stats = struct {
 
     pub const PartOffset = struct { pidx: i32, offset: i64 };
 
-    const Waiting = enum { unspecified, latest, earliest, offset };
+    pub const Waiting = enum {
+        unspecified,
+        latest,
+        earliest,
+        offset,
+        group_assignment,
+        group_unstable,
+        group_resolving,
+        group_reset,
+        group_mixed_earliest,
+        group_mixed_latest,
+        group_saved,
+        group_fresh_earliest,
+        group_fresh_latest,
+        group_empty,
+
+        const Hint = struct { full: []const u8, compact: []const u8 = "" };
+
+        fn hint(waiting: Waiting, limited: bool) Hint {
+            return switch (waiting) {
+                .unspecified => .{ .full = "" },
+                .latest => .{ .full = if (limited) "  -B history" else "" },
+                .earliest => .{ .full = " from beginning" },
+                .offset => .{ .full = " from offset" },
+                .group_assignment => .{ .full = " (awaiting a group assignment)", .compact = " (awaiting assignment)" },
+                .group_unstable => .{ .full = " (some group offsets are unstable)", .compact = " (unstable offsets)" },
+                .group_resolving => .{ .full = " (resolving group offsets)", .compact = " (resolving offsets)" },
+                .group_reset => .{ .full = " (out-of-range saved offsets were reset)", .compact = " (offsets reset)" },
+                .group_mixed_earliest => .{ .full = " (saved offsets and the beginning of uncommitted partitions)", .compact = " (saved + beginning)" },
+                .group_mixed_latest => .{ .full = " (saved offsets and the end of uncommitted partitions)", .compact = " (saved + end)" },
+                .group_saved => .{ .full = " (resumed at saved group offsets)", .compact = " (saved offsets)" },
+                .group_fresh_earliest => .{ .full = " from the beginning (no saved group offsets)", .compact = " (fresh: beginning)" },
+                .group_fresh_latest => .{ .full = " from the end (no saved group offsets)", .compact = " (fresh: latest)" },
+                .group_empty => .{ .full = " (no partitions assigned)", .compact = " (no partitions)" },
+            };
+        }
+    };
 
     pub fn init(io: std.Io, topic: []const u8, live: bool) Stats {
         const now = std.Io.Timestamp.now(io, .awake);
@@ -140,9 +176,19 @@ pub const Stats = struct {
     }
 
     pub fn maybeRender(s: *Stats) void {
+        s.render(false);
+    }
+
+    pub fn renderWaiting(s: *Stats, waiting: Waiting) void {
+        const changed = s.waiting != waiting;
+        s.waiting = waiting;
+        s.render(changed);
+    }
+
+    fn render(s: *Stats, force: bool) void {
         if (!s.live) return;
         const now = std.Io.Timestamp.now(s.io, .awake);
-        if (s.shown and s.last_render.durationTo(now).toNanoseconds() < 250_000_000) return;
+        if (!force and s.shown and s.last_render.durationTo(now).toNanoseconds() < 250_000_000) return;
         s.last_render = now;
         var line: [384]u8 = undefined;
         const cols = term.columns(.stderr());
@@ -205,13 +251,8 @@ pub const Stats = struct {
         const mode = limits.modeText(&mode_buf, false);
         const shown_mode = if (mode.len + 2 <= space) mode else "";
         if (shown_mode.len != 0) space -= shown_mode.len + 2;
-        const hint = if (s.records == 0) switch (s.waiting) {
-            .unspecified => "",
-            .latest => "  -B history",
-            .earliest => " from beginning",
-            .offset => " from offset",
-        } else "";
-        const shown_hint = if (hint.len <= space) hint else "";
+        const hint = s.waiting.hint(true);
+        const shown_hint = if (s.records != 0) "" else if (hint.full.len <= space) hint.full else if (hint.compact.len <= space) hint.compact else "";
         space -= shown_hint.len;
         var rate_buf: [96]u8 = undefined;
         const rate_text = if (s.records != 0)
@@ -257,28 +298,28 @@ pub const Stats = struct {
         const reset = if (color) term.reset else "";
         const limit = liveStatusBudget(columns, buf.len, clear.len + cyan.len + 2 * dim.len + 3 * reset.len);
         const label = "waiting for records";
-        const hint = switch (waiting) {
-            .unspecified, .latest => "",
-            .earliest => " from beginning",
-            .offset => " from offset",
-        };
+        const hint = waiting.hint(false);
         const short_label = if (waiting == .latest) "waiting for new records" else label;
         const Variant = struct {
             label: []const u8,
             detail: []const u8 = "",
             frame: []const u8 = "",
             tail: []const u8 = "",
+            enabled: bool = true,
         };
         const controls = if (waiting == .latest) "  -B history  Ctrl-C" else "  Ctrl-C";
         const variants = [_]Variant{
-            .{ .label = short_label, .detail = hint, .frame = spinner(elapsed), .tail = controls },
-            .{ .label = short_label, .detail = hint, .tail = controls },
+            .{ .label = short_label, .detail = hint.full, .frame = spinner(elapsed), .tail = controls },
+            .{ .label = short_label, .detail = hint.full, .tail = controls },
+            .{ .label = short_label, .detail = hint.compact, .tail = controls, .enabled = hint.compact.len != 0 },
+            .{ .label = short_label, .detail = hint.compact, .enabled = hint.compact.len != 0 },
             .{ .label = short_label, .tail = "  Ctrl-C" },
             .{ .label = short_label },
         };
         var time_buf: [48]u8 = undefined;
         const time = try std.fmt.bufPrint(&time_buf, "  {d:.1}s", .{secs});
         for (variants, 0..) |variant, i| {
+            if (!variant.enabled) continue;
             const body_len = variant.label.len + variant.detail.len + variant.frame.len + time.len + variant.tail.len;
             const topic_limit = limit -| (body_len + 2);
             if (i != variants.len - 1 and topic.len > topic_limit) continue;
@@ -502,6 +543,30 @@ test "waiting status drops optional hints before truncating the topic" {
     try std.testing.expectEqualStrings("\r\x1b[K" ++ "a" ** 25 ++ "...  waiting for new records  6.0s", long);
     const tiny = try Stats.waitingLine(&buf, 8, false, topic, .earliest, 0, 0);
     try std.testing.expectEqualStrings("\r\x1b[Kwaiting", tiny);
+}
+
+test "group waiting status uses compact hints at 80 columns" {
+    var st = Stats.init(std.testing.io, "orders", false);
+    defer st.deinit();
+    var buf: [384]u8 = undefined;
+    const group_states: []const struct { waiting: Stats.Waiting, short: []const u8 } = &.{
+        .{ .waiting = .group_saved, .short = " (saved offsets)" },
+        .{ .waiting = .group_reset, .short = " (offsets reset)" },
+        .{ .waiting = .group_mixed_latest, .short = " (saved + end)" },
+    };
+    for (group_states) |case| {
+        st.waiting = case.waiting;
+        st.consume_limits = .{ .max_records = null, .idle_ms = 250, .follow = false, .default_idle = false };
+        const bounded = try st.progressLine(&buf, st.started, 80);
+        try std.testing.expect(std.mem.indexOf(u8, bounded, case.short) != null);
+        try std.testing.expect(std.mem.indexOf(u8, bounded, "  idle 250 ms") != null);
+        try std.testing.expect(bounded.len - "\r\x1b[K".len < 60);
+
+        st.consume_limits = null;
+        const unbounded = try st.progressLine(&buf, st.started, 80);
+        try std.testing.expect(std.mem.indexOf(u8, unbounded, case.short) != null);
+        try std.testing.expect(unbounded.len - "\r\x1b[K".len < 60);
+    }
 }
 
 test "throughput status still fits when a record arrives on a narrow terminal" {
