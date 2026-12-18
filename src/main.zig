@@ -798,14 +798,27 @@ const ErrorTarget = struct {
     common: cli_args.Common,
 
     fn context(target: ErrorTarget, alloc: std.mem.Allocator) []const u8 {
+        if (target.common.bootstrap) |bootstrap| {
+            const address = groupText(alloc, bootstrap);
+            if (target.name) |name| return std.fmt.allocPrint(alloc, " on bootstrap '{s}' (overriding cluster '{s}')", .{
+                address, groupText(alloc, name),
+            }) catch oom();
+            return std.fmt.allocPrint(alloc, " on bootstrap '{s}'", .{address}) catch oom();
+        }
         const name = target.name orelse return "";
         return std.fmt.allocPrint(alloc, " on cluster '{s}'", .{groupText(alloc, name)}) catch oom();
     }
 
-    fn listCommand(target: ErrorTarget, alloc: std.mem.Allocator, resource: enum { group, topic }) []const u8 {
+    fn listHint(target: ErrorTarget, alloc: std.mem.Allocator, resource: enum { group, topic }) []const u8 {
+        for ([_]?[]const u8{ target.name, target.common.config_path, target.common.bootstrap }) |value|
+            if (value) |arg| if (!isSafeHintArg(arg)) return "";
+
         var command: std.Io.Writer.Allocating = .init(alloc);
         const w = &command.writer;
-        w.print("kite {s} list", .{@tagName(resource)}) catch oom();
+        w.writeAll(switch (resource) {
+            .group => "; try: kite group list --all",
+            .topic => "; try: kite topic list",
+        }) catch oom();
         if (target.name) |name| {
             w.writeByte(' ') catch oom();
             writeShellArg(w, std.fmt.allocPrint(alloc, "@{s}", .{name}) catch oom());
@@ -822,6 +835,15 @@ const ErrorTarget = struct {
     }
 };
 
+fn isSafeHintArg(value: []const u8) bool {
+    const utf8 = std.unicode.Utf8View.init(value) catch return false;
+    var it = utf8.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x20 or cp == 0x7f or isUnicodeDisplayControl(cp)) return false;
+    }
+    return true;
+}
+
 fn writeShellArg(w: *std.Io.Writer, value: []const u8) void {
     for (value) |byte| {
         if (std.ascii.isAlphanumeric(byte) or std.mem.indexOfScalar(u8, "@_./:-,", byte) != null) continue;
@@ -836,14 +858,14 @@ fn writeShellArg(w: *std.Io.Writer, value: []const u8) void {
 }
 
 fn missingTopic(alloc: std.mem.Allocator, target: ErrorTarget, topic: []const u8, code: []const u8, comptime extra: []const u8) []const u8 {
-    return std.fmt.allocPrint(alloc, "topic '{s}' does not exist{s}: {s}" ++ extra ++ "; try: {s}", .{
-        groupText(alloc, topic), target.context(alloc), code, target.listCommand(alloc, .topic),
+    return std.fmt.allocPrint(alloc, "topic '{s}' does not exist{s}: {s}" ++ extra ++ "{s}", .{
+        groupText(alloc, topic), target.context(alloc), code, target.listHint(alloc, .topic),
     }) catch oom();
 }
 
 fn missingGroup(alloc: std.mem.Allocator, target: ErrorTarget, group: []const u8) noreturn {
-    fatal("consumer group '{s}' not found{s}: GROUP_ID_NOT_FOUND; try: {s}", .{
-        groupText(alloc, group), target.context(alloc), target.listCommand(alloc, .group),
+    fatal("consumer group '{s}' not found{s}: GROUP_ID_NOT_FOUND{s}", .{
+        groupText(alloc, group), target.context(alloc), target.listHint(alloc, .group),
     });
 }
 
@@ -1425,6 +1447,13 @@ fn groupNumber(alloc: std.mem.Allocator, value: ?i64) []const u8 {
     return if (value) |number| std.fmt.allocPrint(alloc, "{d}", .{number}) catch oom() else "-";
 }
 
+fn isUnicodeDisplayControl(cp: u21) bool {
+    return switch (cp) {
+        0x0080...0x009f, 0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069 => true,
+        else => false,
+    };
+}
+
 fn groupText(alloc: std.mem.Allocator, value: []const u8) []const u8 {
     var escaped: std.Io.Writer.Allocating = .init(alloc);
     defer escaped.deinit();
@@ -1438,10 +1467,7 @@ fn groupText(alloc: std.mem.Allocator, value: []const u8) []const u8 {
             std.unicode.utf8Decode(value[i..][0..len]) catch null
         else
             null;
-        const unicode_control = switch (cp orelse 0) {
-            0x0080...0x009f, 0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069 => true,
-            else => false,
-        };
+        const unicode_control = isUnicodeDisplayControl(cp orelse 0);
         const next = i + if (cp != null) @as(usize, len) else 1;
         if (!unicode_control and cp != null and !std.ascii.isControl(byte) and byte != '\\') {
             i = next;
