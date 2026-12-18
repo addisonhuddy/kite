@@ -1129,7 +1129,6 @@ fn runCluster(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
             outw.writeByte('\n') catch stdoutFailed();
         }
         if (!common.quiet) {
-            term.color.enabled = std.Io.File.stderr().isTty(init.io) catch false;
             if (targets.names.len == 0)
                 note("{s} defines no clusters", .{source.file.?})
             else
@@ -1144,7 +1143,6 @@ fn runCluster(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
             outw.writeByte('\n') catch stdoutFailed();
         }
         if (!common.quiet) {
-            term.color.enabled = std.Io.File.stderr().isTty(init.io) catch false;
             if (targets.names.len == 0)
                 note("{s} defines no clusters", .{source.file.?})
             else

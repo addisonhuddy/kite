@@ -379,7 +379,12 @@ pub const produce_help =
     "  printf 'user_id,name\\n1,Ada\\n' | kite produce --csv --key user_id events\n" ++
     "  printf 'hello\\n' | kite produce @prod events\n" ++
     "  printf 'hello\\n' | kite produce --txn import-1 events\n" ++
-    "  kite consume --json src | kite produce --json dst\n" ++
+    "\n" ++
+    "  Copy existing records and stop after 5s without a record:\n" ++
+    "  kite consume -B --idle 5s --json src | kite produce --json dst\n" ++
+    "\n" ++
+    "  Forward only new records continuously:\n" ++
+    "  kite consume --follow --json src | kite produce --json dst\n" ++
     "\n" ++
     config_help;
 
