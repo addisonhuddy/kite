@@ -23,6 +23,8 @@ export PATH="$TMP/bin:$PATH"
 # A kite.yaml in the cwd, so @NAME completes cluster names.
 mkdir -p "$TMP/work"
 printf 'clusters:\n  local-a:\n    bootstrap.servers: a:1\n  local-b:\n    bootstrap.servers: b:1\n' >"$TMP/work/kite.yaml"
+printf 'clusters:\n  local-alt:\n    bootstrap.servers: alt:1\n' >"$TMP/alternate.yaml"
+printf 'clusters:\n  local-team:\n    bootstrap.servers: team:1\n' >"$TMP/team blue.yaml"
 cd "$TMP/work"
 
 status=0
@@ -62,6 +64,82 @@ expect_no_help_tail() {
         return
     fi
     echo "PASS $name no completions after help target"
+}
+
+cases=(
+    'kite -V |'
+    'kite -V c|'
+    'kite --version |'
+    'kite --version c|'
+    'kite topic |create delete list update'
+    'kite topic update --|--bootstrap --config --help --partitions --quiet --set --unset --verbose'
+    'kite topic update list --|--bootstrap --config --help --partitions --quiet --set --unset --verbose'
+    'kite topic --config list update --part|--partitions'
+    'kite topic list --|--all --bootstrap --config --format --help --json --quiet --verbose'
+    'kite topic list --format |json'
+    'kite consume --format |json tsv value'
+    'kite c --format |json tsv value'
+    'kite produce --format |csv json tsv value'
+    'kite group list --|--all --bootstrap --config --format --help --json --quiet --verbose'
+    'kite group list --format |json tsv'
+    'kite group describe --format |json tsv'
+    'kite cluster |init list set'
+    'kite cluster list --|--config --format --help --json --quiet --verbose'
+    'kite cluster list --format |json'
+    'kite cluster set --|--config --help --quiet --verbose'
+    'kite cluster set local-|local-a local-b'
+    'kite cluster init --|--config --help --quiet --verbose'
+)
+lines=()
+for test_case in "${cases[@]}"; do
+    lines+=("${test_case%%|*}")
+done
+equals_option_cases=(
+    'kite consume --format=|json tsv value'
+    'kite consume --format=js|json'
+    'kite produce --format=|csv json tsv value'
+    'kite topic list --format=|json'
+    'kite cluster list --format=|json'
+    'kite group list --format=|json tsv'
+    'kite topic update --config=|kite.yaml'
+    'kite topic update --config=ki|kite.yaml'
+    'kite topic update --config ki|kite.yaml'
+)
+target_config_cases=(
+    'kite topic list --config ../alternate.yaml @lo|@local-alt'
+    'kite topic list --config=../alternate.yaml @lo|@local-alt'
+    'kite cluster --config ../alternate.yaml set lo|local-alt'
+    'kite cluster set --config=../alternate.yaml lo|local-alt'
+)
+
+check_cases() {
+    local shell=$1 out=$2 i=0 line candidates= actual want
+    shift 2
+    local test_cases=("$@")
+    while IFS= read -r line; do
+        if [ "$line" != '>>' ]; then
+            candidates+="$line"$'\n'
+            continue
+        fi
+        if [ "$i" -ge "${#test_cases[@]}" ]; then
+            fail "$shell: excess completion results"
+            return
+        fi
+        actual=$(printf '%s' "$candidates" | sed '/^$/d' | LC_ALL=C sort -u)
+        case "${test_cases[i]%%|*}" in
+            'kite topic ' | 'kite cluster ') actual=$(sed '/^[-@]/d' <<<"$actual") ;;
+            *' --config='*) actual=$(sed '/^--config$/d' <<<"$actual") ;;
+        esac
+        want=$(printf '%s\n' ${test_cases[i]#*|})
+        if [ "$actual" = "$want" ]; then
+            echo "PASS $shell: ${test_cases[i]%%|*}"
+        else
+            fail "$shell: ${test_cases[i]%%|*} (expected: ${want//$'\n'/ }; got: ${actual//$'\n'/ })"
+        fi
+        candidates=
+        i=$((i + 1))
+    done <<<"$out"
+    [ "$i" -eq "${#test_cases[@]}" ] || fail "$shell: tested $i of ${#test_cases[@]} cases"
 }
 
 # ---------------------------------------------------------------- bash
@@ -109,6 +187,71 @@ if command -v bash >/dev/null; then
     ' _ "$TMP/bash-help-targets") || fail "bash: completion script did not load"
     expect bash "$out" --from-beginning --group --read-uncommitted --csv --txn --require-existing consume @local-b cluster set init --partitions topic help
     expect_help_targets bash "$(cat "$TMP/bash-help-targets")"
+    for help_flag in -h --help; do
+        out=$(HOME=$H bash --noprofile --norc -c '
+            source ~/.local/share/bash-completion/completions/kite
+            COMP_WORDS=(kite "$1" ""); COMP_CWORD=2; COMP_LINE="kite $1 "; COMP_POINT=${#COMP_LINE}
+            _kite && printf "%s\n" "${COMPREPLY[@]}"
+        ' _ "$help_flag")
+        expect_help_targets "bash $help_flag" "$out"
+    done
+    out=$(HOME=$H bash --noprofile --norc -c '
+        source ~/.local/share/bash-completion/completions/kite
+        for COMP_LINE; do
+            read -ra COMP_WORDS <<<"$COMP_LINE"
+            [[ $COMP_LINE != *" " ]] || COMP_WORDS+=("")
+            COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
+            COMP_POINT=${#COMP_LINE}
+            _kite
+            printf "%s\n" "${COMPREPLY[@]}" ">>"
+        done
+    ' bash "${lines[@]}") || fail "bash: could not run regression cases"
+    check_cases bash "$out" "${cases[@]}"
+
+    # Let Readline split the input at word breaks instead of setting COMP_WORDS.
+    bash_cases=(
+        'kite topic @prod create --part|--partitions'
+        'kite topic --config=prod create --part|--partitions'
+        'kite topic --bootstrap broker:9092 create --part|--partitions'
+        'kite topic -b localhost:9092 update --part|--partitions'
+        'kite topic --config=example.yaml update --part|--partitions'
+        "${equals_option_cases[@]}"
+        "${target_config_cases[@]}"
+        'kite topic list --config=../team\ blue.yaml @lo|@local-team'
+        'kite topic list --config ../team\ blue.yaml @lo|@local-team'
+    )
+    insertion_line='kite topic delete --yes --config=../alternate.yaml'
+    raw=$(
+        {
+            printf '%s\n' 'source ~/.local/share/bash-completion/completions/kite
+                _kite_probe() { _kite; printf "\n<<\n"; printf "%s\n" "${COMPREPLY[@]}"; printf ">>\n"; }
+                kite() { printf "INSERTED kite"; printf " %q" "$@"; printf "\n"; }
+                complete -F _kite_probe kite'
+            for test_case in "${bash_cases[@]}"; do
+                printf '%s\t\025\n' "${test_case%%|*}"
+            done
+            printf '%s @lo\t\n' "$insertion_line"
+            printf '%s\n' 'complete -F _kite kite'
+            printf '%s\t\n' 'kite topic list --config=../team'
+            printf '%s\n' 'cd ..'
+            printf '%s\t\n' 'kite topic list --config $PWD/team' 'kite topic list --config=${PWD}/team'
+            printf '%s\n' 'name=$PWD'
+            printf '%s\t\n' 'kite topic update --config $name/team' 'kite topic update --config=${name}/team'
+            printf '%s\n' 'HOME=$PWD'
+            printf '%s\t\n' 'kite topic create --config ~/team' 'kite topic create --config=~/team'
+            printf 'exit\n'
+        } | HOME=$H INPUTRC=/dev/null TERM=dumb bash --noprofile --norc -i 2>"$TMP/bash-transcript"
+    ) || fail "bash: could not run Readline cases"
+    out=$(awk '/^<</ { active=1; next } /^>>/ && active { print ">>"; active=0; next } active' <<<"$raw")
+    expect 'bash: Readline inserts @NAME' "$(sed -n 's/^INSERTED //p' <<<"$raw")" "$insertion_line @local-alt"
+    expect 'bash: Readline escapes spaces in --config=' "$(sed -n 's/^INSERTED //p' <<<"$raw")" 'kite topic list --config=../team\ blue.yaml'
+    expect 'bash: Readline expands config directory variables' "$(sed -n 's/^INSERTED //p' <<<"$raw")" \
+        "kite topic list --config $TMP/team\\ blue.yaml" "kite topic list --config=$TMP/team\\ blue.yaml"
+    expect 'bash: Readline expands lowercase config directory variables' "$(sed -n 's/^INSERTED //p' <<<"$raw")" \
+        "kite topic update --config $TMP/team\\ blue.yaml" "kite topic update --config=$TMP/team\\ blue.yaml"
+    expect 'bash: Readline resolves home-relative config filenames' "$(sed -n 's/^INSERTED //p' <<<"$raw")" \
+        "kite topic create --config $TMP/team\\ blue.yaml" "kite topic create --config=$TMP/team\\ blue.yaml"
+    check_cases bash "$out" "${bash_cases[@]}" "$insertion_line @lo|@local-alt"
 else
     echo "SKIP bash"
 fi
@@ -188,12 +331,47 @@ EOF
     }
     out=$(zsh_candidates <<<"$raw") || true
     expect_help_targets zsh "$out"
+    for help_flag in -h --help; do
+        raw=$(HOME=$H TERM=dumb timeout 60s zsh -f "$TMP/zsh-driver.zsh" "kite $help_flag " 2>"$TMP/zsh-help-transcript") || {
+            cat -v "$TMP/zsh-help-transcript" >&2
+            fail "zsh: $help_flag target completion did not finish"
+        }
+        out=$(zsh_candidates <<<"$raw") || true
+        expect_help_targets "zsh $help_flag" "$out"
+    done
     raw=$(HOME=$H TERM=dumb timeout 60s zsh -f "$TMP/zsh-driver.zsh" 'kite help group ' 'kite help group --' 2>"$TMP/zsh-help-tail-transcript") || {
         cat -v "$TMP/zsh-help-tail-transcript" >&2
         fail "zsh: completion after help target did not finish"
     }
     out=$(zsh_candidates <<<"$raw") || true
     expect_no_help_tail zsh "$out"
+    zsh_cases=(
+        'kite group --json @lo|@local-a @local-b'
+        'kite group --json d|describe'
+        'kite topic @lo|@local-a @local-b'
+        'kite topic @local-a upd|update'
+        'kite topic list @lo|@local-a @local-b'
+        'kite topic create @lo|@local-a @local-b'
+        'kite topic delete @lo|@local-a @local-b'
+        'kite topic update example @lo|@local-a @local-b'
+        'kite topic create example --set cleanup.policy=compact --se|--set'
+        'kite topic update example --set cleanup.policy=compact -s|-s'
+        'kite topic update example -s cleanup.policy=compact --se|--set'
+        'kite topic update example --unset cleanup.policy --uns|--unset'
+        "${equals_option_cases[@]}"
+        "${target_config_cases[@]}"
+    )
+    zsh_lines=("${lines[@]}")
+    for test_case in "${zsh_cases[@]}"; do
+        zsh_lines+=("${test_case%%|*}")
+    done
+    if raw=$(HOME=$H TERM=dumb timeout 60s zsh -f "$TMP/zsh-driver.zsh" "${zsh_lines[@]}" 2>"$TMP/zsh-transcript"); then
+        out=$(tr -d '\r' <<<"$raw" | awk '/<</ { active=1; next } />>/ && active { print ">>"; active=0; next } active')
+        check_cases zsh "$out" "${cases[@]}" "${zsh_cases[@]}"
+    else
+        cat -v "$TMP/zsh-transcript" >&2
+        fail "zsh: could not run regression cases"
+    fi
 else
     echo "SKIP zsh"
 fi
@@ -210,8 +388,23 @@ if command -v fish >/dev/null; then
     expect fish "$out" --from-beginning --group --read-uncommitted --csv --txn --require-existing consume cluster help
     out=$(HOME=$H XDG_CONFIG_HOME= fish -c 'complete -C "kite help "' | cut -f1)
     expect_help_targets fish "$out"
+    for help_flag in -h --help; do
+        out=$(HOME=$H XDG_CONFIG_HOME= fish -c 'complete -C "kite $argv[1] "' -- "$help_flag" | cut -f1)
+        expect_help_targets "fish $help_flag" "$out"
+    done
     out=$(HOME=$H XDG_CONFIG_HOME= fish -c 'complete -C "kite help group "; complete -C "kite help group --"')
     expect_no_help_tail fish "$out"
+    fish_lines=("${lines[@]}")
+    for test_case in "${target_config_cases[@]}"; do
+        fish_lines+=("${test_case%%|*}")
+    done
+    out=$(HOME=$H XDG_CONFIG_HOME= fish -c '
+        for line in $argv
+            complete -C "$line" | cut -f1
+            echo ">>"
+        end
+    ' "${fish_lines[@]}") || fail "fish: could not run regression cases"
+    check_cases fish "$out" "${cases[@]}" "${target_config_cases[@]}"
 else
     echo "SKIP fish"
 fi
