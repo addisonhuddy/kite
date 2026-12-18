@@ -525,7 +525,7 @@ done
 grep -q '"partitions":5,' <<<"$line" || fail "topic: partitions not 5 after update: [$line]"
 
 diagnostic_config="$TMP/diagnostic config.yaml"
-printf 'default: e2e\nclusters:\n  e2e:\n    bootstrap.servers: %s\n' "$BOOTSTRAP_SERVERS" >"$diagnostic_config"
+printf 'default: e2e\nclusters:\n  e2e:\n    bootstrap.servers: %s\n  e2e-env:\n    bootstrap.servers: %s\n' "$BOOTSTRAP_SERVERS" "$BOOTSTRAP_SERVERS" >"$diagnostic_config"
 expect_missing_error() {
     local expected=$1 rc=0
     shift
@@ -537,7 +537,9 @@ expect_missing_error() {
 }
 expect_missing_error "kite: consumer group 'kite-e2e-ghost' not found on cluster 'e2e': GROUP_ID_NOT_FOUND; try: kite group list @e2e --config '$diagnostic_config'" \
     group describe kite-e2e-ghost @e2e --config "$diagnostic_config"
-expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on cluster 'e2e': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list --config '$diagnostic_config'" \
+expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on cluster 'e2e': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list @e2e --config '$diagnostic_config'" \
+    consume kite-e2e-missing --config "$diagnostic_config"
+KITE_TARGET=e2e-env expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on cluster 'e2e-env': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list @e2e-env --config '$diagnostic_config'" \
     consume kite-e2e-missing --config "$diagnostic_config"
 expect_missing_error "kite: partition 9 not found in topic '$TT' on cluster 'e2e'; valid partitions: 0..4" \
     consume --partition 9 "$TT" @e2e --config "$diagnostic_config"

@@ -806,7 +806,7 @@ const ErrorTarget = struct {
         var command: std.Io.Writer.Allocating = .init(alloc);
         const w = &command.writer;
         w.print("kite {s} list", .{@tagName(resource)}) catch oom();
-        if (target.common.target) |name| {
+        if (target.name) |name| {
             w.writeByte(' ') catch oom();
             writeShellArg(w, std.fmt.allocPrint(alloc, "@{s}", .{name}) catch oom());
         }
