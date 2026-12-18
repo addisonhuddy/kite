@@ -18,6 +18,14 @@ _kite_at_targets() {
     compadd -a names
 }
 
+_kite_group_action_or_target() {
+    if [[ $PREFIX == @* ]]; then
+        _kite_at_targets
+    else
+        compadd list describe
+    fi
+}
+
 _kite() {
     local -a shared broker json list_format
     local cmd action word
@@ -104,7 +112,7 @@ _kite() {
                 "" | list) group_args+=('(-a --all)'{-a,--all}'[include classic groups]') ;;
             esac
             case "$action" in
-                "") _arguments -s $group_args '1:action:(list describe)' ;;
+                "") _arguments -s $group_args '*:arg:_kite_group_action_or_target' ;;
                 *) _arguments -s $group_args '*:arg:_kite_at_targets' ;;
             esac
             ;;

@@ -234,9 +234,13 @@ EOF
     out=$(tr -d '\r' <<<"$raw" | sed -n '/<</,/>>/p' | sed 's/.*<<//; s/>>.*//' | tr -d ' ' | grep -v '^$') || true
     [ -n "$out" ] || { echo "--- zsh transcript:" >&2; cat -v "$TMP/zsh-transcript" >&2; echo >&2; }
     expect zsh "$out" --from-beginning --group --read-uncommitted --csv --txn consume cluster
-    if raw=$(HOME=$H TERM=dumb timeout 60s zsh -f "$TMP/zsh-driver.zsh" "${lines[@]}" 2>"$TMP/zsh-transcript"); then
+    zsh_cases=(
+        'kite group --json @lo|@local-a @local-b'
+        'kite group --json d|describe'
+    )
+    if raw=$(HOME=$H TERM=dumb timeout 60s zsh -f "$TMP/zsh-driver.zsh" "${lines[@]}" 'kite group --json @lo' 'kite group --json d' 2>"$TMP/zsh-transcript"); then
         out=$(tr -d '\r' <<<"$raw" | awk '/<</ { active=1; next } />>/ && active { print ">>"; active=0; next } active')
-        check_cases zsh "$out" "${cases[@]}"
+        check_cases zsh "$out" "${cases[@]}" "${zsh_cases[@]}"
     else
         cat -v "$TMP/zsh-transcript" >&2
         fail "zsh: could not run regression cases"
