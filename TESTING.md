@@ -111,7 +111,7 @@ This runs in CI as the `e2e` job (blocking, after the unit job).
 Behaviours worth checking by hand on a terminal (not covered by the scripts):
 
 ```sh
-kite consume EXISTING_TOPIC           # 'waiting for records' line, Ctrl-C -> summary, exit 130
+kite consume EXISTING_TOPIC           # one live waiting row, even after resizing; Ctrl-C -> summary, exit 130
 kite consume -B EXISTING_TOPIC | head -2   # exits 0 promptly once head closes the pipe
 kite consume -B EXISTING_TOPIC | wc -l     # stops after 5 s idle without -t/--idle/-f
 seq 1 100000 | kite produce EXISTING_TOPIC # live rate line, then produce summary with per-partition offsets
