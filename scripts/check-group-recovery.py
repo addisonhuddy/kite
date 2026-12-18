@@ -5,6 +5,7 @@ import concurrent.futures
 import contextlib
 import os
 import pty
+import signal
 import socketserver
 import ssl
 import struct
@@ -14,6 +15,9 @@ import tempfile
 import termios
 import threading
 import time
+
+
+FENCED_QUEUE_MODES = ("idle-fenced-queued", "idle-fenced-slow-list", "idle-fenced-failed-list")
 
 
 def pack(fmt, *values):
@@ -75,6 +79,7 @@ class Broker(socketserver.ThreadingTCPServer):
         self.meta_dropped = False
         self.fallback_meta_conn = None
         self.slow_offset_fetch_done = False
+        self.fence_requests = 0
         self.started = time.monotonic()
         self.reset_started = None
         self.reset_fetches = []
@@ -125,6 +130,9 @@ def positions_response(broker, node, api, req):
         _, pos = string(req, pos + 6)
         count = req[pos] - 1
         parts = [struct.unpack_from(">i", req, pos + 1 + 17 * i)[0] for i in range(count)]
+        if not broker.beats:
+            offsets = b"".join(pack("ihqqi", p, 0, 0, 0, 0) + b"\x00" for p in parts)
+            return b"\x00" * 4 + b"\x02" + text(b"example") + bytes([count + 1]) + offsets + b"\x00\x00"
         broker.position_lists.append((node, parts, time.monotonic()))
         if broker.mode == "position-slow-leaders":
             time.sleep(0.3)
@@ -197,7 +205,7 @@ def assignment_response(broker, api, req):
         parts = b""
         for i in range(count):
             partition, = struct.unpack_from(">i", req, pos + 1 + 17 * i)
-            unresolved = partition == 1 and time.monotonic() - broker.assignment_changed < 8
+            unresolved = partition == 1 and broker.assignment_changed is not None and time.monotonic() - broker.assignment_changed < 8
             parts += pack("ihqqi", partition, 6 if unresolved else 0, 0, 0, 0) + b"\x00"
         return b"\x00" * 4 + b"\x02" + text(b"example") + bytes([count + 1]) + parts + b"\x00\x00"
     if api == 1:
@@ -257,7 +265,7 @@ class Handler(socketserver.StreamRequestHandler):
                     return
                 if api == 68 and broker.mode == "no-join-heartbeat":
                     return
-                split = broker.mode in ("healthy", "partition-bound", "follow-partition", "reset-fair")
+                split = broker.mode in ("healthy", "partition-bound", "follow-partition", "reset-fair", "idle-late-other-broker")
                 connection_test = broker.mode.endswith("-connection")
                 paired = split or connection_test or broker.mode == "hints-mixed"
                 if api == 3 and split and broker.fetch_old_fault and not (broker.mode == "follow-partition" and time.monotonic() - broker.started >= 50):
@@ -266,6 +274,13 @@ class Handler(socketserver.StreamRequestHandler):
                     broker.fetch_nodes.append(self.server.node)
                     if self.server.node == 1 and broker.mode != "reset-fair" and not (broker.mode == "follow-partition" and time.monotonic() - broker.started >= 50):
                         broker.fetch_old_fault = True
+                        if broker.mode == "idle-late-other-broker":
+                            broker.consumer.send_signal(signal.SIGSTOP)
+                            try:
+                                time.sleep(0.3)
+                            finally:
+                                broker.consumer.send_signal(signal.SIGCONT)
+                            return
                         time.sleep(1.1)
                         return
                 elapsed = time.monotonic() - broker.delivered if broker.delivered else 0
@@ -442,12 +457,18 @@ class Handler(socketserver.StreamRequestHandler):
                     if broker.mode == "short-heartbeat-slow-offset-fetch" and not broker.slow_offset_fetch_done:
                         broker.slow_offset_fetch_done = True
                         time.sleep(0.32)
+                    if broker.mode == "idle-slow-offset-fetch" or broker.mode in FENCED_QUEUE_MODES:
+                        broker.slow_offset_fetch_done = True
+                        time.sleep(0.3)
                     response = b"\x00" * 4 + b"\x02" + text(b"g") + b"\x02" + text(b"example") + b"\x02" + pack("iqi", 0, -1, -1) + b"\x00" * 9
+                    if broker.mode == "idle-slow-offset-fetch" or broker.mode in FENCED_QUEUE_MODES:
+                        response = response[:-25] + pack("iqi", 0, 0, -1) + bytes(9)
                     if broker.mode.startswith("epoch-"):
                         epoch = -1 if broker.mode == "epoch-unknown" else 0
                         response = response[:-25] + pack("iqi", 0, 5, epoch) + bytes(9)
                     if paired:
-                        offsets = b"".join(pack("iqi", p, -1, -1) + b"\x00" * 4 for p in (0, 1))
+                        offset = 0 if broker.mode == "idle-late-other-broker" else -1
+                        offsets = b"".join(pack("iqi", p, offset, -1) + b"\x00" * 4 for p in (0, 1))
                         response = b"\x00" * 4 + b"\x02" + text(b"g") + b"\x02" + text(b"example") + b"\x03" + offsets + b"\x00" * 5
                     if broker.mode.startswith("hints-"):
                         saved = broker.mode not in ("hints-fresh", "hints-unstable")
@@ -461,7 +482,18 @@ class Handler(socketserver.StreamRequestHandler):
                     code = 6 if broker.mode == "adoption" and adopting else 0
                     if broker.mode == "reset-fail" and broker.reset_started:
                         code = 6
-                    response = b"\x00" * 4 + b"\x02" + text(b"example") + b"\x02" + pack("ihqqi", self.server.node - 1 if split else 0, code, 0, 0, 0) + b"\x00\x00\x00"
+                    offset = 0
+                    if broker.mode in FENCED_QUEUE_MODES and not broker.joined:
+                        broker.fence_requests += 1
+                        offset = 1
+                        if broker.mode == "idle-fenced-failed-list":
+                            code, offset = 29, -1  # TOPIC_AUTHORIZATION_FAILED
+                        elif broker.mode == "idle-fenced-slow-list":
+                            if broker.fence_requests == 1:
+                                code, offset = 7, -1  # REQUEST_TIMED_OUT
+                            else:
+                                time.sleep(0.65)
+                    response = b"\x00" * 4 + b"\x02" + text(b"example") + b"\x02" + pack("ihqqi", self.server.node - 1 if split else 0, code, 0, offset, 0) + b"\x00\x00\x00"
                     if connection_test or broker.mode == "hints-mixed":
                         pos = 11 + struct.unpack_from(">h", req, 8)[0]
                         _, pos = string(req, pos + 6)
@@ -536,8 +568,16 @@ class Handler(socketserver.StreamRequestHandler):
                     else:
                         broker.delivered = broker.delivered or time.monotonic()
                     end = max(1, struct.unpack_from(">q", records)[0] + 1) if records else 1
-                    part = pack("ihqqq", self.server.node - 1 if split else 0, fetch_code, end, end, -1) + b"\x00" + pack("i", -1) + text(records) + b"\x00"
+                    if broker.mode in FENCED_QUEUE_MODES:
+                        wait, = struct.unpack_from(">i", req, 15 + struct.unpack_from(">h", req, 8)[0])
+                        assert wait == 0 and broker.slow_offset_fetch_done, (wait, broker.slow_offset_fetch_done)
+                        records, end = batch(0) + batch(1), 2
+                    length = len(records) + 1
+                    size = bytes([length]) if length < 128 else bytes([length % 128 + 128, length // 128])
+                    part = pack("ihqqq", self.server.node - 1 if split else 0, fetch_code, end, end, -1) + b"\x00" + pack("i", -1) + size + records + b"\x00"
                     response = b"\x00" * 10 + b"\x02" + text(b"example") + b"\x02" + part + b"\x00\x00"
+                    if broker.mode == "idle-fenced-queued":
+                        response = pack("i", 30000) + response[4:]
                     if connection_test:
                         parts = b""
                         for p in (0, 1):
@@ -554,7 +594,7 @@ class Handler(socketserver.StreamRequestHandler):
                     cepoch, = struct.unpack_from(">i", req, pos)
                     broker.commits.append(time.monotonic())
                     broker.commit_epochs.append(cepoch)
-                    if broker.mode.startswith("epoch-"):
+                    if broker.mode.startswith("epoch-") or broker.mode in FENCED_QUEUE_MODES:
                         _, pos = string(req, pos + 4)
                         _, pos = string(req, pos + 2)
                         broker.offset_epochs.append(struct.unpack_from(">iqi", req, pos + 1))
@@ -603,7 +643,7 @@ def check(mode):
             ssl_ctx, cert_path = make_tls_context(tmpdir)
             extra_env = {"SECURITY_PROTOCOL": "SSL", "SSL_TRUSTSTORE_LOCATION": cert_path}
         broker = stack.enter_context(Broker(mode.removesuffix("-legacy"), ssl_context=ssl_ctx))
-        if mode in ("leader", "healthy", "partition-bound", "follow-partition", "reset-fair", "short-heartbeat-coord-failover", "short-heartbeat-rediscover-alt-broker", "short-heartbeat-rediscover-silent-broker") or mode.startswith("position-"):
+        if mode in ("leader", "healthy", "partition-bound", "follow-partition", "reset-fair", "idle-late-other-broker", "short-heartbeat-coord-failover", "short-heartbeat-rediscover-alt-broker", "short-heartbeat-rediscover-silent-broker") or mode.startswith("position-"):
             broker.secondary = stack.enter_context(Broker(mode, broker))
             threading.Thread(target=broker.secondary.serve_forever, daemon=True).start()
         if mode == "position-slow-leaders":
@@ -611,14 +651,20 @@ def check(mode):
             broker.tertiary.node = 3
             threading.Thread(target=broker.tertiary.serve_forever, daemon=True).start()
         threading.Thread(target=broker.serve_forever, daemon=True).start()
-        if mode == "throttle-idle":
+        if mode == "idle-slow-offset-fetch":
+            flags = ["--idle", "100ms", "-n", "1"]
+        elif mode in FENCED_QUEUE_MODES:
+            flags = ["--idle", "100ms"]
+        elif mode == "idle-late-other-broker":
+            flags = ["--idle", "100ms"]
+        elif mode == "throttle-idle":
             flags = ["--idle", "200ms"]
         elif mode in ("reset", "reset-fail"):
             flags = ["--idle", "2m", "-n", "1"]
         elif mode == "assignment":
             flags = ["-v", "--idle", "20s", "-n", "4"]
         elif mode.startswith("position-"):
-            flags = ["--idle", "2s" if mode == "position-slow-leaders" else "300ms", "-n", "3" if mode == "position-slow-leaders" else "4" if mode == "position-timeout" else "1"]
+            flags = ["--idle", "2s" if mode in ("position-slow-leaders", "position-timeout") else "300ms", "-n", "3" if mode == "position-slow-leaders" else "4" if mode == "position-timeout" else "1"]
         elif "-connection" in mode:
             flags = ["--idle", "20s", "-n", "3"]
         elif mode == "healthy":
@@ -634,17 +680,53 @@ def check(mode):
         else:
             flags = ["--idle", "20s", "-n", "1"]
         host = "localhost" if mode.endswith("-tls") else "127.0.0.1"
-        result = subprocess.run(
-            [sys.argv[1], "consume", *([] if mode == "throttle-idle" or mode.endswith("-legacy") else ["-g", "g"]), *([] if mode == "position-latest" else ["-B"]), *flags, "--json", "example"],
-            env={**os.environ, "BOOTSTRAP_SERVERS": f"{host}:{broker.server_address[1]}", **extra_env},
-            capture_output=True, text=True, timeout=65,
-        )
+        args = [sys.argv[1], "consume", *([] if mode == "throttle-idle" or mode.endswith("-legacy") else ["-g", "g"]), *([] if mode == "position-latest" else ["-B"]), *flags, "--json", "example"]
+        env = {**os.environ, "BOOTSTRAP_SERVERS": f"{host}:{broker.server_address[1]}", **extra_env}
+        if mode == "idle-late-other-broker":
+            with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as consumer:
+                broker.consumer = consumer
+                try:
+                    stdout, stderr = consumer.communicate(timeout=5)
+                finally:
+                    if consumer.poll() is None:
+                        consumer.kill()
+                        consumer.wait()
+                result = subprocess.CompletedProcess(args, consumer.returncode, stdout, stderr)
+        else:
+            result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=65)
         broker.shutdown()
         if broker.secondary:
             broker.secondary.shutdown()
         if broker.tertiary:
             broker.tertiary.shutdown()
         rows = [json.loads(line) for line in result.stdout.splitlines()]
+        if mode == "idle-late-other-broker":
+            assert result.returncode == 0 and not rows and not broker.commits, (result, broker.commits)
+            assert broker.fetch_nodes == [1], broker.fetch_nodes
+            print("PASS group recovery", mode, flush=True)
+            return
+        if mode == "idle-slow-offset-fetch":
+            assert broker.slow_offset_fetch_done, result.stderr
+            assert result.returncode == 0 and not rows and not broker.fetches and not broker.commits, (result, broker.fetches, broker.commits)
+            print("PASS group recovery", mode, flush=True)
+            return
+        if mode == "idle-fenced-failed-list":
+            assert broker.fence_requests == 1, broker.fence_requests
+            assert result.returncode == 0 and not rows and not broker.fetches and not broker.commits, (result, broker.fetches, broker.commits)
+            assert "kite: warning: group 'g': queued records deferred for example partition 0; no idle offset fence available" in result.stderr, result.stderr
+            print("PASS group recovery", mode, flush=True)
+            return
+        if mode in FENCED_QUEUE_MODES:
+            if mode == "idle-fenced-slow-list":
+                assert broker.fence_requests == 2, broker.fence_requests
+                assert "queued records deferred" not in result.stderr, result.stderr
+            assert result.returncode == 0 and [r["offset"] for r in rows] == [0], result
+            assert len(broker.fetches) == 1 and all(p == 0 and offset == 1 for p, offset, _ in broker.offset_epochs), (broker.fetches, broker.offset_epochs)
+            assert broker.offset_epochs, result.stderr
+            delay = broker.commits[0] - broker.fetches[0]
+            assert delay < 0.15, f"fenced Fetch delayed the commit by {delay:.3f}s"
+            print("PASS group recovery", mode, flush=True)
+            return
         if mode.startswith("epoch-"):
             expected = [] if mode == "epoch-unknown" else [(b"example", 0, 1, 0)]
             assert broker.epoch_queries == expected, (broker.epoch_queries, result.stderr)
@@ -861,6 +943,12 @@ if not sys.argv[2:] or sys.argv[2:] == ["hints"]:
     check_hints()
 if sys.argv[2:] == ["hints"]:
     sys.exit(0)
+
+if len(sys.argv) == 2:
+    check("idle-late-other-broker")
+    check("idle-slow-offset-fetch")
+    for mode in FENCED_QUEUE_MODES:
+        check(mode)
 
 with concurrent.futures.ThreadPoolExecutor() as pool:
     list(pool.map(check, sys.argv[2:] or ("epoch-divergent", "epoch-resume", "epoch-unknown", "position-slow-leaders", "position-backlog", "position-latest", "position-timeout", "partition-connection", "partition-connection-legacy", "request-connection", "transport-connection", "assignment", "leader", "healthy", "short-heartbeat", "short-heartbeat-slow-coordinator", "short-heartbeat-slow-107ms", "short-heartbeat-slow-125ms", "short-heartbeat-slow-130ms", "short-heartbeat-slow-350ms", "short-heartbeat-slow-125ms-revoke", "short-heartbeat-slow-leader", "short-heartbeat-session", "short-heartbeat-session-slow-leader", "short-heartbeat-lost-reply", "short-heartbeat-lost-reply-tls", "short-heartbeat-lost-reply-below-min", "short-heartbeat-lost-reply-after-slow", "short-heartbeat-fragmented-reply", "short-heartbeat-1000ms-slow", "short-heartbeat-fence-during-fetch", "short-heartbeat-fence-commit-backoff", "short-heartbeat-revoke-during-fetch", "short-heartbeat-coord-failover", "short-heartbeat-rediscover-alt-broker", "short-heartbeat-rediscover-silent-broker", "short-heartbeat-slow-metadata", "short-heartbeat-metadata-fallback-socket", "short-heartbeat-slow-offset-fetch", "short-heartbeat-1ms", "short-heartbeat-2ms", "partition-bound", "reset", "reset-fail", "reset-fair", "throttle-idle", "adoption", "metadata", "offsets", "idle-confirmed", "idle-unconfirmed", "bounded", "commit-bound", "follow-commit", "follow-fetch", "follow-partition", "follow-coordinator", "no-join", "no-join-heartbeat", "follow-join")))

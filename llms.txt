@@ -86,6 +86,7 @@ kite consume [OPTIONS] [@CLUSTER] TOPIC   records on stdout
 -f, --follow                    follow new records without an idle timeout; still honors --max
 Standalone --follow stops on a changed topic ID. Restart with -B to read the replacement from the start.
 --max stops before decoding further records. Standalone --idle limits the broker wait. Leader recovery can take one extra idle interval, capped at 1s.
+With --group and --idle, Kite snapshots end offsets before the assignment starts the idle clock. If setup uses up the window before any Fetch, Kite makes a bounded zero-wait check below those offsets. Records at or beyond the snapshot are left for a later read. A partition without a usable snapshot is skipped during this check, with a warning on stderr that queued records were deferred.
 Group commits include batch leader epochs. If the broker supports OffsetForLeaderEpoch v4, Kite checks known epochs on resume and leader change and stops on log divergence. Older commits with epoch -1 resume by offset.
 --read-uncommitted              include open and aborted transactional records
 --json                          UTF-8 JSON per record; invalid UTF-8 key/value/header bytes use sibling *_b64 fields (standard padded base64), safe for jq

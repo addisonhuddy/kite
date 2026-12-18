@@ -107,6 +107,42 @@ def stop(item):
     assert item[0].wait(timeout=40) == 130, item[2].read_text()
 
 
+def check_first_fetch_idle():
+    topic = "kite-group-idle"
+    group = f"{topic}-group"
+    run("topic", "create", "-p", "1", topic)
+    produce(topic, 0, 1)
+    for idle in ("1ms", "2ms"):
+        tiny_group = f"{group}-{idle}"
+        assert [r["offset"] for r in consume(tiny_group, topic, "-B", "--idle", idle)] == [0]
+        assert rows(run("group", "describe", tiny_group, "--json"))[0]["committed"] == 1
+    assert [r["offset"] for r in consume(group, topic, "-B", "--idle", "100ms")] == [0]
+
+    log = root / f"{topic}.err"
+    with log.open("w") as errors, subprocess.Popen(
+            [kite, "consume", "-v", "-g", group, "--idle", "100ms", "--json", topic],
+            stdout=subprocess.PIPE, stderr=errors, text=True) as consumer:
+        try:
+            deadline = time.monotonic() + 15
+            while "assignment 1 partition(s)" not in log.read_text():
+                assert consumer.poll() is None and time.monotonic() < deadline, log.read_text()
+                time.sleep(0.005)
+            time.sleep(0.3)
+            stopped_before_produce = consumer.poll() == 0
+            produce(topic, 1, 2)
+            output, _ = consumer.communicate(timeout=5)
+            assert stopped_before_produce and not output, (output, log.read_text())
+        finally:
+            if consumer.poll() is None:
+                consumer.kill()
+                consumer.wait()
+
+    description = rows(run("group", "describe", group, "--json"))[0]
+    assert (description["committed"], description["end"], description["lag"]) == (1, 2, 1), description
+    assert [r["offset"] for r in consume(group, topic, "--idle", "100ms")] == [1]
+    print("PASS group first fetch honors idle without consuming or committing a late record", flush=True)
+
+
 def prepare_transaction_fixture():
     docker = ["docker", "exec", "kite-e2e-kafka"]
     jar_path = subprocess.check_output(
@@ -306,6 +342,8 @@ try:
     assert consume("kite-latest", topic, "--idle", "2s") == []
     assert consume("kite-earliest", topic, "-B", "-n", "1", "--idle", "10s")[0]["offset"] == 0
     print("PASS groups resume/max and earliest/latest without commits", flush=True)
+
+    check_first_fetch_idle()
 
     latest = subprocess.run(
         [kite, "consume", "-g", "kite-latest-preview", "--idle", "1s", topic],
