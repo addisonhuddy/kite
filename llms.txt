@@ -24,9 +24,12 @@ curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/main/install.sh |
 Options: --bin-dir DIR (or KITE_BIN_DIR), --version vX.Y.Z (or KITE_VERSION). Release checksums (SHA256SUMS) are verified.
 From source: zig build (Zig 0.16.x).
 
+Help: `kite --help` shows the overview. `kite help COMMAND`, `kite --help COMMAND`, and `kite COMMAND --help` show command help. Leading -h/--help never runs the command. `kite --version` / `kite -V` takes no extra arguments.
+
 ## Configure
 
-Precedence: flags > selected cluster settings > environment > YAML defaults or properties file > built-in defaults.
+Precedence: flags > selected cluster settings > environment > shared YAML settings or properties file > built-in defaults.
+Cluster selection: @NAME > KITE_TARGET > saved current > YAML `default:`.
 Validate security.protocol and sasl.mechanism after applying overrides. Ignored tuning values preserve shared defaults.
 -b HOST:PORT[,HOST:PORT]        brokers, e.g. '[::1]:9092'
 BOOTSTRAP_SERVERS               brokers
@@ -38,7 +41,7 @@ SSL_TRUSTSTORE_LOCATION         optional PEM CA bundle
 @NAME                           named cluster from kite.yaml's `clusters:` (this run only)
 kite cluster                    interactive picker (TTY) or the same output as `list`
 kite cluster list [--json]      list clusters, `*` marks the effective one; never connects
-kite cluster set NAME           store NAME as the current cluster (beats `default:`)
+kite cluster set NAME           store NAME as current (below KITE_TARGET, above `default:`)
 kite cluster init [@NAME]       wizard: add a cluster; prompt defaults to @NAME or KITE_TARGET
 kite topic list -v              verbose: prints which config sources were used
 kite update [VERSION]           replace this binary with the latest (or VERSION) GitHub release
@@ -49,7 +52,9 @@ kite produce [OPTIONS] [@CLUSTER] TOPIC   one stdin line = one record
   value                         plain value
   key<TAB>value                 keyed record
   key<TAB>name: v<TAB>value     with headers
---json                          JSON records; non-string value sent verbatim; key_b64/value_b64 and array-header value_b64 decode padded standard base64
+--format value                  Use the whole input line as the record value (including raw JSON; tabs are literal)
+--json                          JSON envelopes with required value or value_b64 and optional key and headers; non-string value sent verbatim; key_b64/value_b64 and array-header value_b64 decode padded standard base64
+JSON envelopes ignore consume metadata (topic, partition, offset, timestamp) and warn once per other unknown top-level field, up to 16 distinct fields. Use --format value for raw JSON objects, even if they have a field called value.
 --csv [--key COL]               RFC 4180 CSV rows -> JSON object values, unique header names, optional UTF-8 BOM and key column
 --require-existing              fail if the topic is missing; never prompt or create it
 -H 'name: value'                header on every record (repeatable)
@@ -66,6 +71,7 @@ kite topic create [-p N] [-r N] [-s KEY=VALUE]... [--if-not-exists] TOPIC
 kite topic update [-p N] [--set KEY=VALUE]... [--unset KEY]... TOPIC   (partitions can only grow)
 Combined updates validate settings first and skip growth if N is already satisfied. Retry settings alone after partial success.
 kite topic delete [-y] [--if-exists] TOPIC...   -y required when stderr is not a terminal
+The interactive delete prompt shows the selected cluster (if named) and effective bootstrap brokers, marking any -b override.
 
 ## Consume
 
@@ -105,6 +111,8 @@ Configure them separately: kite uses `BOOTSTRAP_SERVERS`; wing uses `SCHEMA_REGI
 ## Examples
 
 printf 'hello\n' | kite produce -b localhost:9092 events
+printf '%s\n' '{"id":1,"value":"sale","price":100}' | kite produce --format value events
+printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --json events
 kite consume -B -n 100 --idle 3s events
 kite consume -B --json events | jq -c .value
 

@@ -34,11 +34,16 @@ _kite() {
         _arguments -s \
             '(-V --version)'{-V,--version}'[print version]' \
             '(-h --help)'{-h,--help}'[show help]' \
-            '1:command:(produce p consume c cluster topic group update)'
+            '1:command:(produce p consume c cluster topic group update help)'
         return
     fi
 
     case "$words[2]" in
+        help)
+            if (( CURRENT == 3 )); then
+                compadd produce p consume c cluster topic group update
+            fi
+            ;;
         consume | c)
             _arguments -s $shared \
                 '(-g --group)'{-g,--group}'[join consumer group]:group:' \
