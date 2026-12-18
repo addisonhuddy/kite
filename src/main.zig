@@ -940,7 +940,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     defer stats.deinit();
     live_stats = &stats;
     stats.clear_before_output = stdout_tty;
-    stats.waiting_hint = switch (consume.start) {
+    stats.waiting_hint = if (consume.group != null) " (awaiting a group assignment)" else switch (consume.start) {
         .latest => " (new records only; use -B for history)",
         .earliest => " from the beginning",
         .offset => " from the given offset",
@@ -954,6 +954,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
             std.debug.print("kite: consuming '{s}' until Ctrl-C\n", .{topic_name});
     }
     installSignalHandlers();
+    var diagnostics: consumer.Diagnostics = .{};
     const consumed = consumer.run(&cli, .{
         .topic = topic_name,
         .group = consume.group,
@@ -966,6 +967,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         .idle_ms = idle_ms,
         .format = consume.common.format,
         .stats = &stats,
+        .diagnostics = &diagnostics,
         .stop = &interrupted,
         .sink_closed = stdoutClosed,
         .color = stdout_color,
@@ -1019,11 +1021,37 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
             std.debug.print("{d} record(s) consumed from '{s}'{s}\n", .{ consumed, topic_name, old_reason });
         stats.finish();
     }
-    if (consumed == 0 and !stats.live and !quiet) {
-        if (consume.start == .latest)
+    if (consumed == 0 and !quiet) {
+        if (consume.group) |group| {
+            if (!diagnostics.assignment_seen) {
+                note("no records arrived; the group did not receive a partition assignment", .{});
+            } else if (!diagnostics.saved and !diagnostics.fresh and !diagnostics.pending) {
+                note("no records arrived; this group member has no partitions assigned", .{});
+            }
+            if (diagnostics.saved) {
+                if (diagnostics.fresh or diagnostics.pending)
+                    note("the group resumed some partitions at saved offsets; inspect them with kite group describe {s}", .{group})
+                else
+                    note("no records arrived; the group resumed at its saved offsets; inspect them with kite group describe {s}", .{group});
+                note("preview history without changing group offsets: kite consume -B -n 10 --idle 3s {s}", .{topic_name});
+            }
+            if (diagnostics.fresh) {
+                if (consume.start == .latest)
+                    note("assigned partitions without saved offsets started at latest; use -B to read their history", .{})
+                else
+                    note("assigned partitions without saved offsets started from the beginning", .{});
+            }
+            if (diagnostics.pending) {
+                if (diagnostics.unstable_commit)
+                    note("some group offsets are waiting for a transactional commit to resolve; use --follow to wait", .{})
+                else
+                    note("some assigned partitions did not resolve their starting offsets", .{});
+            }
+        } else if (!stats.live and consume.start == .latest) {
             note("no records arrived; consume starts at the latest offset, use -B to read existing records", .{});
-        if (std.mem.eql(u8, reason, "idle timeout") and consume.isolation == .read_committed)
-            note("open transactions can hide records even with -B; use --follow to wait for them to resolve", .{});
+        }
+        if (std.mem.eql(u8, reason, "idle timeout") and diagnostics.hidden_records)
+            note("open transactions are hiding records; use --follow to wait for them to resolve", .{});
     }
     cli.deinit();
     std.process.exit(if (stopped_by_signal) 130 else 0);

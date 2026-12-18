@@ -103,6 +103,11 @@ When a transaction is updating a group's offsets, `kite consume -g GROUP` waits
 for the transaction to commit or abort before resuming those partitions.
 It can still read from partitions with stable offsets.
 
+`-B` starts at the beginning only for group partitions without a saved offset.
+For a caught-up group, inspect offsets with `kite group describe GROUP` or run
+`kite consume -B -n 10 --idle 3s TOPIC` without `-g` to preview history without
+changing group offsets.
+
 For compatible brokers, `kite topic list` requires Metadata v12 after the
 connection handshake. Produce and Fetch are checked for their respective commands.
 

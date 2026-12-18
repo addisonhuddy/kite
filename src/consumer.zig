@@ -30,6 +30,7 @@ pub const Options = struct {
     /// Record output shape; `auto` sniffs keys/headers like the producer.
     format: format_mod.Format = .auto,
     stats: ?*stats.Stats = null,
+    diagnostics: ?*Diagnostics = null,
     /// Set asynchronously (e.g. by a SIGINT handler) to stop after the
     /// current fetch round.
     stop: ?*const std.atomic.Value(bool) = null,
@@ -38,6 +39,49 @@ pub const Options = struct {
     sink_closed: ?*const fn () bool = null,
     /// Colorize record output (keys, headers, JSON syntax) for a terminal.
     color: bool = false,
+};
+
+pub const Diagnostics = struct {
+    assignment_seen: bool = false,
+    saved: bool = false,
+    fresh: bool = false,
+    pending: bool = false,
+    unstable_commit: bool = false,
+    hidden_records: bool = false,
+
+    fn summarize(assignment_seen: bool, cursors: []const Cursor) Diagnostics {
+        var result: Diagnostics = .{ .assignment_seen = assignment_seen };
+        for (cursors) |cursor| {
+            if (cursor.awaiting_position) {
+                result.pending = true;
+            } else if (cursor.resumed) {
+                result.saved = true;
+            } else {
+                result.fresh = true;
+            }
+            result.unstable_commit = result.unstable_commit or cursor.unstable_commit;
+            result.hidden_records = result.hidden_records or cursor.hidden_records;
+        }
+        return result;
+    }
+
+    fn waitingHint(d: Diagnostics, start: Options.Start) []const u8 {
+        if (!d.assignment_seen) return " (awaiting a group assignment)";
+        if (d.pending) return if (d.unstable_commit)
+            " (some group offsets are unstable)"
+        else
+            " (resolving group offsets)";
+        if (d.saved and d.fresh) return if (start == .earliest)
+            " (saved offsets and the beginning of uncommitted partitions)"
+        else
+            " (saved offsets and the end of uncommitted partitions)";
+        if (d.saved) return " (resumed at saved group offsets)";
+        if (d.fresh) return if (start == .earliest)
+            " from the beginning (no saved group offsets)"
+        else
+            " from the end (no saved group offsets)";
+        return " (no partitions assigned)";
+    }
 };
 
 pub const Error = error{
@@ -62,6 +106,9 @@ pub const Cursor = struct {
     awaiting_position: bool = false,
     offsets_fetched: bool = false,
     position_attempted: bool = false,
+    resumed: bool = false,
+    unstable_commit: bool = false,
+    hidden_records: bool = false,
     initial_fetch_pending: bool = false,
     discovery_fetch_pending: bool = false,
     fetch_recovery_deadline: ?std.Io.Timestamp = null,
@@ -92,6 +139,24 @@ const ListPart = struct {
     cursor: *Cursor,
 };
 
+test "group guidance uses current assignment and original offset sources" {
+    var cursors = [_]Cursor{
+        .{ .pidx = 0, .leader = 1, .offset = 7, .resumed = true },
+        .{ .pidx = 1, .leader = 1, .offset = 3, .committed = 3 },
+        .{ .pidx = 2, .leader = 1, .offset = -1, .awaiting_position = true, .unstable_commit = true },
+    };
+    const summarize = Diagnostics.summarize;
+    const expect = std.testing.expectEqualStrings;
+    try expect(" (awaiting a group assignment)", summarize(false, &.{}).waitingHint(.earliest));
+    try expect(" (no partitions assigned)", summarize(true, &.{}).waitingHint(.earliest));
+    try expect(" (resumed at saved group offsets)", summarize(true, cursors[0..1]).waitingHint(.earliest));
+    try expect(" from the beginning (no saved group offsets)", summarize(true, cursors[1..2]).waitingHint(.earliest));
+    try expect(" (saved offsets and the end of uncommitted partitions)", summarize(true, cursors[0..2]).waitingHint(.latest));
+    try expect(" (some group offsets are unstable)", summarize(true, &cursors).waitingHint(.latest));
+    cursors[2].unstable_commit = false;
+    try expect(" (resolving group offsets)", summarize(true, &cursors).waitingHint(.latest));
+}
+
 const FetchPart = struct {
     pidx: i32,
     cursor: *Cursor,
@@ -111,6 +176,9 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     const original_id = c.topic_id;
     var cursors: std.ArrayList(Cursor) = .empty;
     defer cursors.deinit(c.alloc);
+    defer if (opts.diagnostics) |d| {
+        d.* = Diagnostics.summarize(false, cursors.items);
+    };
     for (c.partitions.items) |p| {
         if (opts.partition) |wanted| if (wanted != p.index) continue;
         try cursors.append(c.alloc, .{
@@ -388,6 +456,14 @@ const GroupSession = struct {
     recovery_deadline: ?std.Io.Timestamp = null,
     commit_recovery_deadline: ?std.Io.Timestamp = null,
     last_recovery_warning: ?std.Io.Timestamp = null,
+
+    fn render(s: *const GroupSession) void {
+        const display = s.opts.stats orelse return;
+        if (!display.live) return;
+        if (display.records == 0)
+            display.waiting_hint = Diagnostics.summarize(s.assignment_seen, s.owned.items).waitingHint(s.opts.start);
+        display.maybeRender();
+    }
 
     fn beginAttempt(s: *GroupSession) void {
         s.attempt_started = std.Io.Timestamp.now(s.c.io, .awake);
@@ -930,9 +1006,12 @@ const GroupSession = struct {
                 if (!cursor.awaiting_position or cursor.offsets_fetched) continue;
                 for (fetched.offsets) |offset| if (offset.partition == cursor.pidx) {
                     if (offset.code == .unstable_offset_commit) {
+                        cursor.unstable_commit = true;
                         if (s.positions_pending_initial) s.c.vlog("group '{s}': waiting for stable offsets on partition {d}", .{ s.opts.group.?, cursor.pidx });
                         break;
                     }
+                    cursor.unstable_commit = false;
+                    cursor.resumed = offset.offset >= 0;
                     cursor.offset = offset.offset;
                     cursor.committed = offset.offset;
                     cursor.position_epoch = if (offset.offset >= 0) offset.leader_epoch else -1;
@@ -1483,6 +1562,9 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     const now = std.Io.Timestamp.now(c.io, .awake);
     var session: GroupSession = .{ .c = c, .opts = opts, .member = std.fmt.bytesToHex(random, .lower), .last_heartbeat = now, .last_record = now };
     defer session.owned.deinit(c.alloc);
+    defer if (opts.diagnostics) |d| {
+        d.* = Diagnostics.summarize(session.assignment_seen, session.owned.items);
+    };
     defer session.deinitPending();
     defer session.leave();
     c.wait_hook = session.waitHook();
@@ -1562,6 +1644,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             continue;
         }
         if (session.owned.items.len == 0) {
+            session.render();
             c.sleep(@min(50, @max(1, session.interval / 4)));
             continue;
         }
@@ -1583,6 +1666,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             const idx = (leader_index +% offset) % session.owned.items.len;
             if (session.fetchReady(session.owned.items[idx])) break idx;
         } else {
+            session.render();
             if (!session.positions_pending_initial) _ = retry.pause(c);
             continue;
         };
@@ -1655,7 +1739,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             continue;
         };
         session.stale_retries = 0;
-        if (opts.stats) |s| s.maybeRender();
+        session.render();
         if (failed) {
             if (!retry.pause(c)) {
                 session.heartbeat_due = true;
@@ -2325,6 +2409,8 @@ fn decodeFetch(
                 c.setErr("fetch partition {d}: read-committed response with records has invalid last stable offset {d}", .{ pidx, last_stable_offset });
                 return error.FetchFailed;
             }
+            part.cursor.hidden_records = opts.isolation == .read_committed and last_stable_offset >= 0 and
+                @max(last_stable_offset, part.cursor.offset) < high_watermark;
             var range = Range{};
             var next_from_batches: ?i64 = null;
             var limited = false;

@@ -16,6 +16,8 @@ Scope: produce, consume, topic management (list/create/delete/update), consumer 
 
 On assignment, group consumers wait for pending transactional offset commits to resolve before resuming, even with `--read-uncommitted`. Use `-v` to see when Kite is waiting for stable offsets. `kite group describe` can still show the last committed position during the wait.
 
+Empty group reads distinguish saved offsets, partitions without saved offsets, and no assigned partitions. Inspect saved offsets with `kite group describe GROUP`; preview history without changing the group's offsets with `kite consume -B -n 10 --idle 3s TOPIC` (no `-g`). Transaction hints require broker evidence of hidden records or an unstable offset commit.
+
 Use one isolation mode per group. Mixing the default with --read-uncommitted can commit past records still hidden from read-committed members and make lag misleading. To replay after switching isolation modes, use a fresh group with -B; existing groups resume committed offsets.
 
 ## Install
