@@ -71,15 +71,15 @@ kite consume [OPTIONS] [@CLUSTER] TOPIC   records on stdout
 -g, --group GROUP               join a Kafka 4.0 consumer group and resume committed offsets
 -B, --from-beginning            earliest offset (with -g, only where no offset is committed)
 --offset N  --partition P       start offset / single partition
--n, --max N                     stop after N records
+-n, --max N                     stop after N records; can wait indefinitely
 -t, --idle DUR                  stop after DUR without records (3s, 500ms, 1m)
--f, --follow                    never stop on idle
+-f, --follow                    follow new records without an idle timeout; still honors --max
 Standalone --follow stops on a changed topic ID. Restart with -B to read the replacement from the start.
 --max stops before decoding further records. Standalone --idle limits the broker wait. Leader recovery can take one extra idle interval, capped at 1s.
 Group commits include batch leader epochs. If the broker supports OffsetForLeaderEpoch v4, Kite checks known epochs on resume and leader change and stops on log divergence. Older commits with epoch -1 resume by offset.
 --read-uncommitted              include open and aborted transactional records
 --json                          UTF-8 JSON per record; invalid UTF-8 key/value/header bytes use sibling *_b64 fields (standard padded base64), safe for jq
-Default when stdout is a pipe or file and --max, --idle, and --follow are absent: stop after 5 s idle. Pair --max with --idle to bound empty reads.
+Default when stdout is a pipe or file and --max, --idle, and --follow are absent: stop after 5 s idle. Pair --max with --idle 3s to bound empty reads.
 Without a start offset or a group commit, consume starts at the latest offset for the selected isolation level.
 Default isolation since v0.5.0, also with -g: read committed (stop at the last stable offset and skip aborted transactions). --read-uncommitted reads to the high watermark. Neither mode prints transaction markers.
 An open transaction can hold records behind the last stable offset even with -B: consume may exit 0 with no records and an (idle timeout) summary (suppressed by -q). Use --follow instead of --idle to keep waiting for the transaction to resolve.

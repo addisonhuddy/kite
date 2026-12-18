@@ -72,10 +72,13 @@ Changing the partition count can move a key and affect ordering.
 
 ### Consumer limits and recovery
 
-`--max` stops decoding at the last requested record. Independent consumers
-bound each Fetch by the remaining idle time. During leader recovery, metadata
-and a zero-wait Fetch can take up to one extra idle interval, capped at one
-second. A standalone `--follow` exits with an error if the topic ID changes.
+`--max` stops decoding at the last requested record and disables the default
+5 s idle timeout for piped or redirected output. It can wait indefinitely for
+the requested count; pair it with `--idle 3s` to stop early if no record arrives
+for 3 seconds. Independent consumers bound each Fetch by the remaining idle
+time. During leader recovery, metadata and a zero-wait Fetch can take up to
+one extra idle interval, capped at one second. A standalone `--follow` exits
+with an error if the topic ID changes.
 Run again with `-B` to read the replacement topic from the beginning.
 
 Group consumers commit the leader epoch of the last consumed batch. On

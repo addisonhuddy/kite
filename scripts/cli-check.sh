@@ -46,6 +46,11 @@ cmp -s "$TMP/root-help.out" "$TMP/root-short-help.out" || {
     exit 1
 }
 run_case consume-help 0 nonempty empty consume --help
+grep -q -- '--max MAX.*can wait indefinitely' "$TMP/consume-help.out" &&
+    grep -q -- 'Pair with --idle 3s to bound empty reads' "$TMP/consume-help.out" || {
+    echo "FAIL consume help omits how --max affects idle waits"
+    exit 1
+}
 grep -q -- '--read-uncommitted' "$TMP/consume-help.out" || {
     echo "FAIL consume help omits --read-uncommitted"
     exit 1

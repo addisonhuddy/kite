@@ -14,6 +14,32 @@ pub fn fmtBytes(value: u64, buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "{d:.1} GiB", .{@as(f64, @floatFromInt(value)) / (1024.0 * 1024.0 * 1024.0)}) catch buf[0..0];
 }
 
+pub const ConsumeLimits = struct {
+    max_records: ?u64,
+    idle_ms: ?u64,
+    follow: bool,
+    default_idle: bool,
+
+    fn modeText(limits: ConsumeLimits, buf: []u8) []const u8 {
+        if (limits.idle_ms) |ms| {
+            return std.fmt.bufPrint(buf, "idle timeout: {d} ms{s}", .{
+                ms, if (limits.default_idle) " (default for non-terminal stdout)" else "",
+            }) catch unreachable;
+        }
+        if (limits.follow) return "--follow (no idle timeout)";
+        if (limits.max_records != null) return "no idle timeout";
+        return "Ctrl-C to stop";
+    }
+
+    pub fn writeVerbose(limits: ConsumeLimits, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (limits.max_records) |max| {
+            try w.print("; stop after {d} record{s}", .{ max, if (max == 1) "" else "s" });
+        }
+        var mode_buf: [80]u8 = undefined;
+        try w.print("; {s}", .{limits.modeText(&mode_buf)});
+    }
+};
+
 /// Live progress on stderr plus a final summary. `live` turns on the
 /// self-updating status line; `clear_before_output` additionally erases it
 /// before each record is written so it never interleaves with data when
@@ -23,6 +49,7 @@ pub const Stats = struct {
     topic: []const u8,
     /// Short description of what is being waited for, e.g. "from latest".
     waiting_hint: []const u8 = "",
+    consume_limits: ?ConsumeLimits = null,
     started: std.Io.Timestamp,
     last_render: std.Io.Timestamp,
     win_start: std.Io.Timestamp,
@@ -115,13 +142,26 @@ pub const Stats = struct {
         const now = std.Io.Timestamp.now(s.io, .awake);
         if (s.shown and s.last_render.durationTo(now).toNanoseconds() < 250_000_000) return;
         s.last_render = now;
+        var line: [384]u8 = undefined;
+        const text = s.progressLine(&line, now) catch return;
+        std.debug.print("{s}", .{text});
+        s.shown = true;
+    }
+
+    fn progressLine(s: *Stats, line: []u8, now: std.Io.Timestamp) error{NoSpaceLeft}![]const u8 {
         const rate = s.rates(now);
         var b1: [32]u8 = undefined;
         var b2: [32]u8 = undefined;
         var b3: [32]u8 = undefined;
         var offset_buf: [48]u8 = undefined;
-        var line: [256]u8 = undefined;
-        const count = fmtCount(s.records, &b1);
+        var count_buf: [44]u8 = undefined;
+        var mode_buf: [80]u8 = undefined;
+        var waiting_buf: [48]u8 = undefined;
+        const max_records = if (s.consume_limits) |limits| limits.max_records else null;
+        const count = if (max_records) |max|
+            try std.fmt.bufPrint(&count_buf, "{d} of {d}", .{ s.records, max })
+        else
+            fmtCount(s.records, &b1);
         const msg_rate = fmtCount(@intFromFloat(@max(0, rate.records)), &b2);
         const byte_rate = fmtBytes(@intFromFloat(@max(0, rate.bytes)), &b3);
         const elapsed = s.started.durationTo(now).toNanoseconds();
@@ -132,16 +172,24 @@ pub const Stats = struct {
         const bold = if (c) term.bold else "";
         const dim = if (c) term.dim else "";
         const reset = if (c) term.reset else "";
-        const text = if (s.records == 0)
-            std.fmt.bufPrint(&line, "\r\x1b[K{s}{s}{s}  {s}waiting for records{s}{s}{s}  {d:.1}s  {s}Ctrl-C to stop{s}", .{
-                cyan, s.topic, reset, dim, s.waiting_hint, spinner(elapsed), reset, secs, dim, reset,
-            }) catch return
-        else
-            std.fmt.bufPrint(&line, "\r\x1b[K{s}{s}{s}  {s}{s:>6}{s} msgs  {s}{s:>6}{s} msg/s  {s}{s:>10}{s}/s{s}  {d:.1}s", .{
-                cyan, s.topic, reset, bold, count, reset, bold, msg_rate, reset, bold, byte_rate, reset, offset, secs,
-            }) catch return;
-        std.debug.print("{s}", .{text});
-        s.shown = true;
+        const mode = if (s.consume_limits) |limits| limits.modeText(&mode_buf) else "";
+        if (s.records == 0) {
+            const waiting = if (max_records) |max|
+                try std.fmt.bufPrint(&waiting_buf, "waiting for {d} record{s}", .{ max, if (max == 1) "" else "s" })
+            else
+                "waiting for records";
+            const wait_mode = if (mode.len == 0) "Ctrl-C to stop" else mode;
+            return std.fmt.bufPrint(line, "\r\x1b[K{s}{s}{s}  {s}{s}{s}{s}{s}  {d:.1}s  {s}{s}{s}", .{
+                cyan, s.topic, reset, dim, waiting, s.waiting_hint, spinner(elapsed), reset, secs, dim, wait_mode, reset,
+            });
+        }
+        const mode_sep = if (mode.len == 0) "" else "  ";
+        const mode_start = if (mode.len == 0) "" else dim;
+        const mode_end = if (mode.len == 0) "" else reset;
+        return std.fmt.bufPrint(line, "\r\x1b[K{s}{s}{s}  {s}{s:>6}{s} msgs  {s}{s:>6}{s} msg/s  {s}{s:>10}{s}/s{s}  {d:.1}s{s}{s}{s}{s}", .{
+            cyan,     s.topic,    reset, bold,     count, reset, bold, msg_rate, reset, bold, byte_rate, reset, offset, secs,
+            mode_sep, mode_start, mode,  mode_end,
+        });
     }
 
     fn spinner(elapsed_ns: i128) []const u8 {
@@ -282,6 +330,54 @@ test "formats counts and bytes" {
     try std.testing.expectEqualStrings("1.5M", fmtCount(1_500_000, &count));
     try std.testing.expectEqualStrings("1.0 KiB", fmtBytes(1024, &bytes));
     try std.testing.expectEqualStrings("1.0 MiB", fmtBytes(1024 * 1024, &bytes));
+}
+
+test "consume progress shows record cap and exit condition" {
+    var st = Stats.init(std.testing.io, "events", false);
+    defer st.deinit();
+    st.waiting_hint = " (new records only; use -B for history)";
+    st.consume_limits = .{ .max_records = 1, .idle_ms = null, .follow = false, .default_idle = false };
+    var buf: [384]u8 = undefined;
+    var text = try st.progressLine(&buf, st.started);
+    try std.testing.expect(std.mem.indexOf(u8, text, "waiting for 1 record (new records only; use -B for history)") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "no idle timeout"));
+
+    st.add(2, 10);
+    st.consume_limits = .{ .max_records = 5, .idle_ms = 3000, .follow = false, .default_idle = false };
+    text = try st.progressLine(&buf, st.started);
+    try std.testing.expect(std.mem.indexOf(u8, text, "2 of 5 msgs") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "idle timeout: 3000 ms"));
+
+    st.consume_limits = .{ .max_records = null, .idle_ms = null, .follow = true, .default_idle = false };
+    text = try st.progressLine(&buf, st.started);
+    try std.testing.expect(std.mem.endsWith(u8, text, "--follow (no idle timeout)"));
+}
+
+test "verbose consume limits show the cap and effective idle timeout" {
+    const cases: []const struct { limits: ConsumeLimits, expected: []const u8 } = &.{
+        .{
+            .limits = .{ .max_records = 1, .idle_ms = null, .follow = false, .default_idle = false },
+            .expected = "; stop after 1 record; no idle timeout",
+        },
+        .{
+            .limits = .{ .max_records = 5, .idle_ms = 3000, .follow = false, .default_idle = false },
+            .expected = "; stop after 5 records; idle timeout: 3000 ms",
+        },
+        .{
+            .limits = .{ .max_records = null, .idle_ms = 5000, .follow = false, .default_idle = true },
+            .expected = "; idle timeout: 5000 ms (default for non-terminal stdout)",
+        },
+        .{
+            .limits = .{ .max_records = 5, .idle_ms = null, .follow = true, .default_idle = false },
+            .expected = "; stop after 5 records; --follow (no idle timeout)",
+        },
+    };
+    var buf: [128]u8 = undefined;
+    for (cases) |case| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try case.limits.writeVerbose(&w);
+        try std.testing.expectEqualStrings(case.expected, w.buffered());
+    }
 }
 
 test "tracks last offset per partition" {
