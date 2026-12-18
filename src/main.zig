@@ -1426,15 +1426,17 @@ fn writeGroupTable(comptime columns: usize, writer: *std.Io.Writer, headers: [co
 fn groupCellWidth(cell: []const u8) usize {
     var codepoints = std.unicode.Utf8View.initUnchecked(cell).iterator();
     var width: usize = 0;
+    var previous_width: usize = 0;
     while (codepoints.nextCodepoint()) |cp| {
-        width += switch (cp) {
+        const cp_width: usize = switch (cp) {
             0x0300...0x036f,
             0x1ab0...0x1aff,
             0x200d,
             0x20d0...0x20ff,
-            0xfe00...0xfe0f,
+            0xfe00...0xfe0e,
             0xfe20...0xfe2f,
             => 0,
+            0xfe0f => @intFromBool(previous_width == 1),
             0x1100...0x115f,
             0x2329...0x232a,
             0x2e80...0x303e,
@@ -1450,6 +1452,8 @@ fn groupCellWidth(cell: []const u8) usize {
             => 2,
             else => 1,
         };
+        width += cp_width;
+        previous_width = if (cp == 0xfe0f) 0 else cp_width;
     }
     return width;
 }
@@ -1592,11 +1596,16 @@ test "group descriptions measure multibyte names in terminal cells" {
 test "emoji and combining marks keep lag values aligned with the header" {
     const emoji = "😀" ** 20;
     const combining = "e\u{0301}" ** 20;
+    const heart = "❤\u{fe0f}" ** 20;
+    const text_heart = "❤\u{fe0e}" ** 20;
     const cases = [_]struct { group: []const u8, group_width: usize, columns: u16, compact: bool, lag_index: usize }{
         .{ .group = emoji, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
         .{ .group = emoji, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
         .{ .group = combining, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
         .{ .group = combining, .group_width = 20, .columns = 160, .compact = false, .lag_index = 68 },
+        .{ .group = heart, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
+        .{ .group = heart, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
+        .{ .group = text_heart, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
     };
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
