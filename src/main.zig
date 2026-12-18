@@ -1428,6 +1428,13 @@ fn groupCellWidth(cell: []const u8) usize {
     var width: usize = 0;
     while (codepoints.nextCodepoint()) |cp| {
         width += switch (cp) {
+            0x0300...0x036f,
+            0x1ab0...0x1aff,
+            0x200d,
+            0x20d0...0x20ff,
+            0xfe00...0xfe0f,
+            0xfe20...0xfe2f,
+            => 0,
             0x1100...0x115f,
             0x2329...0x232a,
             0x2e80...0x303e,
@@ -1438,6 +1445,7 @@ fn groupCellWidth(cell: []const u8) usize {
             0xfe30...0xfe6f,
             0xff01...0xff60,
             0xffe0...0xffe6,
+            0x1f300...0x1faff,
             0x20000...0x3fffd,
             => 2,
             else => 1,
@@ -1579,6 +1587,32 @@ test "group descriptions measure multibyte names in terminal cells" {
     );
     output.clearRetainingCapacity();
     try std.testing.expect(try writeGroupDescription(&output.writer, rows, group, "Empty", 59));
+}
+
+test "emoji and combining marks keep lag values aligned with the header" {
+    const emoji = "😀" ** 20;
+    const combining = "e\u{0301}" ** 20;
+    const cases = [_]struct { group: []const u8, group_width: usize, columns: u16, compact: bool, lag_index: usize }{
+        .{ .group = emoji, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
+        .{ .group = emoji, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
+        .{ .group = combining, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
+        .{ .group = combining, .group_width = 20, .columns = 160, .compact = false, .lag_index = 68 },
+    };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    for (cases) |case| {
+        const rows: []const [8][]const u8 = &.{.{ case.group, "kite-group-resume", "0", "1", "13", "12", "-", "-" }};
+        try std.testing.expectEqual(case.compact, try writeGroupDescription(&output.writer, rows, case.group, "Empty", case.columns));
+        var lines = std.mem.tokenizeScalar(u8, output.written(), '\n');
+        if (case.compact) _ = lines.next().?;
+        const header = lines.next().?;
+        const row = lines.next().?;
+        const value_index = std.mem.indexOf(u8, row, "12").?;
+        const value_cell = if (case.compact) value_index else value_index - case.group.len + case.group_width;
+        try std.testing.expectEqual(case.lag_index, std.mem.indexOf(u8, header, "LAG").?);
+        try std.testing.expectEqual(case.lag_index, value_cell);
+        output.clearRetainingCapacity();
+    }
 }
 
 fn groupLag(committed: i64, end: ?i64) ?i64 {
