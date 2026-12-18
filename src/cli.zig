@@ -232,6 +232,7 @@ fn suggestCommand(name: []const u8) ?[]const u8 {
 /// The first argument that is not a top-level -h/--help/-V/--version flag
 /// names the command; everything after it is left for the command's parser.
 pub fn splitCommand(alloc: std.mem.Allocator, args: []const []const u8) Result(CommandSplit) {
+    if (args.len == 0) return .help;
     var i: usize = 0;
     var want_help = false;
     while (i < args.len) : (i += 1) {
@@ -285,8 +286,9 @@ pub const overview_usage =
 
 const config_help =
     "Configuration:\n" ++
-    "  Flags override environment variables, which override the first\n" ++
-    "  kite.yaml or kite.properties found in: ./, $XDG_CONFIG_HOME/kite/,\n" ++
+    "  Flags override named cluster settings, then environment variables,\n" ++
+    "  then shared settings from the first kite.yaml or kite.properties\n" ++
+    "  found in: ./, $XDG_CONFIG_HOME/kite/,\n" ++
     "  ~/.config/kite/ (kite.yaml wins in each directory).\n" ++
     "  Environment: BOOTSTRAP_SERVERS, SECURITY_PROTOCOL,\n" ++
     "  SASL_MECHANISM, SASL_USERNAME, SASL_PASSWORD,\n" ++
@@ -294,10 +296,16 @@ const config_help =
     "  KITE_TARGET (named cluster).\n" ++
     "  kite.yaml's `clusters:` maps a name to settings; `default:` picks\n" ++
     "  the cluster when @NAME/KITE_TARGET is absent.\n" ++
-    "  Templates are in examples/config/.\n";
+    "  Run 'kite cluster init' to create a kite.yaml.\n";
 
 pub const overview_help =
     "kite - Ultra-lightweight Kafka CLI: produce, consume, and manage topics\n" ++
+    "\n" ++
+    "Quickstart (replace localhost:9092 with your broker; use a fresh topic):\n" ++
+    "  export BOOTSTRAP_SERVERS=localhost:9092\n" ++
+    "  kite topic create --if-not-exists kite-quickstart\n" ++
+    "  printf 'hello\\n' | kite produce kite-quickstart\n" ++
+    "  kite consume -B -n 1 --idle 3s kite-quickstart\n" ++
     "\n" ++
     "Usage:\n" ++
     "  kite produce [OPTIONS] [@CLUSTER] TOPIC   Write stdin records to TOPIC.\n" ++
@@ -315,7 +323,6 @@ pub const overview_help =
     "cluster from kite.yaml for this run only.\n" ++
     "\n" ++
     "Examples:\n" ++
-    "  kite produce events < examples/data/lines.txt\n" ++
     "  kite consume -B -n 1 --idle 3s events\n" ++
     "  kite consume @prod events\n" ++
     "  kite topic list\n" ++
@@ -334,6 +341,9 @@ pub const produce_help =
     "\n" ++
     "Usage:\n" ++
     "  kite produce [OPTIONS] [@CLUSTER] TOPIC   ('p' works too)\n" ++
+    "\n" ++
+    "Quickstart (use a reachable broker and a topic you can write to):\n" ++
+    "  printf 'hello\\n' | kite produce -b localhost:9092 events\n" ++
     "\n" ++
     "Options:\n" ++
     "  -b, --bootstrap HOSTS\n" ++
@@ -364,12 +374,10 @@ pub const produce_help =
     "                        padded base64 (including array header values).\n" ++
     "\n" ++
     "Examples:\n" ++
-    "  kite produce events < examples/data/lines.txt\n" ++
-    "  kite produce -b localhost:9092 events < examples/data/lines.txt\n" ++
-    "  kite produce -H 'source: import' events < examples/data/headers.tsv\n" ++
-    "  kite produce --csv --key user_id events < examples/data/events.csv\n" ++
-    "  kite produce @prod events < examples/data/lines.txt\n" ++
-    "  kite produce --txn import-1 events < examples/data/lines.txt\n" ++
+    "  printf 'hello\\n' | kite produce -H 'source: import' events\n" ++
+    "  printf 'user_id,name\\n1,Ada\\n' | kite produce --csv --key user_id events\n" ++
+    "  printf 'hello\\n' | kite produce @prod events\n" ++
+    "  printf 'hello\\n' | kite produce --txn import-1 events\n" ++
     "  kite consume --json src | kite produce --json dst\n" ++
     "\n" ++
     config_help;
@@ -1440,7 +1448,7 @@ test "the first argument names the command" {
     // -h / --help with no command asks for the top-level overview.
     try std.testing.expectEqual(Result(CommandSplit).help, splitCommand(alloc, &.{"--help"}));
     try std.testing.expectEqual(Result(CommandSplit).help, splitCommand(alloc, &.{"-h"}));
-    try expectErr(CommandSplit, splitCommand(alloc, &.{}), "missing command (want produce, consume, cluster, topic, or group)");
+    try std.testing.expectEqual(Result(CommandSplit).help, splitCommand(alloc, &.{}));
 }
 
 test "update takes an optional release tag" {

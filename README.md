@@ -46,12 +46,9 @@ source builds, updates, and shell completions.
 
 ## Quickstart
 
-Use brackets for IPv6 brokers, as in `kite topic list -b '[::1]:9092'`.
-For TLS, use a DNS name covered by the broker certificate.
-Named cluster settings override matching environment variables before validation.
-
 Use a reachable Kafka 4.0+ broker and a fresh topic you can create, read, and
 write. If you don't have a broker, [run a local one with Docker](https://github.com/addisonhuddy/kite/wiki/Local-Kafka-and-Troubleshooting#run-a-local-broker).
+Replace `localhost:9092` with your broker's address if needed.
 
 ```sh
 export BOOTSTRAP_SERVERS=localhost:9092
@@ -64,24 +61,7 @@ The last command prints `hello` to stdout. Diagnostics and summaries go to
 stderr. `-B` reads existing records; `-n 1` caps the record count and
 `--idle 3s` stops the read if no record arrives.
 
-Producers use the partition count at startup for the entire stream, including
-retries. After growing a topic, drain and restart all producers together.
-Changing the partition count can move a key and affect ordering.
-
 ![Demo: create a topic, produce, consume, list, and delete](examples/demo.gif)
-
-### Consumer limits and recovery
-
-`--max` stops decoding at the last requested record. Independent consumers
-bound each Fetch by the remaining idle time. During leader recovery, metadata
-and a zero-wait Fetch can take up to one extra idle interval, capped at one
-second. A standalone `--follow` exits with an error if the topic ID changes.
-Run again with `-B` to read the replacement topic from the beginning.
-
-Group consumers commit the leader epoch of the last consumed batch. On
-resume and after leader changes, Kite checks known epochs when the broker
-supports OffsetForLeaderEpoch v4. If the epoch ends before the saved position,
-Kite stops so you can investigate log truncation before resetting the group.
 
 ## Commands
 
@@ -113,6 +93,31 @@ or reset group offsets. For Confluent Schema Registry with JSON Schema, use
 
 CSV input accepts a UTF-8 BOM before the header. Column names must be unique,
 and a closing quote must be followed by a comma or the end of the row.
+
+### Connecting to brokers
+
+Use brackets for IPv6 brokers, as in `kite topic list -b '[::1]:9092'`.
+For TLS, use a DNS name covered by the broker certificate.
+Named cluster settings override matching environment variables before validation.
+
+### Producer partition changes
+
+Producers use the partition count at startup for the entire stream, including
+retries. After growing a topic, drain and restart all producers together.
+Changing the partition count can move a key and affect ordering.
+
+### Consumer limits and recovery
+
+`--max` stops decoding at the last requested record. Independent consumers
+bound each Fetch by the remaining idle time. During leader recovery, metadata
+and a zero-wait Fetch can take up to one extra idle interval, capped at one
+second. A standalone `--follow` exits with an error if the topic ID changes.
+Run again with `-B` to read the replacement topic from the beginning.
+
+Group consumers commit the leader epoch of the last consumed batch. On
+resume and after leader changes, Kite checks known epochs when the broker
+supports OffsetForLeaderEpoch v4. If the epoch ends before the saved position,
+Kite stops so you can investigate log truncation before resetting the group.
 
 ## Documentation
 

@@ -40,6 +40,11 @@ run_case() {
 
 run_case root-help 0 nonempty empty --help
 cp "$TMP/root-help.out" "$TMP/root-help.long"
+run_case no-args 0 nonempty empty
+cmp -s "$TMP/root-help.out" "$TMP/no-args.out" || {
+    echo "FAIL bare kite help differs from --help"
+    exit 1
+}
 run_case root-short-help 0 nonempty empty -h
 cmp -s "$TMP/root-help.out" "$TMP/root-short-help.out" || {
     echo "FAIL root help differs between -h and --help"
@@ -60,6 +65,12 @@ cmp -s "$TMP/root-help.out" "$TMP/consume-help.out" && {
     exit 1
 }
 run_case produce-help 0 nonempty empty produce --help
+for page in "$TMP/root-help.out" "$TMP/produce-help.out"; do
+    if ! grep -Fq "printf 'hello\\n' | kite produce" "$page" ||
+        grep -Fq 'examples/' "$page"; then
+        echo "FAIL help must show a self-contained produce example"; exit 1
+    fi
+done
 run_case cluster-help 0 nonempty empty cluster --help
 run_case topic-help 0 nonempty empty topic --help
 run_case group-help 0 nonempty empty group --help
@@ -88,17 +99,6 @@ for page in "$TMP/root-help.out" "$TMP/consume-help.out" "$TMP/produce-help.out"
         echo "FAIL help contains an ESC byte"; exit 1
     fi
 done
-
-# Run the true no-argument invocation separately.
-set +e
-(cd "$TMP/work" && HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg" "$BIN" >"$TMP/no-args.out" 2>"$TMP/no-args.err")
-status=$?
-set -e
-[ "$status" -eq 1 ] && grep -Fq "kite: missing command" "$TMP/no-args.err" || {
-    echo "FAIL no-args"; exit 1;
-}
-[ ! -s "$TMP/no-args.out" ] || { echo "FAIL no-args: stdout is not empty"; exit 1; }
-echo "PASS no-args"
 
 run_case consume-no-args 1 empty "kite: missing TOPIC" consume
 run_case produce-no-args 1 empty "kite: missing TOPIC" produce
@@ -152,7 +152,7 @@ run_case migrate-target 1 empty "kite: '--target NAME' was replaced by the @NAME
 run_case migrate-target-eq 1 empty "kite: '--target NAME' was replaced by the @NAME positional (e.g. @prod)" --target=prod
 run_case migrate-target-mid 1 empty "kite: '--target NAME' was replaced by the @NAME positional (e.g. @prod)" produce --target x events
 
-run_case produce-no-config 1 empty "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or create kite.properties" produce demo
+run_case produce-no-config 1 empty "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or run 'kite cluster init'" produce demo
 run_case consume-no-config 1 empty "no broker configured" consume demo
 run_case config-file-missing 1 empty "kite: config file 'nope.properties' not found" produce --config nope.properties demo
 run_case version 0 nonempty empty --version
@@ -192,6 +192,7 @@ rm "$TMP/work/kite.properties"
 # kite cluster: pick, list, or persistently select the current cluster.
 # In a script (no TTY) bare `kite cluster` prints the same list as `list`.
 run_case cluster-no-file 1 empty "kite: no config file found" cluster list
+run_case cluster-picker-no-file 1 empty "run 'kite cluster init' to create a kite.yaml" cluster
 run_case cluster-bad-action 1 empty "kite: unexpected argument 'demo'" cluster demo
 run_case cluster-topic 1 empty "kite: unexpected argument 'demo'" cluster list demo
 run_case cluster-bootstrap 1 empty "kite: --bootstrap is not valid with kite cluster" cluster -b x:1
@@ -311,10 +312,10 @@ echo "PASS init-eof"
 rm -f "$TMP/work/init.yaml" "$TMP/work/seed.yaml" "$TMP/work/f.yaml"
 
 # @NAME: named clusters in kite.yaml.
-run_case at-target-no-file 1 empty "requires a properties file" produce @x demo
+run_case at-target-no-file 1 empty "run 'kite cluster init' to create a kite.yaml" produce @x demo
 run_case at-target-empty 1 empty "'@' must be followed by a cluster name" produce @ demo
 run_case at-target-conflict 1 empty "kite: @prod cannot be combined with @dev" produce @prod @dev demo
-run_case at-target-repeat 1 empty "requires a properties file" produce @x @x demo
+run_case at-target-repeat 1 empty "a named cluster requires a config file" produce @x @x demo
 cat >"$TMP/work/kite.yaml" <<'EOF'
 defaults:
   linger.ms: 20

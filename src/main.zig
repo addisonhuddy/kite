@@ -748,7 +748,7 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
         .target = common.target,
     }, source) catch |err| switch (err) {
         error.ConfigNotFound => fatal(
-            "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or create kite.properties (searched {s}); see 'kite --help' for the file format",
+            "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or run 'kite cluster init' to create a kite.yaml (searched {s})",
             .{search_path_hint},
         ),
         error.ConfigFileNotFound => fatal("config file '{s}' not found", .{source.requested.?}),
@@ -762,7 +762,7 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
         error.MissingSaslMechanism => fatal("security.protocol=SASL_* requires sasl.mechanism", .{}),
         error.MissingSaslCredentials => fatal("sasl.mechanism set but sasl.username/sasl.password missing", .{}),
         error.TargetWithoutFile => fatal(
-            "@NAME requires a properties file (searched {s})",
+            "a named cluster requires a config file (searched {s}); run 'kite cluster init' to create a kite.yaml",
             .{search_path_hint},
         ),
         error.ConfigSyntax => fatal("{s}:{d}: {s}", .{ source.file.?, source.diag.line, source.diag.msg }),
@@ -1049,7 +1049,7 @@ fn runCluster(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     const targets = config.listTargets(init.io, alloc, init.environ_map, .{
         .config_path = common.config_path,
     }, &source) catch |err| switch (err) {
-        error.ConfigNotFound => fatal("no config file found (searched {s}); see 'kite --help' for the file format", .{search_path_hint}),
+        error.ConfigNotFound => fatal("no config file found (searched {s}); run 'kite cluster init' to create a kite.yaml", .{search_path_hint}),
         error.ConfigFileNotFound => fatal("config file '{s}' not found", .{source.requested.?}),
         error.ConfigFileUnreadable => fatal("cannot read config file '{s}'", .{source.requested.?}),
         error.ConfigSyntax => fatal("{s}:{d}: {s}", .{ source.file.?, source.diag.line, source.diag.msg }),
