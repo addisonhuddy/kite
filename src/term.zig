@@ -142,6 +142,7 @@ pub fn detect(io: std.Io, file: std.Io.File, env: *const std.process.Environ.Map
 
 pub fn columns(file: std.Io.File) ?u16 {
     const posix = std.posix;
+    if (!@hasDecl(posix.system, "ioctl") or @TypeOf(posix.system.ioctl) == void) return null;
     var size: std.posix.winsize = undefined;
     const result = posix.system.ioctl(file.handle, @intCast(posix.T.IOCGWINSZ), @intFromPtr(&size));
     if (posix.errno(result) != .SUCCESS) return null;
