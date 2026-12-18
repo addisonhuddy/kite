@@ -138,14 +138,18 @@ pub const Stats = struct {
         s.shown = true;
     }
 
+    fn liveStatusBudget(columns: usize, buffer_size: usize, control_bytes: usize) usize {
+        // A terminal can reflow the old row into scrollback before we see
+        // the resize. Keep it short enough to survive a shrink to 60 columns.
+        return @min(columns -| 1, 59, buffer_size -| control_bytes);
+    }
+
     fn waitingLine(buf: []u8, columns: usize, color: bool, topic: []const u8, waiting: Waiting, elapsed: i128, secs: f64) ![]const u8 {
         const clear = "\r\x1b[K";
         const cyan = if (color) term.cyan else "";
         const dim = if (color) term.dim else "";
         const reset = if (color) term.reset else "";
-        // A terminal can reflow the old row into scrollback before we see
-        // the resize. Keep it short enough to survive a shrink to 60 columns.
-        const limit = @min(columns -| 1, 59, buf.len -| (clear.len + cyan.len + 2 * dim.len + 3 * reset.len));
+        const limit = liveStatusBudget(columns, buf.len, clear.len + cyan.len + 2 * dim.len + 3 * reset.len);
         const label = "waiting for records";
         const hint = switch (waiting) {
             .unspecified, .latest => "",
@@ -191,7 +195,7 @@ pub const Stats = struct {
         const reset = if (color) term.reset else "";
         var time_buf: [48]u8 = undefined;
         const time = try std.fmt.bufPrint(&time_buf, "  {d:.1}s", .{secs});
-        const limit = @min(columns -| 1, buf.len -| (clear.len + cyan.len + 3 * bold.len + 4 * reset.len));
+        const limit = liveStatusBudget(columns, buf.len, clear.len + cyan.len + 3 * bold.len + 4 * reset.len);
         const rates_len = "  ".len + @max(6, count.len) + " msgs  ".len +
             @max(6, msg_rate.len) + " msg/s  ".len + @max(10, byte_rate.len) + "/s".len + time.len;
         if (topic.len + rates_len <= limit) {
@@ -387,11 +391,20 @@ test "waiting status drops optional hints before truncating the topic" {
 
 test "throughput status still fits when a record arrives on a narrow terminal" {
     var buf: [256]u8 = undefined;
-    const wide = try Stats.throughputLine(&buf, 80, false, "orders", "1", "1", "23 B", "  offset 0", 12.7);
-    try std.testing.expectEqualStrings("\r\x1b[Korders       1 msgs       1 msg/s        23 B/s  offset 0  12.7s", wide);
     const narrow = try Stats.throughputLine(&buf, 60, false, "orders", "1", "1", "23 B", "  offset 0", 12.7);
     try std.testing.expectEqualStrings("\r\x1b[Korders       1 msgs       1 msg/s        23 B/s  12.7s", narrow);
     try std.testing.expect(narrow.len - 4 < 60);
+}
+
+test "throughput after the first record fits before and after shrinking from 120 to 60 columns" {
+    var before_buf: [256]u8 = undefined;
+    var after_buf: [256]u8 = undefined;
+    const before = try Stats.throughputLine(&before_buf, 120, false, "orders", "1", "1", "23 B", "  offset 0", 12.7);
+    const after = try Stats.throughputLine(&after_buf, 60, false, "orders", "1", "0", "13 B", "  offset 0", 13.2);
+    try std.testing.expectEqualStrings("\r\x1b[Korders       1 msgs       1 msg/s        23 B/s  12.7s", before);
+    try std.testing.expectEqualStrings("\r\x1b[Korders       1 msgs       0 msg/s        13 B/s  13.2s", after);
+    try std.testing.expect(before.len - "\r\x1b[K".len < 60);
+    try std.testing.expect(after.len - "\r\x1b[K".len < 60);
 }
 
 test "tracks last offset per partition" {
