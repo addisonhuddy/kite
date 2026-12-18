@@ -3,6 +3,7 @@
 
 # First word: the commands (plus the p/c aliases).
 complete -c kite -n 'test (count (commandline -opc)[2..-1]) -eq 0' -f -a 'produce p consume c cluster topic group update help'
+complete -c kite -n 'test (count (commandline -opc)[2..-1]) -eq 1; and contains -- help (commandline -opc)[2]' -f -a 'produce p consume c cluster topic group update'
 
 complete -c kite -n '__fish_seen_subcommand_from group' -s b -l bootstrap -x
 complete -c kite -n '__fish_seen_subcommand_from group' -l config -rF
@@ -14,7 +15,7 @@ complete -c kite -n '__fish_seen_subcommand_from group; and not __fish_seen_subc
 complete -c kite -n '__fish_seen_subcommand_from group; and __fish_seen_subcommand_from list' -s a -l all -d 'Include classic groups'
 
 # Cluster names from kite.yaml for @NAME positionals.
-complete -c kite -f -a '(begin; test -f kite.yaml; and awk "/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,\"@\");sub(/:.*/,\"\");print}" kite.yaml | sort -u; end)'
+complete -c kite -n 'not contains -- help (commandline -opc)[2]' -f -a '(begin; test -f kite.yaml; and awk "/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,\"@\");sub(/:.*/,\"\");print}" kite.yaml | sort -u; end)'
 
 # Options valid for every command.
 complete -c kite -n '__fish_seen_subcommand_from produce p consume c cluster topic' -s q -l quiet -d 'Suppress summary and progress lines'

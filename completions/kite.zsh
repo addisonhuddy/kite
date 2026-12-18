@@ -39,6 +39,11 @@ _kite() {
     fi
 
     case "$words[2]" in
+        help)
+            if (( CURRENT == 3 )); then
+                compadd produce p consume c cluster topic group update
+            fi
+            ;;
         consume | c)
             _arguments -s $shared \
                 '(-g --group)'{-g,--group}'[join consumer group]:group:' \

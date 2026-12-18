@@ -44,6 +44,16 @@ expect() { # expect NAME OUTPUT NEEDLE...
     echo "PASS $name"
 }
 
+expect_help_targets() {
+    local name=$1 out=$2
+    if ! diff -u <(printf '%s\n' c cluster consume group p produce topic update) \
+        <(LC_ALL=C sort -u <<<"$out"); then
+        fail "$name: wrong help targets"
+        return
+    fi
+    echo "PASS $name help targets"
+}
+
 # ---------------------------------------------------------------- bash
 if command -v bash >/dev/null; then
     H="$TMP/bash-home"
@@ -82,8 +92,11 @@ if command -v bash >/dev/null; then
         _kite && printf "%s\n" "${COMPREPLY[@]}"
         COMP_WORDS=(kite hel); COMP_CWORD=1; COMP_LINE="kite hel"; COMP_POINT=${#COMP_LINE}
         _kite && printf "%s\n" "${COMPREPLY[@]}"
-    ') || fail "bash: completion script did not load"
+        COMP_WORDS=(kite help ""); COMP_CWORD=2; COMP_LINE="kite help "; COMP_POINT=${#COMP_LINE}
+        _kite && printf "%s\n" "${COMPREPLY[@]}" >"$1"
+    ' _ "$TMP/bash-help-targets") || fail "bash: completion script did not load"
     expect bash "$out" --from-beginning --group --read-uncommitted --csv --txn consume @local-b cluster set init --partitions topic help
+    expect_help_targets bash "$(cat "$TMP/bash-help-targets")"
 else
     echo "SKIP bash"
 fi
@@ -150,10 +163,19 @@ for line in "$@"; do
 done
 zpty -w kite_zsh 'exit'
 EOF
+    zsh_candidates() {
+        tr -d '\r' | sed -n '/<</,/>>/p' | sed 's/.*<<//; s/>>.*//' | tr -d ' ' | grep -v '^$'
+    }
     raw=$(HOME=$H TERM=dumb timeout 60s zsh -f "$TMP/zsh-driver.zsh" 'kite consume --fr' 'kite consume --gr' 'kite consume --read' 'kite produce --cs' 'kite produce --tx' 'kite con' 'kite clu' 'kite hel' 2>"$TMP/zsh-transcript") || true
-    out=$(tr -d '\r' <<<"$raw" | sed -n '/<</,/>>/p' | sed 's/.*<<//; s/>>.*//' | tr -d ' ' | grep -v '^$') || true
+    out=$(zsh_candidates <<<"$raw") || true
     [ -n "$out" ] || { echo "--- zsh transcript:" >&2; cat -v "$TMP/zsh-transcript" >&2; echo >&2; }
     expect zsh "$out" --from-beginning --group --read-uncommitted --csv --txn consume cluster help
+    raw=$(HOME=$H TERM=dumb timeout 60s zsh -f "$TMP/zsh-driver.zsh" 'kite help ' 2>"$TMP/zsh-help-transcript") || {
+        cat -v "$TMP/zsh-help-transcript" >&2
+        fail "zsh: help target completion did not finish"
+    }
+    out=$(zsh_candidates <<<"$raw") || true
+    expect_help_targets zsh "$out"
 else
     echo "SKIP zsh"
 fi
@@ -168,6 +190,8 @@ if command -v fish >/dev/null; then
         cp '"$ROOT"'/completions/kite.fish $__fish_config_dir/completions/'
     out=$(HOME=$H XDG_CONFIG_HOME= fish -c 'complete -C "kite consume --fr"; complete -C "kite consume --gr"; complete -C "kite consume --read"; complete -C "kite produce --cs"; complete -C "kite produce --tx"; complete -C "kite con"; complete -C "kite clu"; complete -C "kite hel"' | cut -f1)
     expect fish "$out" --from-beginning --group --read-uncommitted --csv --txn consume cluster help
+    out=$(HOME=$H XDG_CONFIG_HOME= fish -c 'complete -C "kite help "' | cut -f1)
+    expect_help_targets fish "$out"
 else
     echo "SKIP fish"
 fi
