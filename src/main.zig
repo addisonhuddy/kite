@@ -940,10 +940,10 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     defer stats.deinit();
     live_stats = &stats;
     stats.clear_before_output = stdout_tty;
-    stats.waiting_hint = switch (consume.start) {
-        .latest => " (new records only; use -B for history)",
-        .earliest => " from the beginning",
-        .offset => " from the given offset",
+    stats.waiting = switch (consume.start) {
+        .latest => .latest,
+        .earliest => .earliest,
+        .offset => .offset,
     };
     if (verbose) {
         if (idle_ms) |ms|

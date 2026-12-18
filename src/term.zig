@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const bold = "\x1b[1m";
 pub const dim = "\x1b[2m";
@@ -19,6 +20,22 @@ pub const Color = struct {
 };
 
 pub var color: Color = .{ .enabled = false };
+
+extern "c" fn ioctl(fd: std.posix.fd_t, request: c_ulong, ...) c_int;
+
+pub fn stderrColumns() usize {
+    var size: std.posix.winsize = undefined;
+    const fd = std.posix.STDERR_FILENO;
+    const ok = switch (builtin.os.tag) {
+        .linux => blk: {
+            const linux = std.os.linux;
+            break :blk linux.errno(linux.ioctl(fd, linux.T.IOCGWINSZ, @intFromPtr(&size))) == .SUCCESS;
+        },
+        .macos => ioctl(fd, std.c.T.IOCGWINSZ, &size) == 0,
+        else => false,
+    };
+    return if (ok and size.col != 0) size.col else 80;
+}
 
 const reverse = "\x1b[7m";
 const hide_cursor = "\x1b[?25l";
