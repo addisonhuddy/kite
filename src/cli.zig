@@ -256,7 +256,7 @@ pub fn splitCommand(alloc: std.mem.Allocator, args: []const []const u8) SplitRes
     }
     if (std.mem.eql(u8, arg, "help")) {
         if (args.len == 1) return .{ .help = null };
-        const command = matchCommand(args[1]) orelse return .{ .err = firstArgError(alloc, args[1]) };
+        const command = matchCommand(args[1]) orelse return .{ .err = helpTargetError(alloc, args[1]) };
         return .{ .help = command };
     }
     if (std.mem.eql(u8, arg, "-V") or std.mem.eql(u8, arg, "--version")) {
@@ -268,6 +268,12 @@ pub fn splitCommand(alloc: std.mem.Allocator, args: []const []const u8) SplitRes
     if (matchCommand(arg)) |command|
         return .{ .ok = .{ .command = command, .rest = args[1..] } };
     return .{ .err = firstArgError(alloc, arg) };
+}
+
+fn helpTargetError(alloc: std.mem.Allocator, target: []const u8) []const u8 {
+    if (suggestCommand(target)) |candidate|
+        return errMsg(alloc, "unknown command '{s}'; did you mean '{s}'? Usage: kite help COMMAND", .{ target, candidate });
+    return errMsg(alloc, "unknown command '{s}' (usage: kite help COMMAND)", .{target});
 }
 
 /// Migration errors for the 0.1 flag-mode spellings and the removed
@@ -1504,7 +1510,9 @@ test "explicit help reports command typos while leading help can show the overvi
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    try expectSplitErr(splitCommand(alloc, &.{ "help", "comsume" }), "unknown command 'comsume'; did you mean 'consume'?");
+    try expectSplitErr(splitCommand(alloc, &.{ "help", "comsume" }), "unknown command 'comsume'; did you mean 'consume'? Usage: kite help COMMAND");
+    try expectSplitErr(splitCommand(alloc, &.{ "help", "--target", "prod" }), "unknown command '--target' (usage: kite help COMMAND)");
+    try expectSplitErr(splitCommand(alloc, &.{ "help", "@prod" }), "unknown command '@prod' (usage: kite help COMMAND)");
     try std.testing.expectEqual(SplitResult{ .help = null }, splitCommand(alloc, &.{"help"}));
     try std.testing.expectEqual(SplitResult{ .help = null }, splitCommand(alloc, &.{ "--help", "comsume" }));
 }

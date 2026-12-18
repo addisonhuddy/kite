@@ -82,7 +82,9 @@ cmp -s "$TMP/topic-help.out" "$TMP/topic-short-help.out" || {
 }
 run_case help-consume 0 nonempty empty help consume
 cmp "$TMP/consume-help.out" "$TMP/help-consume.out"
-run_case help-unknown-command 1 empty "unknown command 'comsume'; did you mean 'consume'?" help comsume
+run_case help-unknown-command 1 empty "unknown command 'comsume'; did you mean 'consume'? Usage: kite help COMMAND" help comsume
+run_case help-target-flag 1 empty "unknown command '--target' (usage: kite help COMMAND)" help --target prod
+run_case help-target-cluster 1 empty "unknown command '@prod' (usage: kite help COMMAND)" help @prod
 run_case help-bare 0 nonempty empty help
 cmp "$TMP/root-help.out" "$TMP/help-bare.out"
 run_case leading-help-unknown-command 0 nonempty empty --help comsume

@@ -54,6 +54,16 @@ expect_help_targets() {
     echo "PASS $name help targets"
 }
 
+expect_no_help_tail() {
+    local name=$1 out=$2
+    if [ -n "$out" ]; then
+        printf '%s\n' "$out" >&2
+        fail "$name: unexpected completions after help target"
+        return
+    fi
+    echo "PASS $name no completions after help target"
+}
+
 # ---------------------------------------------------------------- bash
 if command -v bash >/dev/null; then
     H="$TMP/bash-home"
@@ -176,6 +186,12 @@ EOF
     }
     out=$(zsh_candidates <<<"$raw") || true
     expect_help_targets zsh "$out"
+    raw=$(HOME=$H TERM=dumb timeout 60s zsh -f "$TMP/zsh-driver.zsh" 'kite help group ' 'kite help group --' 2>"$TMP/zsh-help-tail-transcript") || {
+        cat -v "$TMP/zsh-help-tail-transcript" >&2
+        fail "zsh: completion after help target did not finish"
+    }
+    out=$(zsh_candidates <<<"$raw") || true
+    expect_no_help_tail zsh "$out"
 else
     echo "SKIP zsh"
 fi
@@ -192,6 +208,8 @@ if command -v fish >/dev/null; then
     expect fish "$out" --from-beginning --group --read-uncommitted --csv --txn consume cluster help
     out=$(HOME=$H XDG_CONFIG_HOME= fish -c 'complete -C "kite help "' | cut -f1)
     expect_help_targets fish "$out"
+    out=$(HOME=$H XDG_CONFIG_HOME= fish -c 'complete -C "kite help group "; complete -C "kite help group --"')
+    expect_no_help_tail fish "$out"
 else
     echo "SKIP fish"
 fi
