@@ -309,6 +309,28 @@ assert {r["partition"] for r in records} == {0}
 print("PASS linger with partial stdin and fixed routing across partition growth")
 PY
 
+python3 - <<'PY'
+import re
+import subprocess
+import time
+import uuid
+
+kite = "zig-out/bin/kite"
+topic = "kite-ack-latency-" + uuid.uuid4().hex
+subprocess.run([kite, "topic", "create", "-p", "1", topic], check=True)
+with subprocess.Popen([kite, "produce", topic], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as stream:
+    stream.stdin.write("first\n")
+    stream.stdin.flush()
+    first = subprocess.check_output([kite, "consume", "-B", "-n", "1", "--idle", "5s", topic], timeout=10)
+    assert first == b"first\n", first
+    time.sleep(3)
+    _, stderr = stream.communicate(timeout=10)
+    assert stream.returncode == 0, stderr
+latency = re.search(r"([0-9.]+)ms avg ack latency", stderr)
+assert latency and float(latency[1]) < 1000, stderr
+print(f"PASS ack latency: {latency[1]}ms with stdin open for 3s after delivery")
+PY
+
 # Stopping bounds: `-n 1` on an empty topic bounds records, not time, so it
 # must still be running after 3s; `-n 1 --idle 500ms` must stop on its own.
 EMPTY_TOPIC="kite-empty-$(date +%s)-$RANDOM"

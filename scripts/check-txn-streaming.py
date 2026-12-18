@@ -73,7 +73,7 @@ def check(mode, expected_rc, diagnostic):
             log.seek(0)
             stderr = log.read()
         assert rc == expected_rc, (mode, rc, stderr)
-        assert b"draining for a slot" in stderr, (mode, stderr)
+        assert b"draining for a slot" in stderr or b"produce response(s) while waiting for stdin" in stderr, (mode, stderr)
         assert diagnostic in stderr, (mode, stderr)
 
     if mode == "commit":

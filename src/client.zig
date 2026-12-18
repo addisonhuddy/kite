@@ -2417,6 +2417,15 @@ pub const Client = struct {
         return c.produceDrainUntil(topic, 0);
     }
 
+    /// Collect complete replies while waiting for input. Leave transport
+    /// failures for normal delivery or transaction abort handling.
+    pub fn produceDrainReady(c: *Client, topic: []const u8) !void {
+        const queued = c.outstanding.items.len;
+        try c.produceDrainStop(topic, .complete_response);
+        if (c.outstanding.items.len < queued)
+            c.vlog("drained {d} produce response(s) while waiting for stdin", .{queued - c.outstanding.items.len});
+    }
+
     /// Receive responses for the oldest outstanding requests while
     /// outstanding_bytes exceeds `floor` (floor 0 drains all), then retry
     /// retriable partitions. Requests left outstanding stay in flight so the
@@ -2431,6 +2440,7 @@ pub const Client = struct {
 
     const DrainStop = union(enum) {
         ready,
+        complete_response,
         /// Drain while outstanding_bytes exceeds the floor.
         bytes_floor: usize,
         /// Drain while partition pidx has more than `max` un-acked requests.
@@ -2439,7 +2449,7 @@ pub const Client = struct {
 
     fn drainStopActive(c: *Client, stop: DrainStop, done: usize) bool {
         return switch (stop) {
-            .ready => c.selectReadyResponse(c.outstanding.items[done..]),
+            .ready, .complete_response => c.selectReadyResponse(c.outstanding.items[done..], stop == .ready),
             .bytes_floor => |f| c.outstanding_bytes > f,
             .partition_inflight => |s| if (c.inflight.get(s.pidx)) |inf| inf.n > s.max else false,
         };
@@ -2447,10 +2457,10 @@ pub const Client = struct {
 
     // Process already-arrived quotas before filling a free pipeline slot.
     // Move only the oldest response on a given socket ahead of other sockets.
-    fn selectReadyResponse(c: *Client, queue: []Outstanding) bool {
+    fn selectReadyResponse(c: *Client, queue: []Outstanding, include_failure: bool) bool {
         for (queue, 0..) |o, i| {
             const conn = c.conns.get(o.ckey) orelse continue;
-            if (!conn.responseReady()) continue;
+            if (!conn.responseReady(include_failure)) continue;
             const first = for (queue[0..i], 0..) |prev, j| {
                 if (prev.ckey == o.ckey) break j;
             } else i;
@@ -2995,6 +3005,10 @@ test "idempotent produce waits for the first ack before pipelining a partition" 
     var wbuf: [256]u8 = undefined;
     var writer = peer.writer(io, &wbuf);
     try writer.interface.writeAll(&len);
+    try writer.interface.flush();
+    try c.produceDrainReady("topic");
+    try std.testing.expectEqual(0, c.acked_records);
+    try std.testing.expectEqual(1, c.outstanding.items.len);
     try writer.interface.writeAll(body.written());
     try writer.interface.flush();
 
