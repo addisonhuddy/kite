@@ -23,6 +23,7 @@ pub const ProduceArgs = struct {
     common: Common = .{},
     key_col: ?[]const u8 = null,
     txn: ?[]const u8 = null,
+    require_existing: bool = false,
     headers: []const protocol.Header,
 
     pub fn isCsv(a: ProduceArgs) bool {
@@ -349,6 +350,13 @@ pub const produce_help =
     "Quickstart (use a reachable broker and a topic you can write to):\n" ++
     "  printf 'hello\\n' | kite produce -b localhost:9092 events\n" ++
     "\n" ++
+    "Missing topics:\n" ++
+    "  If stderr is a terminal and /dev/tty is available, kite prompts there\n" ++
+    "  before creating a missing topic, even with piped stdin or -q. Otherwise\n" ++
+    "  (including redirected stderr), kite creates the topic without prompting.\n" ++
+    "  Creation happens before stdin is read, even if input is empty or invalid.\n" ++
+    "  Use --require-existing to fail instead of prompting or creating.\n" ++
+    "\n" ++
     "Options:\n" ++
     "  -b, --bootstrap HOSTS\n" ++
     "                        Comma-separated host:port brokers.\n" ++
@@ -356,6 +364,7 @@ pub const produce_help =
     "  @NAME                 Use cluster NAME from kite.yaml for this\n" ++
     "                        run only (also $KITE_TARGET).\n" ++
     "  -H HEADER             Add a 'name: value' header (repeatable).\n" ++
+    "  --require-existing   Fail if the topic does not exist; never create it.\n" ++
     "  --csv                 Read RFC 4180 CSV (same as --format csv).\n" ++
     "  --key COL             Use CSV column COL as the record key; requires --csv.\n" ++
     "  --format FMT          Record shape: value, tsv, json (default: auto; see\n" ++
@@ -409,10 +418,12 @@ pub const consume_help =
     "  --offset N            Start at offset N in each selected partition.\n" ++
     "                        Cannot be combined with --from-beginning.\n" ++
     "  --partition P         Read partition P only (default: all partitions).\n" ++
-    "  -n, --max MAX         Stop after MAX records.\n" ++
+    "  -n, --max MAX         Stop after MAX records; can wait indefinitely.\n" ++
+    "                        Pair with --idle 3s to bound empty reads.\n" ++
     "  --idle DUR            Stop after DUR without a record (3s, 500ms, 1m;\n" ++
     "                        a bare number is milliseconds). Also -t.\n" ++
-    "  -f, --follow          Never stop on idle; wait for new records.\n" ++
+    "  -f, --follow          Follow new records without an idle timeout.\n" ++
+    "                        Still stops at --max if set.\n" ++
     "  --read-uncommitted    Include open and aborted transactions.\n" ++
     "  --format FMT          Record shape: value, tsv, json (default: auto; see\n" ++
     "                        below). --json is short for --format json.\n" ++
@@ -430,7 +441,7 @@ pub const consume_help =
     "\n" ++
     "By default, skip aborted transactions and read only up to the last stable\n" ++
     "offset, including with --group. Without a start offset, start at latest.\n" ++
-    "When stdout is a terminal, follow until Ctrl-C. For a pipe or file, stop\n" ++
+    "With no limit, wait until Ctrl-C on a terminal. For a pipe or file, stop\n" ++
     "after 5s idle unless --max, --idle, or --follow is given.\n" ++
     "With --group, resume committed offsets; -B applies only without a commit.\n" ++
     "Group idle time starts with the first assignment heartbeat, including an\n" ++
@@ -656,10 +667,10 @@ pub fn parseHeaderArg(s: []const u8) !protocol.Header {
     return .{ .key = name, .value = std.mem.trim(u8, s[colon + 1 ..], " \t") };
 }
 
-const produce_only = [_][]const u8{ "-H", "--csv", "--key", "--txn" };
+const produce_only = [_][]const u8{ "-H", "--csv", "--key", "--txn", "--require-existing" };
 const consume_only = [_][]const u8{ "-g", "--group", "-B", "--from-beginning", "--offset", "--partition", "-n", "--max", "-t", "--idle", "-f", "--follow", "--read-uncommitted" };
 
-const produce_options = [_][]const u8{ "--bootstrap", "--config", "--format", "--json", "--csv", "--key", "--txn", "--quiet", "--verbose", "--help" };
+const produce_options = [_][]const u8{ "--bootstrap", "--config", "--format", "--json", "--csv", "--key", "--txn", "--require-existing", "--quiet", "--verbose", "--help" };
 const consume_options = [_][]const u8{ "--bootstrap", "--config", "--group", "--from-beginning", "--offset", "--partition", "--max", "--idle", "--follow", "--read-uncommitted", "--format", "--json", "--quiet", "--verbose", "--help" };
 const cluster_options = [_][]const u8{ "--config", "--json", "--format", "--quiet", "--verbose", "--help" };
 const update_options = [_][]const u8{"--help"};
@@ -879,6 +890,7 @@ pub fn parseProduce(alloc: std.mem.Allocator, args: []const []const u8) Result(P
     var common: Common = .{};
     var key_col: ?[]const u8 = null;
     var txn: ?[]const u8 = null;
+    var require_existing = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -913,6 +925,8 @@ pub fn parseProduce(alloc: std.mem.Allocator, args: []const []const u8) Result(P
             txn = args[i];
         } else if (std.mem.startsWith(u8, arg, "--txn=")) {
             txn = arg["--txn=".len..];
+        } else if (std.mem.eql(u8, arg, "--require-existing")) {
+            require_existing = true;
         } else if (arg.len > 0 and arg[0] == '-') {
             return .{ .err = unknownOption(alloc, .produce, arg) };
         } else if (topic == null) {
@@ -932,6 +946,7 @@ pub fn parseProduce(alloc: std.mem.Allocator, args: []const []const u8) Result(P
         .common = common,
         .key_col = key_col,
         .txn = txn,
+        .require_existing = require_existing,
         .headers = headers.items,
     } };
 }

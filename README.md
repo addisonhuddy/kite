@@ -103,6 +103,13 @@ or reset group offsets. For Confluent Schema Registry with JSON Schema, use
 CSV input accepts a UTF-8 BOM before the header. Column names must be unique,
 and a closing quote must be followed by a comma or the end of the row.
 
+`kite produce` checks for the topic before reading stdin. If it is missing,
+Kite prompts when stderr is a terminal and `/dev/tty` is available, even with
+piped input or `-q`. Otherwise, including when stderr is redirected, Kite
+creates the topic without prompting. This can happen even if stdin is empty
+or the input is invalid. Use `kite produce --require-existing TOPIC` in scripts
+that should fail if a topic is missing instead of prompting or creating it.
+
 ### Connecting to brokers
 
 Use brackets for IPv6 brokers, as in `kite topic list -b '[::1]:9092'`.
@@ -117,10 +124,13 @@ Changing the partition count can move a key and affect ordering.
 
 ### Consumer limits and recovery
 
-`--max` stops decoding at the last requested record. Independent consumers
-bound each Fetch by the remaining idle time. During leader recovery, metadata
-and a zero-wait Fetch can take up to one extra idle interval, capped at one
-second. A standalone `--follow` exits with an error if the topic ID changes.
+`--max` stops decoding at the last requested record and disables the default
+5 s idle timeout for piped or redirected output. It can wait indefinitely for
+the requested count; pair it with `--idle 3s` to stop early if no record arrives
+for 3 seconds. Independent consumers bound each Fetch by the remaining idle
+time. During leader recovery, metadata and a zero-wait Fetch can take up to
+one extra idle interval, capped at one second. A standalone `--follow` exits
+with an error if the topic ID changes.
 Run again with `-B` to read the replacement topic from the beginning.
 
 Group consumers commit the leader epoch of the last consumed batch. On
