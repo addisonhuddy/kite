@@ -268,8 +268,7 @@ pub fn main(init: std.process.Init) !void {
     var total: u64 = 0;
     var input_lineno: u64 = 0;
     var input_error: ?[]const u8 = null;
-    var warned_json_fields: std.StringHashMapUnmanaged(void) = .empty;
-    defer warned_json_fields.deinit(alloc);
+    var json_field_warnings: JsonFieldWarnings = .{};
     const input_location = if (csv_mode) "csv row" else "line";
     var pending_bytes: usize = 0;
     const pending_budget = 8 << 20;
@@ -317,7 +316,6 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        var unknown_json_fields: std.ArrayList([]const u8) = .empty;
         const parsed_record: RecordParseResult = if (csv_mode) blk: {
             const row = csv.nextRow(r, batch_alloc) catch {
                 if (produce.txn != null and interrupted.load(.acquire)) abortInterrupted();
@@ -333,7 +331,7 @@ pub fn main(init: std.process.Init) !void {
             input_lineno += 1;
             if (json_mode) {
                 if (std.mem.trim(u8, owned, " \t\r").len == 0) continue;
-                break :blk jsonRecord(batch_alloc, owned, static_headers, &unknown_json_fields);
+                break :blk jsonRecord(batch_alloc, owned, static_headers, &json_field_warnings);
             }
             if (value_mode)
                 break :blk .{ .record = .{ .value = owned, .headers = static_headers } };
@@ -347,13 +345,7 @@ pub fn main(init: std.process.Init) !void {
                 break :read_loop;
             },
         };
-        for (unknown_json_fields.items) |name| {
-            const entry = warned_json_fields.getOrPut(alloc, name) catch oom();
-            if (entry.found_existing) continue;
-            entry.key_ptr.* = alloc.dupe(u8, name) catch oom();
-            stats.clearLine();
-            note("warning: ignoring unknown JSON envelope field \"{f}\"; use --format value to send the whole line", .{std.zig.fmtString(name)});
-        }
+        json_field_warnings.report(alloc, &stats);
         t_read += timer.lap();
         total += 1;
         const size = recordSize(rec);
@@ -494,13 +486,42 @@ const RecordParseResult = union(enum) {
 
 const JsonRecordField = enum { key, key_b64, value, value_b64, headers, topic, partition, offset, timestamp };
 
+const JsonFieldWarnings = struct {
+    const limit = 16;
+
+    names: [limit][]const u8 = undefined,
+    len: usize = 0,
+    reported: usize = 0,
+
+    fn add(warnings: *JsonFieldWarnings, name: []const u8) void {
+        if (warnings.len == limit) return;
+        for (warnings.names[0..warnings.len]) |seen| {
+            if (std.mem.eql(u8, name, seen)) return;
+        }
+        warnings.names[warnings.len] = name;
+        warnings.len += 1;
+    }
+
+    fn report(warnings: *JsonFieldWarnings, alloc: std.mem.Allocator, stats: *stats_mod.Stats) void {
+        if (warnings.reported == warnings.len) return;
+        stats.clearLine();
+        for (warnings.names[warnings.reported..warnings.len]) |*name| {
+            note("warning: ignoring unknown JSON envelope field \"{f}\"; use --format value to send the whole line", .{std.zig.fmtString(name.*)});
+            name.* = alloc.dupe(u8, name.*) catch oom();
+        }
+        warnings.reported = warnings.len;
+        if (warnings.reported == limit)
+            note("warning: further unknown JSON envelope fields will not be reported", .{});
+    }
+};
+
 /// Parse a `--json` input line. A non-string value is forwarded verbatim so
 /// JSON objects can be sent directly; headers may be an object or an array.
 fn jsonRecord(
     alloc: std.mem.Allocator,
     line: []const u8,
     static_headers: []const protocol.Header,
-    unknown_fields: ?*std.ArrayList([]const u8),
+    warnings: ?*JsonFieldWarnings,
 ) RecordParseResult {
     var sc = json.Scanner{ .src = line, .alloc = alloc };
     var key: ?[]const u8 = null;
@@ -515,7 +536,7 @@ fn jsonRecord(
     var first = true;
     while (sc.nextMember(first) catch |err| return jsonScanError(err)) |m| : (first = false) {
         const field = std.meta.stringToEnum(JsonRecordField, m.key) orelse {
-            if (unknown_fields) |fields| fields.append(alloc, m.key) catch oom();
+            if (warnings) |w| w.add(m.key);
             continue;
         };
         if (seen.contains(field)) return .{ .invalid = switch (field) {
@@ -726,14 +747,27 @@ test "JSON records reject duplicate envelope fields but preserve repeated Kafka 
 test "JSON produce identifies unknown top-level fields but not consume metadata" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var unknown: std.ArrayList([]const u8) = .empty;
+    var unknown: JsonFieldWarnings = .{};
     const result = jsonRecord(arena.allocator(),
         \\{"topic":"events","partition":0,"offset":5,"timestamp":123,"key":"k","headers":{"source":"app"},"id":1,"value":{"price":100},"price":100}
     , &.{}, &unknown);
     try std.testing.expectEqualStrings("{\"price\":100}", result.record.value.?);
-    try std.testing.expectEqual(@as(usize, 2), unknown.items.len);
-    try std.testing.expectEqualStrings("id", unknown.items[0]);
-    try std.testing.expectEqualStrings("price", unknown.items[1]);
+    try std.testing.expectEqual(@as(usize, 2), unknown.len);
+    try std.testing.expectEqualStrings("id", unknown.names[0]);
+    try std.testing.expectEqualStrings("price", unknown.names[1]);
+}
+
+test "JSON produce caps distinct unknown envelope fields across records" {
+    var warnings: JsonFieldWarnings = .{};
+    var lines: [JsonFieldWarnings.limit + 2][64]u8 = undefined;
+    for (&lines, 0..) |*buf, i| {
+        const line = try std.fmt.bufPrint(buf, "{{\"id\":1,\"field{d}\":2,\"value\":3}}", .{i});
+        const result = jsonRecord(std.testing.failing_allocator, line, &.{}, &warnings);
+        try std.testing.expectEqualStrings("3", result.record.value.?);
+        try std.testing.expectEqual(@min(i + 2, JsonFieldWarnings.limit), warnings.len);
+    }
+    try std.testing.expectEqualStrings("id", warnings.names[0]);
+    try std.testing.expectEqualStrings("field14", warnings.names[warnings.len - 1]);
 }
 
 test "JSON produce missing value suggests raw value format" {

@@ -38,8 +38,8 @@ kite consume -B --json events | kite produce --json events-copy
 ```
 
 `--json` expects `value` or `value_b64` in the envelope. It ignores consume metadata
-and warns once per other unknown top-level field. To keep every field of a raw
-JSON object as part of the value, use `--format value`.
+and warns once per other unknown top-level field, up to 16 distinct fields.
+To keep every field of a raw JSON object as part of the value, use `--format value`.
 
 ## Bounded reads and topic recreation
 

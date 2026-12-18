@@ -106,7 +106,7 @@ printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite pro
 
 Use `--json` for envelopes, including `kite consume --json src | kite produce --json dst`.
 The producer ignores consume metadata (`topic`, `partition`, `offset`, `timestamp`)
-and warns once per other unknown top-level field.
+and warns once per other unknown top-level field, up to 16 distinct fields.
 
 Use `kite group list --format tsv` for headerless output on terminals.
 Listings report stdout failures. Combined topic updates validate configuration
