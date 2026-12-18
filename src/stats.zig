@@ -14,6 +14,33 @@ pub fn fmtBytes(value: u64, buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "{d:.1} GiB", .{@as(f64, @floatFromInt(value)) / (1024.0 * 1024.0 * 1024.0)}) catch buf[0..0];
 }
 
+pub const ConsumeLimits = struct {
+    max_records: ?u64,
+    idle_ms: ?u64,
+    follow: bool,
+    default_idle: bool,
+
+    fn modeText(limits: ConsumeLimits, buf: []u8, verbose: bool) []const u8 {
+        if (limits.idle_ms) |ms| {
+            if (!verbose) return std.fmt.bufPrint(buf, "idle {d} ms", .{ms}) catch unreachable;
+            return std.fmt.bufPrint(buf, "idle timeout: {d} ms{s}", .{
+                ms, if (limits.default_idle) " (default for non-terminal stdout)" else "",
+            }) catch unreachable;
+        }
+        if (limits.follow) return if (verbose) "--follow (no idle timeout)" else "--follow";
+        if (limits.max_records != null) return "no idle timeout";
+        return "Ctrl-C to stop";
+    }
+
+    pub fn writeVerbose(limits: ConsumeLimits, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (limits.max_records) |max| {
+            try w.print("; stop after {d} record{s}", .{ max, if (max == 1) "" else "s" });
+        }
+        var mode_buf: [80]u8 = undefined;
+        try w.print("; {s}", .{limits.modeText(&mode_buf, true)});
+    }
+};
+
 /// Live progress on stderr plus a final summary. `live` turns on the
 /// self-updating status line; `clear_before_output` additionally erases it
 /// before each record is written so it never interleaves with data when
@@ -21,8 +48,8 @@ pub fn fmtBytes(value: u64, buf: []u8) []const u8 {
 pub const Stats = struct {
     io: std.Io,
     topic: []const u8,
-    /// Short description of what is being waited for, e.g. "from latest".
-    waiting_hint: []const u8 = "",
+    waiting: Waiting = .unspecified,
+    consume_limits: ?ConsumeLimits = null,
     started: std.Io.Timestamp,
     last_render: std.Io.Timestamp,
     win_start: std.Io.Timestamp,
@@ -40,6 +67,8 @@ pub const Stats = struct {
     last_byte_rate: f64 = 0,
 
     pub const PartOffset = struct { pidx: i32, offset: i64 };
+
+    const Waiting = enum { unspecified, latest, earliest, offset };
 
     pub fn init(io: std.Io, topic: []const u8, live: bool) Stats {
         const now = std.Io.Timestamp.now(io, .awake);
@@ -115,12 +144,19 @@ pub const Stats = struct {
         const now = std.Io.Timestamp.now(s.io, .awake);
         if (s.shown and s.last_render.durationTo(now).toNanoseconds() < 250_000_000) return;
         s.last_render = now;
+        var line: [384]u8 = undefined;
+        const cols = term.columns(.stderr());
+        const text = s.progressLine(&line, now, cols) catch return;
+        std.debug.print("{s}", .{text});
+        s.shown = true;
+    }
+
+    fn progressLine(s: *Stats, line: []u8, now: std.Io.Timestamp, cols: usize) error{NoSpaceLeft}![]const u8 {
         const rate = s.rates(now);
         var b1: [32]u8 = undefined;
         var b2: [32]u8 = undefined;
         var b3: [32]u8 = undefined;
         var offset_buf: [48]u8 = undefined;
-        var line: [256]u8 = undefined;
         const count = fmtCount(s.records, &b1);
         const msg_rate = fmtCount(@intFromFloat(@max(0, rate.records)), &b2);
         const byte_rate = fmtBytes(@intFromFloat(@max(0, rate.bytes)), &b3);
@@ -128,20 +164,167 @@ pub const Stats = struct {
         const secs = @as(f64, @floatFromInt(elapsed)) / 1_000_000_000.0;
         const offset = if (s.maxOffset()) |off| std.fmt.bufPrint(&offset_buf, "  offset {d}", .{off}) catch "" else "";
         const c = term.color.enabled;
-        const cyan = if (c) term.cyan else "";
-        const bold = if (c) term.bold else "";
-        const dim = if (c) term.dim else "";
-        const reset = if (c) term.reset else "";
-        const text = if (s.records == 0)
-            std.fmt.bufPrint(&line, "\r\x1b[K{s}{s}{s}  {s}waiting for records{s}{s}{s}  {d:.1}s  {s}Ctrl-C to stop{s}", .{
-                cyan, s.topic, reset, dim, s.waiting_hint, spinner(elapsed), reset, secs, dim, reset,
-            }) catch return
+        if (s.consume_limits) |limits| {
+            if (limits.max_records != null or limits.idle_ms != null or limits.follow) {
+                return s.limitedProgressLine(line, cols, c, limits, count, msg_rate, byte_rate, offset, elapsed, secs);
+            }
+        }
+        return if (s.records == 0)
+            waitingLine(line, cols, c, s.topic, s.waiting, elapsed, secs)
         else
-            std.fmt.bufPrint(&line, "\r\x1b[K{s}{s}{s}  {s}{s:>6}{s} msgs  {s}{s:>6}{s} msg/s  {s}{s:>10}{s}/s{s}  {d:.1}s", .{
-                cyan, s.topic, reset, bold, count, reset, bold, msg_rate, reset, bold, byte_rate, reset, offset, secs,
-            }) catch return;
-        std.debug.print("{s}", .{text});
-        s.shown = true;
+            throughputLine(line, cols, c, s.topic, count, msg_rate, byte_rate, offset, secs);
+    }
+
+    fn limitedProgressLine(s: *const Stats, line: []u8, cols: usize, color: bool, limits: ConsumeLimits, count: []const u8, msg_rate: []const u8, byte_rate: []const u8, offset: []const u8, elapsed: i128, secs: f64) error{NoSpaceLeft}![]const u8 {
+        const clear = "\r\x1b[K";
+        const cyan = if (color) term.cyan else "";
+        const reset = if (color) term.reset else "";
+        const width = liveStatusBudget(cols, line.len, clear.len + cyan.len + reset.len);
+        var activity_buf: [64]u8 = undefined;
+        const activity = if (s.records == 0)
+            if (limits.max_records) |max|
+                try std.fmt.bufPrint(&activity_buf, "waiting for {d} record{s}", .{ max, if (max == 1) "" else "s" })
+            else
+                "waiting for records"
+        else if (limits.max_records) |max|
+            try std.fmt.bufPrint(&activity_buf, "{d} of {d} msgs", .{ s.records, max })
+        else
+            try std.fmt.bufPrint(&activity_buf, "{s} msgs", .{count});
+        var compact_buf: [41]u8 = undefined;
+        const shown_activity = fit: {
+            if (activity.len <= width) break :fit activity;
+            if (limits.max_records) |max| {
+                const compact = try std.fmt.bufPrint(&compact_buf, "{d}/{d}", .{ s.records, max });
+                if (compact.len <= width) break :fit compact;
+            }
+            const fallback = if (s.records == 0) "waiting" else "reading";
+            break :fit if (fallback.len <= width) fallback else "";
+        };
+        var space = width - shown_activity.len;
+        var mode_buf: [80]u8 = undefined;
+        const mode = limits.modeText(&mode_buf, false);
+        const shown_mode = if (mode.len + 2 <= space) mode else "";
+        if (shown_mode.len != 0) space -= shown_mode.len + 2;
+        const hint = if (s.records == 0) switch (s.waiting) {
+            .unspecified => "",
+            .latest => "  -B history",
+            .earliest => " from beginning",
+            .offset => " from offset",
+        } else "";
+        const shown_hint = if (hint.len <= space) hint else "";
+        space -= shown_hint.len;
+        var rate_buf: [96]u8 = undefined;
+        const rate_text = if (s.records != 0)
+            try std.fmt.bufPrint(&rate_buf, "  {s} msg/s  {s}/s", .{ msg_rate, byte_rate })
+        else
+            "";
+        var time_buf: [48]u8 = undefined;
+        const time = try std.fmt.bufPrint(&time_buf, "  {d:.1}s", .{secs});
+        const show_rates = s.records != 0 and rate_text.len + time.len <= space;
+        if (show_rates) space -= rate_text.len + time.len;
+        const topic, const ellipsis = fitTopic(s.topic, space -| 2);
+        const topic_sep = if (topic.len != 0) "  " else "";
+        space -= topic.len + ellipsis.len + topic_sep.len;
+        const frame = spinner(elapsed);
+        const show_wait_time = s.records == 0 and time.len <= space;
+        const extra = if (show_rates and offset.len <= space)
+            offset
+        else if (show_wait_time and frame.len + time.len <= space)
+            frame
+        else
+            "";
+        return std.fmt.bufPrint(line, "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+            clear,      cyan,                                 topic,      ellipsis,                          reset, topic_sep,                                      shown_activity,
+            shown_hint, if (shown_mode.len > 0) "  " else "", shown_mode, if (show_rates) rate_text else "", extra, if (show_rates or show_wait_time) time else "",
+        });
+    }
+
+    fn liveStatusBudget(columns: usize, buffer_size: usize, control_bytes: usize) usize {
+        // A terminal can reflow the old row into scrollback before we see
+        // the resize. Keep it short enough to survive a shrink to 60 columns.
+        return @min(columns -| 1, 59, buffer_size -| control_bytes);
+    }
+
+    fn fitTopic(topic: []const u8, limit: usize) struct { []const u8, []const u8 } {
+        const ellipsis = if (topic.len > limit and limit >= 4) "..." else "";
+        return .{ topic[0..@min(topic.len, limit - ellipsis.len)], ellipsis };
+    }
+
+    fn waitingLine(buf: []u8, columns: usize, color: bool, topic: []const u8, waiting: Waiting, elapsed: i128, secs: f64) ![]const u8 {
+        const clear = "\r\x1b[K";
+        const cyan = if (color) term.cyan else "";
+        const dim = if (color) term.dim else "";
+        const reset = if (color) term.reset else "";
+        const limit = liveStatusBudget(columns, buf.len, clear.len + cyan.len + 2 * dim.len + 3 * reset.len);
+        const label = "waiting for records";
+        const hint = switch (waiting) {
+            .unspecified, .latest => "",
+            .earliest => " from beginning",
+            .offset => " from offset",
+        };
+        const short_label = if (waiting == .latest) "waiting for new records" else label;
+        const Variant = struct {
+            label: []const u8,
+            detail: []const u8 = "",
+            frame: []const u8 = "",
+            tail: []const u8 = "",
+        };
+        const controls = if (waiting == .latest) "  -B history  Ctrl-C" else "  Ctrl-C";
+        const variants = [_]Variant{
+            .{ .label = short_label, .detail = hint, .frame = spinner(elapsed), .tail = controls },
+            .{ .label = short_label, .detail = hint, .tail = controls },
+            .{ .label = short_label, .tail = "  Ctrl-C" },
+            .{ .label = short_label },
+        };
+        var time_buf: [48]u8 = undefined;
+        const time = try std.fmt.bufPrint(&time_buf, "  {d:.1}s", .{secs});
+        for (variants, 0..) |variant, i| {
+            const body_len = variant.label.len + variant.detail.len + variant.frame.len + time.len + variant.tail.len;
+            const topic_limit = limit -| (body_len + 2);
+            if (i != variants.len - 1 and topic.len > topic_limit) continue;
+            if (body_len > limit) break;
+            const name, const ellipsis = fitTopic(topic, topic_limit);
+            return std.fmt.bufPrint(buf, "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+                clear, cyan,          name,           ellipsis,      reset, if (name.len > 0) "  " else "",
+                dim,   variant.label, variant.detail, variant.frame, reset, time,
+                dim,   variant.tail,  reset,
+            });
+        }
+        return std.fmt.bufPrint(buf, "{s}{s}", .{ clear, label[0..@min(label.len, limit)] });
+    }
+
+    fn throughputLine(buf: []u8, columns: usize, color: bool, topic: []const u8, count: []const u8, msg_rate: []const u8, byte_rate: []const u8, offset: []const u8, secs: f64) ![]const u8 {
+        const clear = "\r\x1b[K";
+        const cyan = if (color) term.cyan else "";
+        const bold = if (color) term.bold else "";
+        const reset = if (color) term.reset else "";
+        var time_buf: [48]u8 = undefined;
+        const time = try std.fmt.bufPrint(&time_buf, "  {d:.1}s", .{secs});
+        const limit = liveStatusBudget(columns, buf.len, clear.len + cyan.len + 3 * bold.len + 4 * reset.len);
+        const rates_len = "  ".len + @max(6, count.len) + " msgs  ".len +
+            @max(6, msg_rate.len) + " msg/s  ".len + @max(10, byte_rate.len) + "/s".len + time.len;
+        if (topic.len + rates_len <= limit) {
+            const detail = if (topic.len + rates_len + offset.len <= limit) offset else "";
+            return std.fmt.bufPrint(buf, "{s}{s}{s}{s}  {s}{s:>6}{s} msgs  {s}{s:>6}{s} msg/s  {s}{s:>10}{s}/s{s}{s}", .{
+                clear, cyan, topic, reset, bold, count, reset, bold, msg_rate, reset, bold, byte_rate, reset, detail, time,
+            });
+        }
+        const compact_len = count.len + " msgs  ".len +
+            msg_rate.len + " msg/s  ".len + byte_rate.len + "/s".len + time.len;
+        if (compact_len <= limit) {
+            const name, const ellipsis = fitTopic(topic, limit -| (compact_len + 2));
+            const sep = if (name.len > 0) "  " else "";
+            const detail = if (name.len + ellipsis.len + sep.len + compact_len + offset.len <= limit) offset else "";
+            return std.fmt.bufPrint(buf, "{s}{s}{s}{s}{s}{s}{s}{s}{s} msgs  {s}{s}{s} msg/s  {s}{s}{s}/s{s}{s}", .{
+                clear, cyan, name, ellipsis, reset, sep, bold, count, reset, bold, msg_rate, reset, bold, byte_rate, reset, detail, time,
+            });
+        }
+        const total_len = count.len + " msgs".len;
+        const name = topic[0..@min(topic.len, limit -| (total_len + 2))];
+        if (total_len <= limit) return std.fmt.bufPrint(buf, "{s}{s}{s}{s}{s}{s} msgs", .{
+            clear, cyan, name, reset, if (name.len > 0) "  " else "", count,
+        });
+        return std.fmt.bufPrint(buf, "{s}{s}", .{ clear, count[0..@min(count.len, limit)] });
     }
 
     fn spinner(elapsed_ns: i128) []const u8 {
@@ -282,6 +465,152 @@ test "formats counts and bytes" {
     try std.testing.expectEqualStrings("1.5M", fmtCount(1_500_000, &count));
     try std.testing.expectEqualStrings("1.0 KiB", fmtBytes(1024, &bytes));
     try std.testing.expectEqualStrings("1.0 MiB", fmtBytes(1024 * 1024, &bytes));
+}
+
+test "waiting status fits terminal widths without counting color escapes" {
+    var buf: [256]u8 = undefined;
+    const widths = [_]usize{ 60, 80, 120 };
+    for (widths) |width| {
+        const expected = "orders  waiting for new records  6.0s  -B history  Ctrl-C";
+        const plain = try Stats.waitingLine(&buf, width, false, "orders", .latest, 6_000_000_000, 6.0);
+        try std.testing.expectEqualStrings("\r\x1b[K", plain[0..4]);
+        try std.testing.expectEqualStrings(expected, plain[4..]);
+        try std.testing.expect(plain.len - 4 < width);
+        const colored = try Stats.waitingLine(&buf, width, true, "orders", .latest, 6_000_000_000, 6.0);
+        var visible: [120]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&visible);
+        var remaining = colored[4..];
+        while (std.mem.indexOfScalar(u8, remaining, 0x1b)) |start| {
+            try out.writeAll(remaining[0..start]);
+            const end = std.mem.indexOfScalarPos(u8, remaining, start, 'm').?;
+            remaining = remaining[end + 1 ..];
+        }
+        try out.writeAll(remaining);
+        try std.testing.expectEqualStrings(expected, out.buffered());
+    }
+}
+
+test "waiting status drops optional hints before truncating the topic" {
+    var buf: [256]u8 = undefined;
+    const wide_topic = "a" ** 249;
+    const full = try Stats.waitingLine(&buf, 120, true, "orders", .offset, 6_000_000_000, 6.0);
+    try std.testing.expect(std.mem.indexOf(u8, full, "from offset") != null);
+    const topic = "stream-with-a-long-name";
+    const plain = try Stats.waitingLine(&buf, 55, false, topic, .latest, 6_000_000_000, 6.0);
+    try std.testing.expectEqualStrings("\r\x1b[K" ++ topic ++ "  waiting for new records  6.0s", plain);
+    const long = try Stats.waitingLine(&buf, 60, false, wide_topic, .latest, 6_000_000_000, 6.0);
+    try std.testing.expectEqualStrings("\r\x1b[K" ++ "a" ** 25 ++ "...  waiting for new records  6.0s", long);
+    const tiny = try Stats.waitingLine(&buf, 8, false, topic, .earliest, 0, 0);
+    try std.testing.expectEqualStrings("\r\x1b[Kwaiting", tiny);
+}
+
+test "throughput status still fits when a record arrives on a narrow terminal" {
+    var buf: [256]u8 = undefined;
+    const narrow = try Stats.throughputLine(&buf, 60, false, "orders", "1", "1", "23 B", "  offset 0", 12.7);
+    try std.testing.expectEqualStrings("\r\x1b[Korders       1 msgs       1 msg/s        23 B/s  12.7s", narrow);
+    try std.testing.expect(narrow.len - 4 < 60);
+}
+
+test "throughput after the first record fits before and after shrinking from 120 to 60 columns" {
+    var before_buf: [256]u8 = undefined;
+    var after_buf: [256]u8 = undefined;
+    const before = try Stats.throughputLine(&before_buf, 120, false, "orders", "1", "1", "23 B", "  offset 0", 12.7);
+    const after = try Stats.throughputLine(&after_buf, 60, false, "orders", "1", "0", "13 B", "  offset 0", 13.2);
+    try std.testing.expectEqualStrings("\r\x1b[Korders       1 msgs       1 msg/s        23 B/s  12.7s", before);
+    try std.testing.expectEqualStrings("\r\x1b[Korders       1 msgs       0 msg/s        13 B/s  13.2s", after);
+    try std.testing.expect(before.len - "\r\x1b[K".len < 60);
+    try std.testing.expect(after.len - "\r\x1b[K".len < 60);
+}
+
+test "throughput drops padding before rates and elapsed time" {
+    var buf: [256]u8 = undefined;
+    const compact = try Stats.throughputLine(&buf, 120, false, "project-production-events", "1", "1", "23 B", "  offset 0", 12.7);
+    try std.testing.expectEqualStrings("\r\x1b[Kproject-production-events  1 msgs  1 msg/s  23 B/s  12.7s", compact);
+    try std.testing.expect(compact.len - "\r\x1b[K".len < 60);
+}
+
+test "throughput ellipsizes a long topic before dropping rates and elapsed time" {
+    var buf: [256]u8 = undefined;
+    const compact = try Stats.throughputLine(&buf, 120, false, "project-production-orders-fulfillment-events", "1", "1", "23 B", "  offset 0", 12.7);
+    try std.testing.expectEqualStrings("\r\x1b[Kproject-production-order...  1 msgs  1 msg/s  23 B/s  12.7s", compact);
+    try std.testing.expect(compact.len - "\r\x1b[K".len < 60);
+}
+
+test "consume progress shows record cap and exit condition" {
+    var st = Stats.init(std.testing.io, "events", false);
+    defer st.deinit();
+    st.waiting = .latest;
+    st.consume_limits = .{ .max_records = 1, .idle_ms = null, .follow = false, .default_idle = false };
+    var buf: [384]u8 = undefined;
+    var text = try st.progressLine(&buf, st.started, 100);
+    try std.testing.expect(std.mem.indexOf(u8, text, "waiting for 1 record  -B history  no idle timeout") != null);
+
+    st.add(2, 10);
+    st.consume_limits = .{ .max_records = 5, .idle_ms = 3000, .follow = false, .default_idle = false };
+    text = try st.progressLine(&buf, st.started, 80);
+    try std.testing.expect(std.mem.indexOf(u8, text, "2 of 5 msgs  idle 3000 ms") != null);
+
+    st.consume_limits = .{ .max_records = null, .idle_ms = null, .follow = true, .default_idle = false };
+    text = try st.progressLine(&buf, st.started, 80);
+    try std.testing.expect(std.mem.indexOf(u8, text, "--follow") != null);
+}
+
+test "consume progress fits the terminal without wrapping" {
+    var st = Stats.init(std.testing.io, "a-topic-name-that-would-normally-cause-the-consume-progress-line-to-wrap", false);
+    defer st.deinit();
+    st.consume_limits = .{ .max_records = null, .idle_ms = 5000, .follow = false, .default_idle = true };
+    st.add(2, 10);
+    var buf: [384]u8 = undefined;
+    const text = try st.progressLine(&buf, st.started, 80);
+    try std.testing.expect(text.len - "\r\x1b[K".len < 80);
+    try std.testing.expect(std.mem.indexOf(u8, text, "2 msgs  idle 5000 ms") != null);
+    try std.testing.expect(text.len - "\r\x1b[K".len < 60);
+    try std.testing.expect(std.mem.indexOf(u8, text, "...  2 msgs  idle 5000 ms  0 msg/s  0 B/s  0.0s") != null);
+
+    const narrow = try st.progressLine(&buf, st.started, 8);
+    try std.testing.expectEqualStrings("\r\x1b[K2 msgs", narrow);
+}
+
+test "consume progress never truncates a record count" {
+    var st = Stats.init(std.testing.io, "events", false);
+    defer st.deinit();
+    st.consume_limits = .{ .max_records = 123456789, .idle_ms = null, .follow = false, .default_idle = false };
+    var buf: [384]u8 = undefined;
+    const waiting = try st.progressLine(&buf, st.started, 18);
+    try std.testing.expect(std.mem.endsWith(u8, waiting, "0/123456789"));
+    try std.testing.expectEqualStrings("\r\x1b[Kwaiting", try st.progressLine(&buf, st.started, 9));
+
+    st.add(12, 48);
+    const reading = try st.progressLine(&buf, st.started, 18);
+    try std.testing.expect(std.mem.endsWith(u8, reading, "12/123456789"));
+    try std.testing.expectEqualStrings("\r\x1b[Kreading", try st.progressLine(&buf, st.started, 9));
+}
+
+test "verbose consume limits show the cap and effective idle timeout" {
+    const cases: []const struct { limits: ConsumeLimits, expected: []const u8 } = &.{
+        .{
+            .limits = .{ .max_records = 1, .idle_ms = null, .follow = false, .default_idle = false },
+            .expected = "; stop after 1 record; no idle timeout",
+        },
+        .{
+            .limits = .{ .max_records = 5, .idle_ms = 3000, .follow = false, .default_idle = false },
+            .expected = "; stop after 5 records; idle timeout: 3000 ms",
+        },
+        .{
+            .limits = .{ .max_records = null, .idle_ms = 5000, .follow = false, .default_idle = true },
+            .expected = "; idle timeout: 5000 ms (default for non-terminal stdout)",
+        },
+        .{
+            .limits = .{ .max_records = 5, .idle_ms = null, .follow = true, .default_idle = false },
+            .expected = "; stop after 5 records; --follow (no idle timeout)",
+        },
+    };
+    var buf: [128]u8 = undefined;
+    for (cases) |case| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try case.limits.writeVerbose(&w);
+        try std.testing.expectEqualStrings(case.expected, w.buffered());
+    }
 }
 
 test "tracks last offset per partition" {

@@ -19,8 +19,8 @@ scripts/cli-check.sh
 ```
 
 The script points `HOME`, `XDG_CONFIG_HOME`, and the working directory at an
-empty temporary tree. It captures stdout, stderr, and exit status separately,
-checking both help pages and actionable parser errors without a broker.
+empty temporary tree. It checks help pages and actionable parser errors
+without a broker, and uses Python 3 to check delete prompts in a pseudo-terminal.
 
 ## Shell completions
 
@@ -111,7 +111,7 @@ This runs in CI as the `e2e` job (blocking, after the unit job).
 Behaviours worth checking by hand on a terminal (not covered by the scripts):
 
 ```sh
-kite consume EXISTING_TOPIC           # 'waiting for records' line, Ctrl-C -> summary, exit 130
+kite consume EXISTING_TOPIC           # one live waiting row, even after resizing; Ctrl-C -> summary, exit 130
 kite consume -B EXISTING_TOPIC | head -2   # exits 0 promptly once head closes the pipe
 kite consume -B EXISTING_TOPIC | wc -l     # stops after 5 s idle without -t/--idle/-f
 seq 1 100000 | kite produce EXISTING_TOPIC # live rate line, then produce summary with per-partition offsets

@@ -79,10 +79,13 @@ Changing the partition count can move a key and affect ordering.
 
 ### Consumer limits and recovery
 
-`--max` stops decoding at the last requested record. Independent consumers
-bound each Fetch by the remaining idle time. During leader recovery, metadata
-and a zero-wait Fetch can take up to one extra idle interval, capped at one
-second. A standalone `--follow` exits with an error if the topic ID changes.
+`--max` stops decoding at the last requested record and disables the default
+5 s idle timeout for piped or redirected output. It can wait indefinitely for
+the requested count; pair it with `--idle 3s` to stop early if no record arrives
+for 3 seconds. Independent consumers bound each Fetch by the remaining idle
+time. During leader recovery, metadata and a zero-wait Fetch can take up to
+one extra idle interval, capped at one second. A standalone `--follow` exits
+with an error if the topic ID changes.
 Run again with `-B` to read the replacement topic from the beginning.
 
 Group consumers commit the leader epoch of the last consumed batch. On
@@ -101,6 +104,26 @@ Kite stops so you can investigate log truncation before resetting the group.
 | `kite cluster [list\|set\|init]` | Select or save named clusters. |
 | `kite update [VERSION]` | Update the installed binary. |
 
+To produce JSON Lines, pick the input format based on what each line represents:
+
+```sh
+# Raw JSON: the entire object is the Kafka message value.
+printf '%s\n' '{"id":1,"value":"sale","price":100}' | kite produce --format value events
+
+# JSON envelope: only "sale" is the value, with a separate key and headers.
+printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --json events
+```
+
+Use `--json` for envelopes. To copy existing records and stop after 5 seconds
+without a record:
+
+```sh
+kite consume --json -B --idle 5s src | kite produce --json dst
+```
+
+The producer ignores consume metadata (`topic`, `partition`, `offset`, `timestamp`)
+and warns once per other unknown top-level field, up to 16 distinct fields.
+
 Use `kite group list --format tsv` for headerless output on terminals.
 Listings report stdout failures. Combined topic updates validate configuration
 before growing partitions. If growth succeeds and applying settings fails,
@@ -113,8 +136,11 @@ It can still read from partitions with stable offsets.
 For compatible brokers, `kite topic list` requires Metadata v12 after the
 connection handshake. Produce and Fetch are checked for their respective commands.
 
-Run `kite --help` or `kite <command> --help` for flags. kite supports
-PLAINTEXT, TLS, and SASL (PLAIN and SCRAM-SHA-256/512). It doesn't manage ACLs
+Run `kite --help` for an overview, or `kite help <command>`, `kite --help <command>`,
+or `kite <command> --help` for a command's flags. Leading `-h`/`--help` never
+runs the command. Run `kite --version` or `kite -V` without extra arguments.
+
+kite supports PLAINTEXT, TLS, and SASL (PLAIN and SCRAM-SHA-256/512). It doesn't manage ACLs
 or reset group offsets. For Confluent Schema Registry with JSON Schema, use
 [wing](https://github.com/addisonhuddy/wing) in the pipeline.
 

@@ -156,6 +156,43 @@ fi
 [ "$got" = "hello" ] || fail "quickstart: expected 'hello' from the README consume line, got '$got'"
 echo "PASS quickstart"
 
+JSON_ENVELOPE="kite-json-envelope-$(date +%s)-$RANDOM"
+JSON_RAW="kite-json-raw-$(date +%s)-$RANDOM"
+zig-out/bin/kite topic create -p 1 "$JSON_ENVELOPE" >/dev/null
+raw='{"id":1,"value":"sale","price":100}'
+printf '%s\n' "$raw" '{"id":2,"value":"refund","price":50}' \
+    | zig-out/bin/kite produce --json "$JSON_ENVELOPE" 2>"$TMP/json-envelope.err"
+for field in id price; do
+    [ "$(grep -Fc "ignoring unknown JSON envelope field \"$field\"; use --format value" "$TMP/json-envelope.err")" -eq 1 ] \
+        || { cat "$TMP/json-envelope.err"; fail "json-envelope: expected one warning for $field"; }
+done
+got=$(zig-out/bin/kite consume -B -n 2 --idle 3s --format value "$JSON_ENVELOPE")
+[ "$got" = $'sale\nrefund' ] || fail "json-envelope: unexpected payloads [$got]"
+printf '%s\n' "$raw" | zig-out/bin/kite produce --format value "$JSON_RAW"
+got=$(zig-out/bin/kite consume -B -n 1 --idle 3s --format value "$JSON_RAW")
+[ "$got" = "$raw" ] || fail "json-raw: expected the whole line, got [$got]"
+echo "PASS JSON envelope warnings and raw JSON values"
+
+JSON_WIDE="kite-json-wide-$(date +%s)-$RANDOM"
+python3 -c '
+import sys
+padding = b"x" * (4 << 20)
+for index in [0, 1, 2, 0, *range(3, 18)]:
+    sys.stdout.buffer.write(b"{\"wide-%02d-" % index + padding + b"\":1,\"value\":\"ok\"}\n")
+' | (ulimit -v 65536; exec timeout 30s zig-out/bin/kite produce --json "$JSON_WIDE") \
+    2>"$TMP/json-wide.err" || { tail -c 2048 "$TMP/json-wide.err"; fail "json-wide: produce under 64 MiB"; }
+grep -Fq '19 record(s) produced' "$TMP/json-wide.err" || fail "json-wide: expected to produce all records"
+awk '
+    /ignoring unknown JSON envelope field/ {
+        warnings++
+        if (length($0) > 200 || $0 !~ /\.\.\."/ || $0 ~ /"wide-1[67]-/) bad = 1
+        if ($0 ~ /"wide-00-/) first++
+    }
+    /further unknown JSON envelope fields will not be reported/ { final++ }
+    END { exit !(warnings == 16 && first == 1 && final == 1 && !bad) }
+' "$TMP/json-wide.err" || fail "json-wide: expected 16 bounded warnings and one suppression notice"
+echo "PASS wide JSON envelope fields across produce batches under 64 MiB"
+
 CREATE_TOPIC="kite-auto-create-$(date +%s)-$RANDOM"
 export CREATE_TOPIC
 prompt="topic '$CREATE_TOPIC-tty' does not exist on the cluster at $BOOTSTRAP_SERVERS. Create it? [y/N]"
@@ -243,7 +280,11 @@ printf '%s\n' '{"key_b64":"gP9r","value_b64":"AYD+/w==","headers":[{"key":"trace
     | zig-out/bin/kite produce --json "$B64_SRC"
 zig-out/bin/kite consume -B -n 1 --idle 3s --json "$B64_SRC" 2>/dev/null \
     | jq -c . \
-    | zig-out/bin/kite produce --json "$B64_DST"
+    | zig-out/bin/kite produce --json "$B64_DST" 2>"$TMP/json-base64-copy.err"
+if grep -Fq 'ignoring unknown JSON envelope field' "$TMP/json-base64-copy.err"; then
+    cat "$TMP/json-base64-copy.err"
+    fail "json-base64: warnings for consume metadata"
+fi
 source_bytes=$(zig-out/bin/kite consume -B -n 1 --idle 3s --json "$B64_SRC" 2>/dev/null \
     | jq -c '[.key_b64,.headers,.value_b64]')
 destination_bytes=$(zig-out/bin/kite consume -B -n 1 --idle 3s --json "$B64_DST" 2>/dev/null \
@@ -320,6 +361,7 @@ expect_json_produce_error '{"key":"k","key_b64":"aw==","value":"x"}' 'line 1: us
 expect_json_produce_error '{"value":"x","headers":[{"key":"h","value":"x","value_b64":"eA=="}]}' \
     'line 1: use "value" or "value_b64", not both' conflicting-header-fields
 expect_json_produce_error '{"key":"k"}' 'JSON object has no "value" or "value_b64" field' missing-json-value
+expect_json_produce_error '{"id":1,"price":100}' 'use --format value to send the whole line' missing-json-value-hint
 echo "PASS json-base64 input errors"
 
 expect_json_produce_error '{"value":tru}' 'kite: line 1: invalid JSON' invalid-json-literal
@@ -389,23 +431,129 @@ assert {r["partition"] for r in records} == {0}
 print("PASS linger with partial stdin and fixed routing across partition growth")
 PY
 
+python3 - <<'PY'
+import re
+import subprocess
+import time
+import uuid
+
+kite = "zig-out/bin/kite"
+topic = "kite-ack-latency-" + uuid.uuid4().hex
+subprocess.run([kite, "topic", "create", "-p", "1", topic], check=True)
+with subprocess.Popen([kite, "produce", topic], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as stream:
+    stream.stdin.write("first\n")
+    stream.stdin.flush()
+    first = subprocess.check_output([kite, "consume", "-B", "-n", "1", "--idle", "5s", topic], timeout=10)
+    assert first == b"first\n", first
+    time.sleep(3)
+    _, stderr = stream.communicate(timeout=10)
+    assert stream.returncode == 0, stderr
+latency = re.search(r"([0-9.]+)ms avg ack latency", stderr)
+assert latency and float(latency[1]) < 1000, stderr
+print(f"PASS ack latency: {latency[1]}ms with stdin open for 3s after delivery")
+PY
+
 # Stopping bounds: `-n 1` on an empty topic bounds records, not time, so it
-# must still be running after 3s; `-n 1 --idle 500ms` must stop on its own.
+# must outlast the default 5s piped idle timeout; explicit idle still stops it.
 EMPTY_TOPIC="kite-empty-$(date +%s)-$RANDOM"
 docker exec "$NAME" /opt/kafka/bin/kafka-topics.sh \
     --bootstrap-server localhost:9092 --create --topic "$EMPTY_TOPIC" \
     --partitions 1 --replication-factor 1 >/dev/null
 set +e
-timeout 3s zig-out/bin/kite consume -B -n 1 "$EMPTY_TOPIC" >/dev/null 2>&1
+timeout -k 2s 7s zig-out/bin/kite consume -v -B -n 1 "$EMPTY_TOPIC" >/dev/null 2>"$TMP/cap.err"
 rc=$?
 set -e
-[ "$rc" -eq 124 ] || fail "bounds: 'kite consume -n 1' on an empty topic exited $rc within 3s; -n should only bound records"
+[ "$rc" -eq 124 ] || fail "bounds: 'kite consume -n 1' on an empty topic exited $rc before 7s; -n should only bound records"
+grep -Fxq "kite: consuming '$EMPTY_TOPIC'; stop after 1 record; no idle timeout" "$TMP/cap.err" \
+    || fail "bounds: missing cap-only diagnostic: $(<"$TMP/cap.err")"
 set +e
-timeout 10s zig-out/bin/kite consume -B -n 1 --idle 500ms "$EMPTY_TOPIC" >/dev/null 2>&1
+timeout 10s zig-out/bin/kite consume -v -B -n 1 --idle 500ms "$EMPTY_TOPIC" >/dev/null 2>"$TMP/cap-idle.err"
 rc=$?
 set -e
 [ "$rc" -eq 0 ] || fail "bounds: 'kite consume -n 1 --idle 500ms' on an empty topic exited $rc; expected a clean idle stop"
+grep -Fxq "kite: consuming '$EMPTY_TOPIC'; stop after 1 record; idle timeout: 500 ms" "$TMP/cap-idle.err" \
+    || fail "bounds: missing cap-and-idle diagnostic: $(<"$TMP/cap-idle.err")"
 echo "PASS bounds"
+
+STATUS_TOPIC="kite-status-$(date +%s)-$RANDOM"
+zig-out/bin/kite topic create -p 1 -r 1 "$STATUS_TOPIC"
+printf 'one\ntwo\n' | zig-out/bin/kite produce "$STATUS_TOPIC"
+python3 - "$EMPTY_TOPIC" "$STATUS_TOPIC" <<'PY'
+import errno
+import os
+import pty
+import re
+import select
+import subprocess
+import sys
+import termios
+
+empty, topic = sys.argv[1:]
+kite = ["zig-out/bin/kite", "consume"]
+env = dict(os.environ, NO_COLOR="1")
+
+def with_status(args, cols=80, stdout=subprocess.PIPE):
+    master, slave = pty.openpty()
+    termios.tcsetwinsize(slave, (24, cols))
+    try:
+        proc = subprocess.Popen(kite + args, stdout=stdout, stderr=slave, env=env)
+    finally:
+        os.close(slave)
+    return proc, master
+
+def finish(proc, master):
+    try:
+        out, _ = proc.communicate(timeout=12)
+        err = bytearray()
+        try:
+            while chunk := os.read(master, 4096):
+                err.extend(chunk)
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                raise
+        assert proc.returncode == 0, err
+        return out, bytes(err)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+
+read_end, write_end = os.pipe()
+os.close(read_end)
+proc, master = with_status(["-B", "-n", "1", topic], stdout=write_end)
+os.close(write_end)
+_, err = finish(proc, master)
+assert err == b"", err
+
+proc, master = with_status(["-n", "1", empty])
+try:
+    assert select.select([master], [], [], 8)[0], "no waiting status"
+    assert b"waiting for 1 record" in os.read(master, 4096)
+finally:
+    proc.stdout.close()
+_, err = finish(proc, master)
+assert err.endswith(b"\r\x1b[K"), err
+print("PASS consume clears status on closed stdout")
+
+proc, master = with_status(["-B", topic])
+out, err = finish(proc, master)
+assert out == b"one\ntwo\n", out
+frames = re.findall(rb"\r\x1b\[K([^\r\n]+)", err)
+assert any(b"2 msgs  idle 5000 ms" in frame for frame in frames), frames
+assert all(len(frame) < 80 for frame in frames), frames
+assert b"default for non-terminal stdout" not in err, err
+print("PASS consume status fits an 80-column PTY")
+
+group = topic + "-group"
+first = subprocess.check_output(kite + ["-q", "-g", group, "-B", "-n", "1", "--idle", "8s", topic], timeout=12)
+assert first == b"one\n", first
+proc, master = with_status(["-g", group, "-n", "1", "--idle", "8s", topic], cols=120)
+out, err = finish(proc, master)
+assert out == b"two\n" and b"waiting for 1 record" in err, (out, err)
+assert b"new records only" not in err and b"use -B for history" not in err, err
+print("PASS consume group resumes after its committed record without a misleading hint")
+PY
 
 FOLLOW_TOPIC="kite-follow-$(date +%s)-$RANDOM"
 zig-out/bin/kite topic create -p 1 -r 1 "$FOLLOW_TOPIC" >/dev/null
@@ -625,7 +773,7 @@ replay_list_hint() {
         >"$TMP/replay.out" 2>"$TMP/replay.err" \
         || { cat "$TMP/replay.err"; fail "missing resource: list hint did not replay: $hint"; }
     if [ "$#" -gt 0 ]; then
-        grep -Fxq "kite: cluster '$1'" "$TMP/replay.err" || fail "missing resource: list hint did not use cluster '$1': $hint"
+        grep -Fq "@$1 ($diagnostic_config)" "$TMP/replay.err" || fail "missing resource: list hint did not use cluster '$1': $hint"
     fi
     grep -Fxq "$TT" "$TMP/replay.out" || fail "missing resource: list hint did not reach the fixture broker: $hint"
 }
