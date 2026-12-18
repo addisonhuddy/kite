@@ -64,7 +64,9 @@ function __kite_cluster_names
 end
 
 # First word: the commands (plus the p/c aliases).
-complete -c kite -n "__kite_context ''" -f -a 'produce p consume c cluster topic group update'
+complete -c kite -n "__kite_context ''" -f -a 'produce p consume c cluster topic group update help'
+complete -c kite -n '__kite_context help' -f
+complete -c kite -n '__kite_context help; and test (count (commandline -opc)[2..-1]) -eq 1' -f -a 'produce p consume c cluster topic group update'
 
 complete -c kite -n "__kite_context group ''" -f -a 'list describe'
 complete -c kite -n "__kite_context group '' list" -s a -l all -d 'Include classic groups'

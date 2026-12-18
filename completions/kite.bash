@@ -14,9 +14,17 @@ _kite_cluster_names() {
 _kite() {
     local cur prev cmd w sub i formats rest file value_prefix="" config_path=kite.yaml
     local -a words=()
+    local commands="produce p consume c cluster topic group update"
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD - 1]}"
+    if (( COMP_CWORD > 1 )) && [ "${COMP_WORDS[1]}" = help ]; then
+        COMPREPLY=()
+        if (( COMP_CWORD == 2 )); then
+            COMPREPLY=($(compgen -W "$commands" -- "$cur"))
+        fi
+        return
+    fi
     cmd=""
     sub=""
 
@@ -151,8 +159,7 @@ _kite() {
             opts="$opts -b --bootstrap --config -q --quiet -v --verbose -h --help"
             ;;
         *)
-            opts="produce p consume c cluster topic group update \
-                -V --version -h --help"
+            opts="$commands help -V --version -h --help"
             ;;
     esac
     COMPREPLY=($(compgen -W "$opts" -- "$cur"))

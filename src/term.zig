@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const bold = "\x1b[1m";
 pub const dim = "\x1b[2m";
@@ -19,6 +20,61 @@ pub const Color = struct {
 };
 
 pub var color: Color = .{ .enabled = false };
+
+const Escaped = struct {
+    value: []const u8,
+
+    pub fn format(self: Escaped, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (!try writeIfEscaped(writer, self.value)) try writer.writeAll(self.value);
+    }
+};
+
+pub fn escaped(value: []const u8) Escaped {
+    return .{ .value = value };
+}
+
+pub fn escapeText(alloc: std.mem.Allocator, value: []const u8) ![]const u8 {
+    var output: std.Io.Writer.Allocating = .init(alloc);
+    defer output.deinit();
+    if (!try writeIfEscaped(&output.writer, value)) return value;
+    return output.toOwnedSlice();
+}
+
+fn writeIfEscaped(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!bool {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < value.len) {
+        const byte = value[i];
+        const len = std.unicode.utf8ByteSequenceLength(byte) catch 0;
+        const cp = if (len != 0 and len <= value.len - i)
+            std.unicode.utf8Decode(value[i..][0..len]) catch null
+        else
+            null;
+        const unicode_control = switch (cp orelse 0) {
+            0x0080...0x009f, 0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069 => true,
+            else => false,
+        };
+        const next = i + if (cp != null) @as(usize, len) else 1;
+        if (!unicode_control and cp != null and !std.ascii.isControl(byte) and byte != '\\') {
+            i = next;
+            continue;
+        }
+        try writer.writeAll(value[start..i]);
+        if (unicode_control) {
+            try writer.print("\\u{{{x:0>4}}}", .{cp.?});
+        } else if (byte == '\\') {
+            try writer.writeAll("\\\\");
+        } else {
+            try writer.writeAll("\\x");
+            try writer.writeAll(&std.fmt.hex(byte));
+        }
+        i = next;
+        start = next;
+    }
+    if (start == 0) return false;
+    try writer.writeAll(value[start..]);
+    return true;
+}
 
 const reverse = "\x1b[7m";
 const hide_cursor = "\x1b[?25l";
@@ -138,6 +194,16 @@ pub fn detect(io: std.Io, file: std.Io.File, env: *const std.process.Environ.Map
     }
     if (env.get("NO_COLOR")) |value| if (value.len > 0) return false;
     return file.isTty(io) catch false;
+}
+
+pub fn columns(file: std.Io.File) usize {
+    var size: std.posix.winsize = undefined;
+    const ok = switch (builtin.os.tag) {
+        .linux => std.os.linux.errno(std.os.linux.ioctl(file.handle, std.os.linux.T.IOCGWINSZ, @intFromPtr(&size))) == .SUCCESS,
+        .macos => std.c.ioctl(file.handle, std.posix.T.IOCGWINSZ, &size) == 0,
+        else => false,
+    };
+    return if (ok and size.col != 0) size.col else 80;
 }
 
 fn appendStyled(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, enabled: bool, code: []const u8, text: []const u8) !void {

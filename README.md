@@ -79,10 +79,13 @@ Changing the partition count can move a key and affect ordering.
 
 ### Consumer limits and recovery
 
-`--max` stops decoding at the last requested record. Independent consumers
-bound each Fetch by the remaining idle time. During leader recovery, metadata
-and a zero-wait Fetch can take up to one extra idle interval, capped at one
-second. A standalone `--follow` exits with an error if the topic ID changes.
+`--max` stops decoding at the last requested record and disables the default
+5 s idle timeout for piped or redirected output. It can wait indefinitely for
+the requested count; pair it with `--idle 3s` to stop early if no record arrives
+for 3 seconds. Independent consumers bound each Fetch by the remaining idle
+time. During leader recovery, metadata and a zero-wait Fetch can take up to
+one extra idle interval, capped at one second. A standalone `--follow` exits
+with an error if the topic ID changes.
 Run again with `-B` to read the replacement topic from the beginning.
 
 Group consumers commit the leader epoch of the last consumed batch. On
@@ -113,8 +116,11 @@ It can still read from partitions with stable offsets.
 For compatible brokers, `kite topic list` requires Metadata v12 after the
 connection handshake. Produce and Fetch are checked for their respective commands.
 
-Run `kite --help` or `kite <command> --help` for flags. kite supports
-PLAINTEXT, TLS, and SASL (PLAIN and SCRAM-SHA-256/512). It doesn't manage ACLs
+Run `kite --help` for an overview, or `kite help <command>`, `kite --help <command>`,
+or `kite <command> --help` for a command's flags. Leading `-h`/`--help` never
+runs the command. Run `kite --version` or `kite -V` without extra arguments.
+
+kite supports PLAINTEXT, TLS, and SASL (PLAIN and SCRAM-SHA-256/512). It doesn't manage ACLs
 or reset group offsets. For Confluent Schema Registry with JSON Schema, use
 [wing](https://github.com/addisonhuddy/wing) in the pipeline.
 

@@ -24,9 +24,12 @@ curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/main/install.sh |
 Options: --bin-dir DIR (or KITE_BIN_DIR), --version vX.Y.Z (or KITE_VERSION). Release checksums (SHA256SUMS) are verified.
 From source: zig build (Zig 0.16.x).
 
+Help: `kite --help` shows the overview. `kite help COMMAND`, `kite --help COMMAND`, and `kite COMMAND --help` show command help. Leading -h/--help never runs the command. `kite --version` / `kite -V` takes no extra arguments.
+
 ## Configure
 
-Precedence: flags > selected cluster settings > environment > YAML defaults or properties file > built-in defaults.
+Precedence: flags > selected cluster settings > environment > shared YAML settings or properties file > built-in defaults.
+Cluster selection: @NAME > KITE_TARGET > saved current > YAML `default:`.
 Validate security.protocol and sasl.mechanism after applying overrides. Ignored tuning values preserve shared defaults.
 -b HOST:PORT[,HOST:PORT]        brokers, e.g. '[::1]:9092'
 BOOTSTRAP_SERVERS               brokers
@@ -38,7 +41,7 @@ SSL_TRUSTSTORE_LOCATION         optional PEM CA bundle
 @NAME                           named cluster from kite.yaml's `clusters:` (this run only)
 kite cluster                    interactive picker (TTY) or the same output as `list`
 kite cluster list [--json]      list clusters, `*` marks the effective one; never connects
-kite cluster set NAME           store NAME as the current cluster (beats `default:`)
+kite cluster set NAME           store NAME as current (below KITE_TARGET, above `default:`)
 kite cluster init               wizard: add a cluster to kite.yaml by answering questions
 kite -v                         verbose: prints which config sources were used
 kite update [VERSION]           replace this binary with the latest (or VERSION) GitHub release
@@ -66,6 +69,7 @@ kite topic create [-p N] [-r N] [-s KEY=VALUE]... [--if-not-exists] TOPIC
 kite topic update [-p N] [--set KEY=VALUE]... [--unset KEY]... TOPIC   (partitions can only grow)
 Combined updates validate settings first and skip growth if N is already satisfied. Retry settings alone after partial success.
 kite topic delete [-y] [--if-exists] TOPIC...   -y required when stderr is not a terminal
+The interactive delete prompt shows the selected cluster (if named) and effective bootstrap brokers, marking any -b override.
 
 ## Consume
 
@@ -73,15 +77,15 @@ kite consume [OPTIONS] [@CLUSTER] TOPIC   records on stdout
 -g, --group GROUP               join a Kafka 4.0 consumer group and resume committed offsets
 -B, --from-beginning            earliest offset (with -g, only where no offset is committed)
 --offset N  --partition P       start offset / single partition
--n, --max N                     stop after N records
+-n, --max N                     stop after N records; can wait indefinitely
 -t, --idle DUR                  stop after DUR without records (3s, 500ms, 1m)
--f, --follow                    never stop on idle
+-f, --follow                    follow new records without an idle timeout; still honors --max
 Standalone --follow stops on a changed topic ID. Restart with -B to read the replacement from the start.
 --max stops before decoding further records. Standalone --idle limits the broker wait. Leader recovery can take one extra idle interval, capped at 1s.
 Group commits include batch leader epochs. If the broker supports OffsetForLeaderEpoch v4, Kite checks known epochs on resume and leader change and stops on log divergence. Older commits with epoch -1 resume by offset.
 --read-uncommitted              include open and aborted transactional records
 --json                          UTF-8 JSON per record; invalid UTF-8 key/value/header bytes use sibling *_b64 fields (standard padded base64), safe for jq
-Default when stdout is a pipe or file and --max, --idle, and --follow are absent: stop after 5 s idle. Pair --max with --idle to bound empty reads.
+Default when stdout is a pipe or file and --max, --idle, and --follow are absent: stop after 5 s idle. Pair --max with --idle 3s to bound empty reads.
 Without a start offset or a group commit, consume starts at the latest offset for the selected isolation level.
 Default isolation since v0.5.0, also with -g: read committed (stop at the last stable offset and skip aborted transactions). --read-uncommitted reads to the high watermark. Neither mode prints transaction markers.
 An open transaction can hold records behind the last stable offset even with -B: consume may exit 0 with no records and an (idle timeout) summary (suppressed by -q). Use --follow instead of --idle to keep waiting for the transaction to resolve.
