@@ -1423,11 +1423,34 @@ fn writeGroupTable(comptime columns: usize, writer: *std.Io.Writer, headers: [co
     try writeGroupTableRows(columns, writer, headers, rows, if (tty) groupTableWidths(columns, headers, rows) else null, 0);
 }
 
+fn groupCellWidth(cell: []const u8) usize {
+    var codepoints = std.unicode.Utf8View.initUnchecked(cell).iterator();
+    var width: usize = 0;
+    while (codepoints.nextCodepoint()) |cp| {
+        width += switch (cp) {
+            0x1100...0x115f,
+            0x2329...0x232a,
+            0x2e80...0x303e,
+            0x3040...0xa4cf,
+            0xac00...0xd7a3,
+            0xf900...0xfaff,
+            0xfe10...0xfe19,
+            0xfe30...0xfe6f,
+            0xff01...0xff60,
+            0xffe0...0xffe6,
+            0x20000...0x3fffd,
+            => 2,
+            else => 1,
+        };
+    }
+    return width;
+}
+
 fn groupTableWidths(comptime columns: usize, headers: [columns][]const u8, rows: []const [columns][]const u8) [columns]usize {
     var widths: [columns]usize = undefined;
     for (headers, 0..) |header, i| widths[i] = header.len;
     for (rows) |row| for (row, 0..) |cell, i| {
-        widths[i] = @max(widths[i], cell.len);
+        widths[i] = @max(widths[i], groupCellWidth(cell));
     };
     return widths;
 }
@@ -1438,7 +1461,7 @@ fn writeGroupTableRows(comptime columns: usize, writer: *std.Io.Writer, headers:
         for (row[first_column..], first_column..) |cell, i| {
             try writer.writeAll(cell);
             if (i + 1 < columns) {
-                if (widths) |w| try writer.splatByteAll(' ', w[i] - cell.len + 2) else try writer.writeByte('\t');
+                if (widths) |w| try writer.splatByteAll(' ', w[i] - groupCellWidth(cell) + 2) else try writer.writeByte('\t');
             }
         }
         try writer.writeByte('\n');
@@ -1541,6 +1564,21 @@ test "group description moves the group above the table only when lag would not 
             group ++ "\tevents\t1\t2\t1234567890\t1234567888\tmember\tclient\n",
         output.written(),
     );
+}
+
+test "group descriptions measure multibyte names in terminal cells" {
+    const group = "é" ** 18 ++ "猫";
+    const rows: []const [8][]const u8 = &.{.{ group, "events", "0", "10", "13", "3", "-", "-" }};
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    try std.testing.expect(!try writeGroupDescription(&output.writer, rows, group, "Empty", 60));
+    try std.testing.expectEqualStrings(
+        "GROUP                 TOPIC   PARTITION  COMMITTED  END  LAG  MEMBER_ID  CLIENT_ID\n" ++
+            group ++ "  events  0          10         13   3    -          -\n",
+        output.written(),
+    );
+    output.clearRetainingCapacity();
+    try std.testing.expect(try writeGroupDescription(&output.writer, rows, group, "Empty", 59));
 }
 
 fn groupLag(committed: i64, end: ?i64) ?i64 {
