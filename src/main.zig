@@ -944,15 +944,15 @@ const ErrorTarget = struct {
         }) catch oom();
         if (target.name) |name| {
             w.writeByte(' ') catch oom();
-            writeShellArg(w, std.fmt.allocPrint(alloc, "@{s}", .{name}) catch oom());
+            writeShellArg(w, std.fmt.allocPrint(alloc, "@{s}", .{name}) catch oom()) catch oom();
         }
         if (target.config_path) |path| {
             w.writeAll(" --config ") catch oom();
-            writeShellArg(w, path);
+            writeShellArg(w, path) catch oom();
         }
         if (target.bootstrap) |bootstrap| {
             w.writeAll(" --bootstrap ") catch oom();
-            writeShellArg(w, bootstrap);
+            writeShellArg(w, bootstrap) catch oom();
         }
         return command.toOwnedSlice() catch oom();
     }
@@ -965,19 +965,6 @@ fn isSafeHintArg(value: []const u8) bool {
         if (cp < 0x20 or cp == 0x7f or term.isUnicodeDisplayControl(cp)) return false;
     }
     return true;
-}
-
-fn writeShellArg(w: *std.Io.Writer, value: []const u8) void {
-    for (value) |byte| {
-        if (std.ascii.isAlphanumeric(byte) or std.mem.indexOfScalar(u8, "@_./:-,", byte) != null) continue;
-        w.writeByte('\'') catch oom();
-        for (value) |ch| {
-            if (ch == '\'') w.writeAll("'\\''") catch oom() else w.writeByte(ch) catch oom();
-        }
-        w.writeByte('\'') catch oom();
-        return;
-    }
-    if (value.len == 0) w.writeAll("''") catch oom() else w.writeAll(value) catch oom();
 }
 
 fn missingTopic(alloc: std.mem.Allocator, target: ErrorTarget, topic: []const u8, code: []const u8, comptime extra: []const u8) []const u8 {
@@ -1122,7 +1109,7 @@ fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []con
 fn writeShellArg(w: *std.Io.Writer, arg: []const u8) std.Io.Writer.Error!void {
     if (arg.len > 0) {
         for (arg) |ch| {
-            if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "_-./:,@=", ch) == null) break;
+            if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "_-./:,@", ch) == null) break;
         } else return w.writeAll(arg);
     }
     try w.writeByte('\'');
