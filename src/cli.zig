@@ -285,15 +285,16 @@ pub const overview_usage =
 
 const config_help =
     "Configuration:\n" ++
-    "  Flags override environment variables, which override the first\n" ++
-    "  kite.yaml or kite.properties found in: ./, $XDG_CONFIG_HOME/kite/,\n" ++
+    "  Precedence (highest first): flags, selected cluster settings,\n" ++
+    "  environment variables, shared file settings, built-in defaults.\n" ++
+    "  Searches for kite.yaml or kite.properties in ./, $XDG_CONFIG_HOME/kite/,\n" ++
     "  ~/.config/kite/ (kite.yaml wins in each directory).\n" ++
     "  Environment: BOOTSTRAP_SERVERS, SECURITY_PROTOCOL,\n" ++
     "  SASL_MECHANISM, SASL_USERNAME, SASL_PASSWORD,\n" ++
     "  SSL_TRUSTSTORE_LOCATION, KAFKA_PROPERTIES (path to a config file),\n" ++
     "  KITE_TARGET (named cluster).\n" ++
-    "  kite.yaml's `clusters:` maps a name to settings; `default:` picks\n" ++
-    "  the cluster when @NAME/KITE_TARGET is absent.\n" ++
+    "  kite.yaml's `clusters:` maps names to settings. Cluster selection:\n" ++
+    "  @NAME, then KITE_TARGET, saved current cluster, then YAML `default:`.\n" ++
     "  Templates are in examples/config/.\n";
 
 pub const overview_help =
@@ -469,8 +470,9 @@ pub const topic_help =
     "'list' prints a table of names, partitions and replication factors\n" ++
     "on a terminal, or one name per line otherwise; -a includes internal\n" ++
     "topics.\n" ++
-    "'delete' confirms on a terminal; scripts pass -y. 'update' grows\n" ++
-    "partitions first, then applies --set/--unset (one is required).\n" ++
+    "'delete' shows the active cluster and brokers before confirming on a\n" ++
+    "terminal; scripts pass -y. 'update' grows partitions first, then\n" ++
+    "applies --set/--unset (one is required).\n" ++
     "\n" ++
     "Examples:\n" ++
     "  kite topic list --json | jq -r .name\n" ++

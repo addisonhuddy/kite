@@ -18,8 +18,8 @@ scripts/cli-check.sh
 ```
 
 The script points `HOME`, `XDG_CONFIG_HOME`, and the working directory at an
-empty temporary tree. It captures stdout, stderr, and exit status separately,
-checking both help pages and actionable parser errors without a broker.
+empty temporary tree. It checks help pages and actionable parser errors
+without a broker, and uses Python 3 to check delete prompts in a pseudo-terminal.
 
 ## Shell completions
 

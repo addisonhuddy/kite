@@ -771,10 +771,11 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
     };
     cfg.verbose = common.verbose;
     if (common.verbose) {
-        std.debug.print("kite: config from {s}{s}{s}{s}\n", .{
+        std.debug.print("kite: config from {s}{s}{s}{s}{s}\n", .{
             if (source.flags) "flags" else "",
             if (source.flags and (source.env or source.file != null)) " > " else "",
             if (source.env) "environment" else "",
+            if (source.env and source.file != null) " > " else "",
             if (source.file) |f| f else if (!source.env and !source.flags) "(nothing)" else "",
         });
         if (source.env and source.file != null) std.debug.print("kite: (env overrides file)\n", .{});
@@ -792,23 +793,19 @@ fn unknownTargetFatal(alloc: std.mem.Allocator, source: *config.Source) noreturn
     fatal("no cluster '{s}' in {s} (available: {s})", .{ source.target.?, source.file.?, names });
 }
 
-/// Print `fmt` on stderr and read a y/N answer from /dev/tty. Returns null
-/// when stderr is not a terminal or /dev/tty cannot be opened; the prompt
-/// reads /dev/tty rather than stdin, which may be the record pipe.
-fn confirm(io: std.Io, comptime fmt: []const u8, args: anytype) ?bool {
-    const stderr_tty = std.Io.File.stderr().isTty(io) catch false;
-    const tty: ?std.Io.File = if (stderr_tty)
-        std.Io.Dir.cwd().openFile(io, "/dev/tty", .{}) catch null
-    else
-        null;
-    const f = tty orelse return null;
-    defer f.close(io);
+/// Read confirmations from /dev/tty rather than stdin, which may be a pipe.
+fn openConfirmTerminal(io: std.Io) ?std.Io.File {
+    if (!(std.Io.File.stderr().isTty(io) catch false)) return null;
+    return std.Io.Dir.cwd().openFile(io, "/dev/tty", .{}) catch null;
+}
+
+fn confirm(io: std.Io, tty: std.Io.File, comptime fmt: []const u8, args: anytype) bool {
     if (term.color.enabled)
         out(term.dim ++ "kite: " ++ fmt ++ term.reset, args)
     else
         out("kite: " ++ fmt, args);
     var buf: [256]u8 = undefined;
-    var fr = f.reader(io, &buf);
+    var fr = tty.reader(io, &buf);
     const line = fr.interface.takeDelimiter('\n') catch return false;
     const answer = std.mem.trim(u8, line orelse return false, " \t\r");
     return std.ascii.eqlIgnoreCase(answer, "y") or std.ascii.eqlIgnoreCase(answer, "yes");
@@ -818,7 +815,9 @@ fn confirm(io: std.Io, comptime fmt: []const u8, args: anytype) ?bool {
 /// is not a terminal (scripts, pipes) or /dev/tty cannot be opened, else
 /// only when the user confirms at the /dev/tty prompt.
 fn shouldCreateTopic(io: std.Io, topic: []const u8) bool {
-    return confirm(io, "topic '{s}' does not exist. Create it? [y/N] ", .{topic}) orelse true;
+    const tty = openConfirmTerminal(io) orelse return true;
+    defer tty.close(io);
+    return confirm(io, tty, "topic '{s}' does not exist. Create it? [y/N] ", .{topic});
 }
 
 /// Create the missing topic, then poll metadata until the brokers agree on
@@ -1497,9 +1496,15 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
     };
     const quiet = topic.common.quiet;
 
-    // Deleting is destructive: confirm on a terminal before touching config
-    // or the network, so a piped `kite topic delete x` fails fast offline.
-    if (topic.action == .delete and !topic.yes) {
+    const confirm_tty = if (topic.action == .delete and !topic.yes)
+        openConfirmTerminal(init.io) orelse fatal("refusing to delete without --yes when stderr is not a terminal", .{})
+    else
+        null;
+
+    var source: config.Source = .{};
+    var cfg = loadConfig(init, alloc, topic.common, &source);
+    if (confirm_tty) |tty| {
+        defer tty.close(init.io);
         var quoted: std.ArrayListUnmanaged(u8) = .empty;
         for (topic.topics, 0..) |t, i| {
             if (i > 0) quoted.appendSlice(alloc, ", ") catch oom();
@@ -1507,15 +1512,23 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
             quoted.appendSlice(alloc, t) catch oom();
             quoted.append(alloc, '\'') catch oom();
         }
+        const bootstrap = std.mem.join(alloc, ", ", cfg.bootstrap_servers) catch oom();
         const ok = confirm(
             init.io,
-            "Delete {s} {s}? This removes all of its records. [y/N] ",
-            .{ if (topic.topics.len == 1) "topic" else "topics", quoted.items },
-        ) orelse fatal("refusing to delete without --yes when stderr is not a terminal", .{});
+            tty,
+            "Delete {s} on {s}{s} ({s}{s}) and all {s} records? [y/N] ",
+            .{
+                quoted.items,
+                if (source.target != null) "@" else "",
+                source.target orelse "brokers",
+                bootstrap,
+                if (source.flags) "; -b override" else "",
+                if (topic.topics.len == 1) "its" else "their",
+            },
+        );
         if (!ok) fatal("topics were not deleted", .{});
     }
 
-    var cfg = loadConfig(init, alloc, topic.common, &dummy_source);
     var cli = client.Client.init(alloc, init.io, init.environ_map, &cfg);
     cli.operation = switch (topic.action) {
         .list => .metadata,
@@ -2043,7 +2056,13 @@ fn setCurrentCluster(
     }
     config.writeCurrentCluster(init.io, alloc, init.environ_map, name) catch |err|
         fatal("cannot store current cluster ({s})", .{@errorName(err)});
-    if (!common.quiet) done("cluster set to '{s}'", .{name});
+    if (!common.quiet) {
+        done("cluster set to '{s}'", .{name});
+        if (init.environ_map.get("KITE_TARGET")) |target| {
+            if (target.len > 0 and !std.mem.eql(u8, target, name))
+                note("KITE_TARGET still selects active cluster '@{s}'", .{target});
+        }
+    }
 }
 
 /// Idle bound applied to `kite consume` when stdout is not a terminal and no

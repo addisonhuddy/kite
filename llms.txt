@@ -26,7 +26,7 @@ From source: zig build (Zig 0.16.x).
 
 ## Configure
 
-Precedence: flags > selected cluster settings > environment > YAML defaults or properties file > built-in defaults.
+Precedence: flags > selected cluster settings > environment > shared YAML settings or properties file > built-in defaults.
 Validate security.protocol and sasl.mechanism after applying overrides. Ignored tuning values preserve shared defaults.
 -b HOST:PORT[,HOST:PORT]        brokers, e.g. '[::1]:9092'
 BOOTSTRAP_SERVERS               brokers
@@ -38,7 +38,7 @@ SSL_TRUSTSTORE_LOCATION         optional PEM CA bundle
 @NAME                           named cluster from kite.yaml's `clusters:` (this run only)
 kite cluster                    interactive picker (TTY) or the same output as `list`
 kite cluster list [--json]      list clusters, `*` marks the effective one; never connects
-kite cluster set NAME           store NAME as the current cluster (beats `default:`)
+kite cluster set NAME           store NAME as current (below KITE_TARGET, above `default:`)
 kite cluster init               wizard: add a cluster to kite.yaml by answering questions
 kite -v                         verbose: prints which config sources were used
 kite update [VERSION]           replace this binary with the latest (or VERSION) GitHub release
@@ -64,6 +64,7 @@ kite topic create [-p N] [-r N] [-s KEY=VALUE]... [--if-not-exists] TOPIC
 kite topic update [-p N] [--set KEY=VALUE]... [--unset KEY]... TOPIC   (partitions can only grow)
 Combined updates validate settings first and skip growth if N is already satisfied. Retry settings alone after partial success.
 kite topic delete [-y] [--if-exists] TOPIC...   -y required when stderr is not a terminal
+The interactive delete prompt shows the selected cluster (if named) and effective bootstrap brokers, marking any -b override.
 
 ## Consume
 
