@@ -909,7 +909,6 @@ const GroupSession = struct {
         _ = try s.c.groupRemainingMs();
         defer {
             s.position_fetch_due = true;
-            const initial = s.positions_pending_initial;
             s.positions_pending_initial = false;
             for (s.owned.items) |*cursor| {
                 if (!cursor.awaiting_position) continue;
@@ -918,7 +917,6 @@ const GroupSession = struct {
                     cursor.fetch_recovery_deadline = null;
                 } else if (!cursor.position_attempted) s.positions_pending_initial = true;
             }
-            if (initial and !s.positions_pending_initial) s.last_record = std.Io.Timestamp.now(s.c.io, .awake);
         }
         if (added.items.len > 0) {
             for (s.owned.items) |*cursor| if (cursor.awaiting_position and !cursor.offsets_fetched) {

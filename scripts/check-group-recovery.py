@@ -446,7 +446,12 @@ class Handler(socketserver.StreamRequestHandler):
                     if broker.mode == "short-heartbeat-slow-offset-fetch" and not broker.slow_offset_fetch_done:
                         broker.slow_offset_fetch_done = True
                         time.sleep(0.32)
+                    if broker.mode == "idle-slow-offset-fetch":
+                        broker.slow_offset_fetch_done = True
+                        time.sleep(0.3)
                     response = b"\x00" * 4 + b"\x02" + text(b"g") + b"\x02" + text(b"example") + b"\x02" + pack("iqi", 0, -1, -1) + b"\x00" * 9
+                    if broker.mode == "idle-slow-offset-fetch":
+                        response = response[:-25] + pack("iqi", 0, 0, -1) + bytes(9)
                     if broker.mode.startswith("epoch-"):
                         epoch = -1 if broker.mode == "epoch-unknown" else 0
                         response = response[:-25] + pack("iqi", 0, 5, epoch) + bytes(9)
@@ -593,7 +598,9 @@ def check(mode):
             broker.tertiary.node = 3
             threading.Thread(target=broker.tertiary.serve_forever, daemon=True).start()
         threading.Thread(target=broker.serve_forever, daemon=True).start()
-        if mode == "idle-late-other-broker":
+        if mode == "idle-slow-offset-fetch":
+            flags = ["--idle", "100ms", "-n", "1"]
+        elif mode == "idle-late-other-broker":
             flags = ["--idle", "100ms"]
         elif mode == "throttle-idle":
             flags = ["--idle", "200ms"]
@@ -602,7 +609,7 @@ def check(mode):
         elif mode == "assignment":
             flags = ["-v", "--idle", "20s", "-n", "4"]
         elif mode.startswith("position-"):
-            flags = ["--idle", "2s" if mode == "position-slow-leaders" else "300ms", "-n", "3" if mode == "position-slow-leaders" else "4" if mode == "position-timeout" else "1"]
+            flags = ["--idle", "2s" if mode in ("position-slow-leaders", "position-timeout") else "300ms", "-n", "3" if mode == "position-slow-leaders" else "4" if mode == "position-timeout" else "1"]
         elif "-connection" in mode:
             flags = ["--idle", "20s", "-n", "3"]
         elif mode == "healthy":
@@ -641,6 +648,11 @@ def check(mode):
         if mode == "idle-late-other-broker":
             assert result.returncode == 0 and not rows and not broker.commits, (result, broker.commits)
             assert broker.fetch_nodes == [1], broker.fetch_nodes
+            print("PASS group recovery", mode, flush=True)
+            return
+        if mode == "idle-slow-offset-fetch":
+            assert broker.slow_offset_fetch_done, result.stderr
+            assert result.returncode == 0 and not rows and not broker.fetches and not broker.commits, (result, broker.fetches, broker.commits)
             print("PASS group recovery", mode, flush=True)
             return
         if mode.startswith("epoch-"):
@@ -804,6 +816,7 @@ def check(mode):
 
 if len(sys.argv) == 2:
     check("idle-late-other-broker")
+    check("idle-slow-offset-fetch")
 
 with concurrent.futures.ThreadPoolExecutor() as pool:
     list(pool.map(check, sys.argv[2:] or ("epoch-divergent", "epoch-resume", "epoch-unknown", "position-slow-leaders", "position-backlog", "position-latest", "position-timeout", "partition-connection", "partition-connection-legacy", "request-connection", "transport-connection", "assignment", "leader", "healthy", "short-heartbeat", "short-heartbeat-slow-coordinator", "short-heartbeat-slow-107ms", "short-heartbeat-slow-125ms", "short-heartbeat-slow-130ms", "short-heartbeat-slow-350ms", "short-heartbeat-slow-125ms-revoke", "short-heartbeat-slow-leader", "short-heartbeat-session", "short-heartbeat-session-slow-leader", "short-heartbeat-lost-reply", "short-heartbeat-lost-reply-tls", "short-heartbeat-lost-reply-below-min", "short-heartbeat-lost-reply-after-slow", "short-heartbeat-fragmented-reply", "short-heartbeat-1000ms-slow", "short-heartbeat-fence-during-fetch", "short-heartbeat-fence-commit-backoff", "short-heartbeat-revoke-during-fetch", "short-heartbeat-coord-failover", "short-heartbeat-rediscover-alt-broker", "short-heartbeat-rediscover-silent-broker", "short-heartbeat-slow-metadata", "short-heartbeat-metadata-fallback-socket", "short-heartbeat-slow-offset-fetch", "short-heartbeat-1ms", "short-heartbeat-2ms", "partition-bound", "reset", "reset-fail", "reset-fair", "throttle-idle", "adoption", "metadata", "offsets", "idle-confirmed", "idle-unconfirmed", "bounded", "commit-bound", "follow-commit", "follow-fetch", "follow-partition", "follow-coordinator", "no-join", "no-join-heartbeat", "follow-join")))
