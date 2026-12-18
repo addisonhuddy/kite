@@ -451,7 +451,8 @@ class Handler(socketserver.StreamRequestHandler):
                     if broker.mode.startswith("hints-"):
                         saved = broker.mode not in ("hints-fresh", "hints-unstable")
                         code = 88 if broker.mode == "hints-unstable" else 0
-                        offsets = pack("iqiBhB", 0, 1 if saved else -1, -1, 0, code, 0)
+                        offset = 5 if broker.mode == "hints-reset" else 1 if saved else -1
+                        offsets = pack("iqiBhB", 0, offset, -1, 0, code, 0)
                         if paired:
                             offsets += pack("iqiBhB", 1, -1, -1, 0, 0, 0)
                         response = b"\x00" * 4 + b"\x02" + text(b"g") + b"\x02" + text(b"example") + bytes([3 if paired else 2]) + offsets + b"\x00" * 5
@@ -474,9 +475,10 @@ class Handler(socketserver.StreamRequestHandler):
                         for i in range(count):
                             part, _, offset = struct.unpack_from(">iiq", req, fetch_pos + 1 + 33 * i)
                             broker.fetches.append((part, offset))
-                            lso = 0 if broker.mode == "hints-fresh" or part == 1 else 1
+                            lso = 0 if broker.mode in ("hints-fresh", "hints-reset") or part == 1 else 1
                             high = lso + (broker.mode == "hints-hidden")
-                            parts += pack("ihqqqBiBB", part, 0, high, lso, 0, 0, -1, 1, 0)
+                            code = 1 if broker.mode == "hints-reset" and offset == 5 else 0
+                            parts += pack("ihqqqBiBB", part, code, high, lso, 0, 0, -1, 1, 0)
                         response = b"\x00" * 10 + b"\x02" + text(b"example") + bytes([count + 1]) + parts + b"\x00\x00"
                         payload = pack("i", corr) + tags + response
                         self.wfile.write(pack("I", len(payload)) + payload)
@@ -810,6 +812,7 @@ def check_hints():
     for kind, flags, live, expected, forbidden, fetches in [
         ("saved", [], False, ["resumed at its saved offsets", describe, preview], [replay, transaction], {(0, 1)}),
         ("saved", ["-B"], True, ["resumed at saved group offsets", describe, preview], ["from the beginning", transaction], {(0, 1)}),
+        ("reset", ["-B"], True, ["out-of-range saved offsets were reset", "restarted from the beginning"], ["resumed at saved group offsets", describe, "no saved group offsets", transaction], {(0, 5), (0, 0)}),
         ("fresh", [], False, ["started at latest", preview], [replay, transaction], {(0, 0)}),
         ("fresh", ["-B"], True, ["from the beginning (no saved group offsets)"], [replay, preview, transaction], {(0, 0)}),
         ("mixed", [], True, ["saved offsets and the end of uncommitted partitions", preview], [replay, transaction], {(0, 1), (1, 0)}),
@@ -844,10 +847,10 @@ def check_hints():
                 assert all(s in output for s in expected), (args, expected, output)
                 assert not any(s in output for s in forbidden), (args, forbidden, output)
                 assert set(broker.fetches) == fetches, (args, broker.fetches)
-                assert bool(broker.commits) == (kind in ("fresh", "mixed")), (args, broker.commits)
+                assert bool(broker.commits) == (kind in ("fresh", "mixed", "reset")), (args, broker.commits)
             finally:
                 broker.shutdown()
-    print("PASS empty group read hints: saved, fresh, mixed, empty, unstable, hidden, and quiet", flush=True)
+    print("PASS empty group read hints: saved, reset, fresh, mixed, empty, unstable, hidden, and quiet", flush=True)
 
 
 if not sys.argv[2:] or sys.argv[2:] == ["hints"]:

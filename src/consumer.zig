@@ -44,6 +44,7 @@ pub const Options = struct {
 pub const Diagnostics = struct {
     assignment_seen: bool = false,
     saved: bool = false,
+    saved_offsets_reset: bool = false,
     fresh: bool = false,
     pending: bool = false,
     unstable_commit: bool = false,
@@ -54,10 +55,12 @@ pub const Diagnostics = struct {
         for (cursors) |cursor| {
             if (cursor.awaiting_position) {
                 result.pending = true;
-            } else if (cursor.resumed) {
-                result.saved = true;
             } else {
-                result.fresh = true;
+                switch (cursor.position_source) {
+                    .saved => result.saved = true,
+                    .saved_reset => result.saved_offsets_reset = true,
+                    .fresh => result.fresh = true,
+                }
             }
             result.unstable_commit = result.unstable_commit or cursor.unstable_commit;
             result.hidden_records = result.hidden_records or cursor.hidden_records;
@@ -71,6 +74,7 @@ pub const Diagnostics = struct {
             " (some group offsets are unstable)"
         else
             " (resolving group offsets)";
+        if (d.saved_offsets_reset) return " (out-of-range saved offsets were reset)";
         if (d.saved and d.fresh) return if (start == .earliest)
             " (saved offsets and the beginning of uncommitted partitions)"
         else
@@ -106,7 +110,7 @@ pub const Cursor = struct {
     awaiting_position: bool = false,
     offsets_fetched: bool = false,
     position_attempted: bool = false,
-    resumed: bool = false,
+    position_source: enum { fresh, saved, saved_reset } = .fresh,
     unstable_commit: bool = false,
     hidden_records: bool = false,
     initial_fetch_pending: bool = false,
@@ -141,7 +145,7 @@ const ListPart = struct {
 
 test "group guidance uses current assignment and original offset sources" {
     var cursors = [_]Cursor{
-        .{ .pidx = 0, .leader = 1, .offset = 7, .resumed = true },
+        .{ .pidx = 0, .leader = 1, .offset = 7, .position_source = .saved },
         .{ .pidx = 1, .leader = 1, .offset = 3, .committed = 3 },
         .{ .pidx = 2, .leader = 1, .offset = -1, .awaiting_position = true, .unstable_commit = true },
     };
@@ -1011,7 +1015,7 @@ const GroupSession = struct {
                         break;
                     }
                     cursor.unstable_commit = false;
-                    cursor.resumed = offset.offset >= 0;
+                    cursor.position_source = if (offset.offset >= 0) .saved else .fresh;
                     cursor.offset = offset.offset;
                     cursor.committed = offset.offset;
                     cursor.position_epoch = if (offset.offset >= 0) offset.leader_epoch else -1;
@@ -2632,6 +2636,8 @@ fn onRecord(ctx: *RecordSink, offset: i64, timestamp_ms: i64, rec: protocol.Reco
 fn resetOffset(c: *client.Client, alloc: std.mem.Allocator, opts: Options, cursor: *Cursor, start: Options.Start) !void {
     const part = [_]ListPart{.{ .pidx = cursor.pidx, .cursor = cursor }};
     try listOffsetsLeader(c, alloc, opts.topic, &part, start, opts.isolation);
+    if (cursor.position_source == .saved) cursor.position_source = .saved_reset;
+    cursor.hidden_records = false;
     c.vlog("partition {d}: offset out of range; reset to {d}", .{ cursor.pidx, cursor.offset });
 }
 
