@@ -109,7 +109,12 @@ printf '%s\n' '{"id":1,"value":"sale","price":100}' | kite produce --format valu
 printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --json events
 kite consume -B -n 100 --idle 3s events
 kite consume -B --json events | jq -c .value
-kite consume -B --json src | kite produce --json dst
+
+# Copy existing records and stop after 5s without a record:
+kite consume -B --idle 5s --json src | kite produce --json dst
+# Forward only new records continuously:
+kite consume --follow --json src | kite produce --json dst
+
 kite consume -B -n 2 --idle 3s --json orders | wing read | jq -c .value
 kite produce --csv --key user_id events < users.csv
 tail -f app.log | kite produce logs

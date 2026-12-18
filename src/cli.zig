@@ -375,7 +375,12 @@ pub const produce_help =
     "  printf '%s\\n' '{\"id\":1,\"value\":\"sale\"}' | kite produce --format value events\n" ++
     "  printf '%s\\n' '{\"key\":\"1\",\"value\":\"sale\",\"headers\":{\"src\":\"app\"}}' |\n" ++
     "    kite produce --json events\n" ++
-    "  kite consume --json src | kite produce --json dst\n" ++
+    "\n" ++
+    "  Copy existing records and stop after 5s without a record:\n" ++
+    "  kite consume -B --idle 5s --json src | kite produce --json dst\n" ++
+    "\n" ++
+    "  Forward only new records continuously:\n" ++
+    "  kite consume --follow --json src | kite produce --json dst\n" ++
     "\n" ++
     config_help;
 
