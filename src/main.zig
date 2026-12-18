@@ -1522,6 +1522,12 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
             quoted.append(alloc, '\'') catch oom();
         }
         const bootstrap = std.mem.join(alloc, ", ", cfg.bootstrap_servers) catch oom();
+        const bootstrap_origin = switch (source.origins.get(.bootstrap_servers)) {
+            .flag => "; -b override",
+            .env => if (source.target != null) "; brokers from BOOTSTRAP_SERVERS" else "",
+            .file => if (source.target != null) "; brokers from shared file" else "",
+            .target, .default => "",
+        };
         const ok = confirm(
             init.io,
             tty,
@@ -1531,7 +1537,7 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
                 if (source.target != null) "@" else "",
                 if (source.target) |target| terminalText(alloc, target) else "brokers",
                 terminalText(alloc, bootstrap),
-                if (source.flags) "; -b override" else "",
+                bootstrap_origin,
                 if (topic.topics.len == 1) "its" else "their",
             },
         );

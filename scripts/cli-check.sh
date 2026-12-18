@@ -399,6 +399,7 @@ cat >"$TMP/work/kite.yaml" <<'EOF'
 default: dev
 defaults:
   linger.ms: 20
+  bootstrap.servers: shared:1
 clusters:
   dev:
     bootstrap.servers: dev:2
@@ -430,8 +431,8 @@ from pathlib import Path
 binary = sys.argv[1]
 current = Path(os.environ["XDG_CONFIG_HOME"]) / "kite/current"
 
-def delete_case(name, args, expected, *, target="", diagnostic=None, prompt=True):
-    env = dict(os.environ, KITE_TARGET=target, SECURITY_PROTOCOL="PLAINTEXT")
+def delete_case(name, args, expected, *, target="", bootstrap="", diagnostic=None, prompt=True):
+    env = dict(os.environ, KITE_TARGET=target, BOOTSTRAP_SERVERS=bootstrap, SECURITY_PROTOCOL="PLAINTEXT")
     pid, fd = pty.fork()
     if pid == 0:
         stdin = os.open(os.devnull, os.O_RDONLY)
@@ -481,6 +482,13 @@ delete_case("delete-bootstrap-override", ["@prod", "-b", "override:4,backup:5", 
             diagnostic="kite: config from flags > @prod (./kite.yaml) > environment > ./kite.yaml (shared)")
 delete_case("delete-unknown", ["@unknown", "orders"],
             "no cluster 'unknown' in ./kite.yaml (available: dev, prod)", prompt=False)
+with Path("kite.yaml").open("a") as config:
+    config.write("  sandbox:\n    fetch.max.wait.ms: 50\n")
+delete_case("delete-brokers-from-env", ["@sandbox", "orders"],
+            "Delete 'orders' on @sandbox (live:19093; brokers from BOOTSTRAP_SERVERS) and all its records? [y/N]",
+            bootstrap="live:19093")
+delete_case("delete-brokers-from-shared-file", ["@sandbox", "orders"],
+            "Delete 'orders' on @sandbox (shared:1; brokers from shared file) and all its records? [y/N]")
 with Path("kite.yaml").open("ab") as config:
     config.write(b"  unsafe:\n    bootstrap.servers: host\r\x1b[2J:6\n")
 delete_case("delete-escapes-terminal-controls", ["@unsafe", "orders\x7f"],
