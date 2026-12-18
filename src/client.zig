@@ -2217,11 +2217,11 @@ pub const Client = struct {
         return unsettled or c.txn_produce_unsettled_until != null;
     }
 
-    /// A sent ProduceRequest awaiting its response. Batches stay alive in the
-    /// encoders so retriable partitions can be resent verbatim.
+    /// A ProduceRequest for exactly one partition. The encoder keeps the batch
+    /// alive so it can be resent verbatim.
     const Outstanding = struct {
         ckey: u64,
-        corr: i32, // <0 = the send never completed; all parts retriable
+        corr: i32, // <0 on a queued entry means the batch needs a retry
         pidx: []i32,
         batches: [][]const u8,
         /// Records not yet counted as acknowledged, per batch.
@@ -2510,6 +2510,7 @@ pub const Client = struct {
         const idle = stop == .complete_response;
         while (done < c.outstanding.items.len and (retry.items.len > 0 or c.drainStopActive(stop, done))) {
             const o = &c.outstanding.items[done];
+            std.debug.assert(o.pidx.len == 1 and o.batches.len == 1 and o.counts.len == 1);
             var defer_retry = false;
             defer if (!defer_retry) {
                 done += 1;
