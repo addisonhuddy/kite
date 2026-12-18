@@ -606,11 +606,12 @@ grep -q '"partitions":5,' <<<"$line" || fail "topic: partitions not 5 after upda
 
 diagnostic_config="$TMP/diagnostic config's.yaml"
 diagnostic_config_arg="'$TMP/diagnostic config'\\''s.yaml'"
+diagnostic_bin_dir="$PWD/zig-out/bin"
 printf 'default: e2e\nclusters:\n  e2e:\n    bootstrap.servers: %s\n  e2e-env:\n    bootstrap.servers: %s\n  e2e-other:\n    bootstrap.servers: 127.0.0.1:1\n' "$BOOTSTRAP_SERVERS" "$BOOTSTRAP_SERVERS" >"$diagnostic_config"
 expect_missing_error() {
     local expected=$1 rc=0
     shift
-    KITE_COLOR=never zig-out/bin/kite "$@" >"$TMP/missing.out" 2>"$TMP/missing.err" || rc=$?
+    KITE_COLOR=never "$diagnostic_bin_dir/kite" "$@" >"$TMP/missing.out" 2>"$TMP/missing.err" || rc=$?
     if [ "$rc" -ne 1 ] || [ -s "$TMP/missing.out" ] || ! cmp -s "$TMP/missing.err" <(printf '%s\n' "$expected"); then
         cat "$TMP/missing.out" "$TMP/missing.err"
         fail "missing resource: $* exited $rc; expected exit 1, empty stdout and stderr line: $expected"
@@ -619,10 +620,14 @@ expect_missing_error() {
 replay_list_hint() {
     local hint
     hint=$(sed -n 's/^.*; try: //p' "$TMP/missing.err")
-    env -u KITE_TARGET PATH="$PWD/zig-out/bin:$PATH" KITE_COLOR=never bash -c "$hint --verbose" \
+    env -u KITE_TARGET -u KAFKA_PROPERTIES -u BOOTSTRAP_SERVERS \
+        PATH="$diagnostic_bin_dir:$PATH" KITE_COLOR=never bash -c "$hint --verbose" \
         >"$TMP/replay.out" 2>"$TMP/replay.err" \
         || { cat "$TMP/replay.err"; fail "missing resource: list hint did not replay: $hint"; }
-    grep -Fxq "kite: cluster '$1'" "$TMP/replay.err" || fail "missing resource: list hint did not use cluster '$1': $hint"
+    if [ "$#" -gt 0 ]; then
+        grep -Fxq "kite: cluster '$1'" "$TMP/replay.err" || fail "missing resource: list hint did not use cluster '$1': $hint"
+    fi
+    grep -Fxq "$TT" "$TMP/replay.out" || fail "missing resource: list hint did not reach the fixture broker: $hint"
 }
 expect_missing_error "kite: consumer group 'kite-e2e-ghost' not found on cluster 'e2e': GROUP_ID_NOT_FOUND; try: kite group list --all @e2e --config $diagnostic_config_arg" \
     group describe kite-e2e-ghost @e2e --config "$diagnostic_config"
@@ -631,6 +636,24 @@ KITE_TARGET= expect_missing_error "kite: topic 'kite-e2e-missing' does not exist
 KITE_TARGET=e2e-env expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on cluster 'e2e-env': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list @e2e-env --config $diagnostic_config_arg" \
     consume kite-e2e-missing --config "$diagnostic_config"
 replay_list_hint e2e-env
+(
+    mkdir "$TMP/env-config"
+    cd "$TMP/env-config"
+    printf 'clusters:\n  e2e-env:\n    bootstrap.servers: 127.0.0.1:1\n' >kite.yaml
+    KAFKA_PROPERTIES="$diagnostic_config" KITE_TARGET=e2e-env BOOTSTRAP_SERVERS=127.0.0.1:1 \
+        expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on cluster 'e2e-env': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list @e2e-env --config $diagnostic_config_arg" \
+        consume kite-e2e-missing
+    replay_list_hint e2e-env
+)
+(
+    mkdir "$TMP/env-bootstrap"
+    cd "$TMP/env-bootstrap"
+    printf 'bootstrap.servers=127.0.0.1:1\n' >kite.properties
+    KAFKA_PROPERTIES= KITE_TARGET= BOOTSTRAP_SERVERS="$BOOTSTRAP_SERVERS" \
+        expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on bootstrap '$BOOTSTRAP_SERVERS': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list --bootstrap $BOOTSTRAP_SERVERS" \
+        consume kite-e2e-missing
+    replay_list_hint
+)
 expect_missing_error "kite: partition 9 not found in topic '$TT' on cluster 'e2e'; valid partitions: 0..4" \
     consume --partition 9 "$TT" @e2e --config "$diagnostic_config"
 expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on bootstrap '$BOOTSTRAP_SERVERS': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list --bootstrap $BOOTSTRAP_SERVERS" \

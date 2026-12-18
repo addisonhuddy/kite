@@ -218,7 +218,7 @@ pub fn main(init: std.process.Init) !void {
         fatal("--txn requires enable.idempotence=true", .{});
     var cli = client.Client.init(std.heap.page_allocator, io, init.environ_map, &cfg);
     cli.operation = .produce;
-    const error_target: ErrorTarget = .{ .name = source.target, .common = produce.common };
+    const error_target = ErrorTarget.init(&source, produce.common, init.environ_map);
     connectAndResolve(&cli, alloc, topic, "write", error_target, if (produce.require_existing) .require_existing else .create);
     if (produce.txn) |txn_id| {
         installSignalHandlers();
@@ -796,10 +796,21 @@ fn unknownTargetFatal(alloc: std.mem.Allocator, source: *config.Source) noreturn
 
 const ErrorTarget = struct {
     name: ?[]const u8,
-    common: cli_args.Common,
+    config_path: ?[]const u8,
+    bootstrap: ?[]const u8,
+    quiet: bool,
+
+    fn init(source: *const config.Source, common: cli_args.Common, env: *const std.process.Environ.Map) ErrorTarget {
+        return .{
+            .name = source.target,
+            .config_path = source.requested,
+            .bootstrap = if (source.origins.get(.bootstrap_servers) == .env) env.get("BOOTSTRAP_SERVERS") else common.bootstrap,
+            .quiet = common.quiet,
+        };
+    }
 
     fn context(target: ErrorTarget, alloc: std.mem.Allocator) []const u8 {
-        if (target.common.bootstrap) |bootstrap| {
+        if (target.bootstrap) |bootstrap| {
             const address = groupText(alloc, bootstrap);
             if (target.name) |name| return std.fmt.allocPrint(alloc, " on bootstrap '{s}' (overriding cluster '{s}')", .{
                 address, groupText(alloc, name),
@@ -811,7 +822,7 @@ const ErrorTarget = struct {
     }
 
     fn listHint(target: ErrorTarget, alloc: std.mem.Allocator, resource: enum { group, topic }) []const u8 {
-        for ([_]?[]const u8{ target.name, target.common.config_path, target.common.bootstrap }) |value|
+        for ([_]?[]const u8{ target.name, target.config_path, target.bootstrap }) |value|
             if (value) |arg| if (!isSafeHintArg(arg)) return "";
 
         var command: std.Io.Writer.Allocating = .init(alloc);
@@ -824,11 +835,11 @@ const ErrorTarget = struct {
             w.writeByte(' ') catch oom();
             writeShellArg(w, std.fmt.allocPrint(alloc, "@{s}", .{name}) catch oom());
         }
-        if (target.common.config_path) |path| {
+        if (target.config_path) |path| {
             w.writeAll(" --config ") catch oom();
             writeShellArg(w, path);
         }
-        if (target.common.bootstrap) |bootstrap| {
+        if (target.bootstrap) |bootstrap| {
             w.writeAll(" --bootstrap ") catch oom();
             writeShellArg(w, bootstrap);
         }
@@ -936,8 +947,8 @@ fn createAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []cons
         ),
         else => fatalErr(cli, "could not create topic"),
     };
-    if (!target.common.quiet) done("created topic '{s}'", .{topic});
-    waitForTopic(cli, topic, access, target.common.quiet);
+    if (!target.quiet) done("created topic '{s}'", .{topic});
+    waitForTopic(cli, topic, access, target.quiet);
 }
 
 /// Poll metadata until the brokers agree on the topic's partition->leader
@@ -1021,7 +1032,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         alloc;
     var cli = client.Client.init(client_alloc, init.io, init.environ_map, &cfg);
     cli.operation = .consume;
-    const target: ErrorTarget = .{ .name = dummy_source.target, .common = consume.common };
+    const target = ErrorTarget.init(&dummy_source, consume.common, init.environ_map);
     connectAndResolve(&cli, alloc, topic_name, "read", target, .fail);
 
     const stdout_tty = std.Io.File.stdout().isTty(init.io) catch false;
@@ -1341,7 +1352,7 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
         .ok => |v| v,
     };
     var cfg = loadConfig(init, alloc, opts.common, &dummy_source);
-    const target: ErrorTarget = .{ .name = dummy_source.target, .common = opts.common };
+    const target = ErrorTarget.init(&dummy_source, opts.common, init.environ_map);
     var c = client.Client.init(alloc, init.io, init.environ_map, &cfg);
     c.operation = if (opts.action == .list) .list_groups else .describe_group;
     c.bootstrap() catch fatalErr(&c, "could not reach any bootstrap server");
@@ -1634,7 +1645,7 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
     }
 
     var cfg = loadConfig(init, alloc, topic.common, &dummy_source);
-    const target: ErrorTarget = .{ .name = dummy_source.target, .common = topic.common };
+    const target = ErrorTarget.init(&dummy_source, topic.common, init.environ_map);
     var cli = client.Client.init(alloc, init.io, init.environ_map, &cfg);
     cli.operation = switch (topic.action) {
         .list => .metadata,
