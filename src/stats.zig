@@ -186,7 +186,16 @@ pub const Stats = struct {
             else
                 try std.fmt.bufPrint(&detail_buf, "  {s} msg/s  {s}/s{s}  {d:.1}s", .{ msg_rate, byte_rate, offset, secs });
             const width = cols -| 1;
-            const shown_activity = activity[0..@min(activity.len, width)];
+            var compact_buf: [41]u8 = undefined;
+            const shown_activity = fit: {
+                if (activity.len <= width) break :fit activity;
+                if (limits.max_records) |max| {
+                    const compact = try std.fmt.bufPrint(&compact_buf, "{d}/{d}", .{ s.records, max });
+                    if (compact.len <= width) break :fit compact;
+                }
+                const fallback = if (s.records == 0) "waiting" else "reading";
+                break :fit if (fallback.len <= width) fallback else "";
+            };
             var space = width - shown_activity.len;
             const shown_mode = if (mode.len + 2 <= space) mode else "";
             if (shown_mode.len != 0) space -= shown_mode.len + 2;
@@ -381,6 +390,21 @@ test "consume progress fits the terminal without wrapping" {
 
     const narrow = try st.progressLine(&buf, st.started, 8);
     try std.testing.expectEqualStrings("\r\x1b[K2 msgs", narrow);
+}
+
+test "consume progress never truncates a record count" {
+    var st = Stats.init(std.testing.io, "events", false);
+    defer st.deinit();
+    st.consume_limits = .{ .max_records = 123456789, .idle_ms = null, .follow = false, .default_idle = false };
+    var buf: [384]u8 = undefined;
+    const waiting = try st.progressLine(&buf, st.started, 18);
+    try std.testing.expect(std.mem.endsWith(u8, waiting, "0/123456789"));
+    try std.testing.expectEqualStrings("\r\x1b[Kwaiting", try st.progressLine(&buf, st.started, 9));
+
+    st.add(12, 48);
+    const reading = try st.progressLine(&buf, st.started, 18);
+    try std.testing.expect(std.mem.endsWith(u8, reading, "12/123456789"));
+    try std.testing.expectEqualStrings("\r\x1b[Kreading", try st.progressLine(&buf, st.started, 9));
 }
 
 test "verbose consume limits show the cap and effective idle timeout" {
