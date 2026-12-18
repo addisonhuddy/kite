@@ -1269,13 +1269,16 @@ pub const Client = struct {
     }
 
     /// Map a per-topic admin response code: none = ok, the named cases are
-    /// the typed errors callers switch on, everything else is AdminFailed
-    /// with err_ctx "{api} '{topic}': {CODE} ({msg})".
+    /// the typed errors callers switch on (TopicNotFound records the code),
+    /// everything else is AdminFailed with err_ctx "{api} '{topic}': {CODE} ({msg})".
     fn adminResult(c: *Client, api: []const u8, topic: []const u8, code: protocol.ErrorCode, msg: ?[]const u8) !void {
         switch (code) {
             .none => {},
             .topic_already_exists => return error.TopicAlreadyExists,
-            .unknown_topic_or_partition, .unknown_topic_id => return error.TopicNotFound,
+            .unknown_topic_or_partition, .unknown_topic_id => {
+                c.setErr("{s}", .{code.name()});
+                return error.TopicNotFound;
+            },
             .topic_authorization_failed, .cluster_authorization_failed => return error.TopicAuthorizationFailed,
             else => {
                 if (msg) |m| {

@@ -524,6 +524,27 @@ while (( (remaining = deadline - SECONDS) > 0 )); do
 done
 grep -q '"partitions":5,' <<<"$line" || fail "topic: partitions not 5 after update: [$line]"
 
+diagnostic_config="$TMP/diagnostic config.yaml"
+printf 'default: e2e\nclusters:\n  e2e:\n    bootstrap.servers: %s\n' "$BOOTSTRAP_SERVERS" >"$diagnostic_config"
+expect_missing_error() {
+    local expected=$1 rc=0
+    shift
+    KITE_COLOR=never zig-out/bin/kite "$@" >"$TMP/missing.out" 2>"$TMP/missing.err" || rc=$?
+    if [ "$rc" -ne 1 ] || [ -s "$TMP/missing.out" ] || ! grep -Fxq "$expected" "$TMP/missing.err"; then
+        cat "$TMP/missing.out" "$TMP/missing.err"
+        fail "missing resource: $* exited $rc; expected exit 1, empty stdout and stderr line: $expected"
+    fi
+}
+expect_missing_error "kite: consumer group 'kite-e2e-ghost' not found on cluster 'e2e': GROUP_ID_NOT_FOUND; try: kite group list @e2e --config '$diagnostic_config'" \
+    group describe kite-e2e-ghost @e2e --config "$diagnostic_config"
+expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on cluster 'e2e': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list --config '$diagnostic_config'" \
+    consume kite-e2e-missing --config "$diagnostic_config"
+expect_missing_error "kite: partition 9 not found in topic '$TT' on cluster 'e2e'; valid partitions: 0..4" \
+    consume --partition 9 "$TT" @e2e --config "$diagnostic_config"
+expect_missing_error "kite: topic 'kite-e2e-missing' does not exist: UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list --bootstrap $BOOTSTRAP_SERVERS" \
+    topic update --partitions 2 kite-e2e-missing --bootstrap "$BOOTSTRAP_SERVERS"
+echo "PASS missing resource diagnostics"
+
 zig-out/bin/kite topic update -p 5 --set retention.ms=7200000 "$TT" 2>/dev/null \
     || fail "topic: update --set failed"
 docker exec "$NAME" /opt/kafka/bin/kafka-configs.sh \
@@ -558,6 +579,8 @@ rc=$?
 set -e
 [ "$rc" -eq 1 ] && grep -q "topic '$TT' does not exist" <<<"$err" \
     || fail "topic: second delete exited $rc, want 1 'does not exist' ($err)"
+grep -Eq 'UNKNOWN_TOPIC_(OR_PARTITION|ID); try: kite topic list' <<<"$err" \
+    || fail "topic: missing Kafka code or list hint after second delete ($err)"
 zig-out/bin/kite topic delete -y --if-exists "$TT" 2>/dev/null \
     || fail "topic: delete --if-exists did not exit 0"
 
