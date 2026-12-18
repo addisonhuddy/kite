@@ -312,10 +312,31 @@ echo "PASS init-eof"
 rm -f "$TMP/work/init.yaml" "$TMP/work/seed.yaml" "$TMP/work/f.yaml"
 
 # @NAME: named clusters in kite.yaml.
-run_case at-target-no-file 1 empty "run 'kite cluster init' to create a kite.yaml" produce @x demo
+run_case at-target-no-file 1 empty "run 'kite cluster init @x' to create a kite.yaml" produce @x demo
 run_case at-target-empty 1 empty "'@' must be followed by a cluster name" produce @ demo
 run_case at-target-conflict 1 empty "kite: @prod cannot be combined with @dev" produce @prod @dev demo
-run_case at-target-repeat 1 empty "a named cluster requires a config file" produce @x @x demo
+run_case at-target-repeat 1 empty "cluster 'x' requires a config file" produce @x @x demo
+KITE_TARGET=prod run_case env-target-no-file 1 empty "run 'kite cluster init @prod' to create a kite.yaml" produce demo
+for mode in env selector; do
+    target=prod
+    selector=()
+    if [ "$mode" = selector ]; then
+        target=dev
+        selector=("@$target")
+    fi
+    printf '\n\n\n' | (
+        cd "$TMP/work"
+        HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg-$mode" KITE_TARGET=prod "$BIN" cluster init "${selector[@]}"
+    ) >"$TMP/init-$mode.out" 2>"$TMP/init-$mode.err" || {
+        echo "FAIL init-$mode"; cat "$TMP/init-$mode.err"; exit 1;
+    }
+    grep -Fq "Cluster name ($target):" "$TMP/init-$mode.err" &&
+        grep -qx "  $target:" "$TMP/xdg-$mode/kite/kite.yaml" &&
+        [ "$(cat "$TMP/xdg-$mode/kite/current")" = "$target" ] || {
+        echo "FAIL init-$mode: default cluster name"; cat "$TMP/init-$mode.err"; exit 1;
+    }
+    echo "PASS init-$mode default cluster"
+done
 cat >"$TMP/work/kite.yaml" <<'EOF'
 defaults:
   linger.ms: 20

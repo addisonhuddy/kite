@@ -301,11 +301,12 @@ const config_help =
 pub const overview_help =
     "kite - Ultra-lightweight Kafka CLI: produce, consume, and manage topics\n" ++
     "\n" ++
-    "Quickstart (replace localhost:9092 with your broker; use a fresh topic):\n" ++
+    "Quickstart (replace localhost:9092 with your broker):\n" ++
     "  export BOOTSTRAP_SERVERS=localhost:9092\n" ++
-    "  kite topic create --if-not-exists kite-quickstart\n" ++
-    "  printf 'hello\\n' | kite produce kite-quickstart\n" ++
-    "  kite consume -B -n 1 --idle 3s kite-quickstart\n" ++
+    "  topic=$(mktemp -u kite-quickstart-XXXXXXXX) &&\n" ++
+    "    kite topic create \"$topic\" &&\n" ++
+    "    printf 'hello\\n' | kite produce \"$topic\" &&\n" ++
+    "    kite consume -B -n 1 --idle 3s \"$topic\"\n" ++
     "\n" ++
     "Usage:\n" ++
     "  kite produce [OPTIONS] [@CLUSTER] TOPIC   Write stdin records to TOPIC.\n" ++
@@ -489,7 +490,7 @@ pub const topic_help =
     config_help;
 
 pub const cluster_usage =
-    "Usage: kite cluster [list|set NAME|init] [OPTIONS]\n" ++
+    "Usage: kite cluster [list|set NAME|init [@NAME]] [OPTIONS]\n" ++
     "Try 'kite cluster --help' for details.\n";
 
 pub const cluster_help =
@@ -499,7 +500,7 @@ pub const cluster_help =
     "  kite cluster                  Interactive picker (terminals only).\n" ++
     "  kite cluster list             Print the clusters in kite.yaml.\n" ++
     "  kite cluster set NAME         Make NAME the current cluster.\n" ++
-    "  kite cluster init             Add a cluster by answering questions.\n" ++
+    "  kite cluster init [@NAME]     Add a cluster by answering questions.\n" ++
     "\n" ++
     "Options:\n" ++
     "  --config FILE         Read this config file instead of searching.\n" ++
@@ -524,6 +525,7 @@ pub const cluster_help =
     "existing name may be overwritten after confirmation) and makes it\n" ++
     "the current cluster. Other protocols, SCRAM, and CA bundle paths\n" ++
     "are set by editing kite.yaml.\n" ++
+    "The name prompt defaults to @NAME, then $KITE_TARGET, if supplied.\n" ++
     "\n" ++
     "The current cluster is stored in $XDG_CONFIG_HOME/kite/current\n" ++
     "(default ~/.config/kite/current) and is used when neither @NAME nor\n" ++
@@ -817,7 +819,7 @@ pub fn parseCluster(alloc: std.mem.Allocator, args: []const []const u8) Result(C
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) return .help;
-        if (arg.len > 0 and arg[0] == '@')
+        if (arg.len > 0 and arg[0] == '@' and parsed.action != .init)
             return .{ .err = "use 'kite cluster set NAME' to switch clusters" };
         if (parseCommon(alloc, &parsed.common, args, &i)) |step| {
             switch (step) {

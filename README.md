@@ -46,19 +46,21 @@ source builds, updates, and shell completions.
 
 ## Quickstart
 
-Use a reachable Kafka 4.0+ broker and a fresh topic you can create, read, and
-write. If you don't have a broker, [run a local one with Docker](https://github.com/addisonhuddy/kite/wiki/Local-Kafka-and-Troubleshooting#run-a-local-broker).
+Use a reachable Kafka 4.0+ broker where you can create, read, and write topics.
+If you don't have a broker, [run a local one with Docker](https://github.com/addisonhuddy/kite/wiki/Local-Kafka-and-Troubleshooting#run-a-local-broker).
 Replace `localhost:9092` with your broker's address if needed.
 
 ```sh
 export BOOTSTRAP_SERVERS=localhost:9092
-kite topic create --if-not-exists kite-quickstart
-printf 'hello\n' | kite produce kite-quickstart
-kite consume -B -n 1 --idle 3s kite-quickstart
+topic=$(mktemp -u kite-quickstart-XXXXXXXX) &&
+  kite topic create "$topic" &&
+  printf 'hello\n' | kite produce "$topic" &&
+  kite consume -B -n 1 --idle 3s "$topic"
 ```
 
-The last command prints `hello` to stdout. Diagnostics and summaries go to
-stderr. `-B` reads existing records; `-n 1` caps the record count and
+Each run creates a fresh topic. The last command prints `hello` to stdout.
+Diagnostics and summaries go to stderr. `-B` reads existing records;
+`-n 1` caps the record count and
 `--idle 3s` stops the read if no record arrives.
 
 ![Demo: create a topic, produce, consume, list, and delete](examples/demo.gif)

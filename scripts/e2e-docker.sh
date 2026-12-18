@@ -79,6 +79,22 @@ docker exec "$NAME" /opt/kafka/bin/kafka-topics.sh \
 export BOOTSTRAP_SERVERS=127.0.0.1:9092
 [ -x zig-out/bin/kite ] || zig build
 
+zig-out/bin/kite topic create kite-quickstart
+printf 'older record\n' | zig-out/bin/kite produce kite-quickstart
+mkdir "$TMP/quickstart"
+install -m 755 zig-out/bin/kite "$TMP/quickstart/kite"
+quickstart=$(zig-out/bin/kite --help | awk '
+    /^Quickstart/ { show=1; next }
+    show && /^$/ { exit }
+    show { sub(/^  /, ""); print }
+')
+for run in 1 2; do
+    (cd "$TMP/quickstart" && env -i HOME="$PWD" PATH="$PWD:$PATH" bash -ec "$quickstart") \
+        >"$TMP/quickstart.out" || fail "quickstart run $run"
+    cmp "$TMP/quickstart.out" <(printf 'hello\n') || fail "quickstart run $run did not print hello"
+done
+echo "PASS standalone quickstart prints hello on both runs"
+
 SASL_TOPIC="kite-sasl-$(date +%s)-$RANDOM"
 printf 'before\n' | zig-out/bin/kite produce "$SASL_TOPIC"
 (

@@ -761,10 +761,12 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
         error.InvalidSaslMechanism => fatal("invalid sasl.mechanism (want PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512)", .{}),
         error.MissingSaslMechanism => fatal("security.protocol=SASL_* requires sasl.mechanism", .{}),
         error.MissingSaslCredentials => fatal("sasl.mechanism set but sasl.username/sasl.password missing", .{}),
-        error.TargetWithoutFile => fatal(
-            "a named cluster requires a config file (searched {s}); run 'kite cluster init' to create a kite.yaml",
-            .{search_path_hint},
-        ),
+        error.TargetWithoutFile => {
+            const target = source.target.?;
+            if (!config.validTargetName(target))
+                fatal("'{s}' is not a valid cluster name (letters, digits, '-' and '_' only)", .{target});
+            fatal("cluster '{s}' requires a config file (searched {s}); run 'kite cluster init @{s}' to create a kite.yaml", .{ target, search_path_hint, target });
+        },
         error.ConfigSyntax => fatal("{s}:{d}: {s}", .{ source.file.?, source.diag.line, source.diag.msg }),
         error.UnknownTarget => unknownTargetFatal(alloc, source),
         error.OutOfMemory => fatal("out of memory", .{}),
@@ -1688,6 +1690,11 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
     const io = init.io;
     const env = init.environ_map;
     term.color.enabled = term.detect(io, std.Io.File.stderr(), env);
+    const requested_name = config.requestedTarget(env, common.target);
+    if (requested_name) |name| {
+        if (!config.validTargetName(name))
+            fatal("'{s}' is not a valid cluster name (letters, digits, '-' and '_' only)", .{name});
+    }
 
     const path = (config.findConfigFile(io, alloc, env, .{ .config_path = common.config_path }) catch
         oom()) orelse
@@ -1722,10 +1729,12 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
     const name = name_blk: {
         var n: usize = 2;
         var default_buf: [64]u8 = undefined;
-        var default: []const u8 = "local";
-        while (hasName(known.items, default)) {
-            default = std.fmt.bufPrint(&default_buf, "local-{d}", .{n}) catch unreachable;
-            n += 1;
+        var default = requested_name orelse "local";
+        if (requested_name == null) {
+            while (hasName(known.items, default)) {
+                default = std.fmt.bufPrint(&default_buf, "local-{d}", .{n}) catch unreachable;
+                n += 1;
+            }
         }
         while (true) {
             const answer = ask(r, alloc, "Cluster name ({s}): ", .{default}) orelse fatal("aborted", .{});
@@ -1785,7 +1794,7 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
 
     // Defensive: the file we just wrote must parse and list cleanly.
     var src2: config.Source = .{};
-    _ = config.listTargets(io, alloc, env, .{ .config_path = path }, &src2) catch |err| switch (err) {
+    _ = config.listTargets(io, alloc, env, .{ .config_path = path, .target = name }, &src2) catch |err| switch (err) {
         error.ConfigSyntax => fatal("{s}:{d}: {s}", .{ path, src2.diag.line, src2.diag.msg }),
         error.OutOfMemory => oom(),
         else => fatal("wrote {s} but it did not re-parse cleanly ({s})", .{ path, @errorName(err) }),

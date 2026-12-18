@@ -464,13 +464,18 @@ fn sortedClusterNames(alloc: std.mem.Allocator, doc: Doc) error{OutOfMemory}![][
     return names.items;
 }
 
-/// The cluster name chosen by @NAME, then $KITE_TARGET, then the stored
-/// current cluster, then the file's `default:`.
-fn selectTarget(env: *std.process.Environ.Map, doc: ?Doc, overrides: Overrides) ?[]const u8 {
-    if (overrides.target) |t| return t;
+pub fn requestedTarget(env: *std.process.Environ.Map, target: ?[]const u8) ?[]const u8 {
+    if (target) |t| return t;
     if (env.get("KITE_TARGET")) |t| {
         if (t.len > 0) return t;
     }
+    return null;
+}
+
+/// The cluster name chosen by @NAME, then $KITE_TARGET, then the stored
+/// current cluster, then the file's `default:`.
+fn selectTarget(env: *std.process.Environ.Map, doc: ?Doc, overrides: Overrides) ?[]const u8 {
+    if (requestedTarget(env, overrides.target)) |t| return t;
     if (overrides.current) |t| return t;
     if (doc) |d| return d.default_target;
     return null;
@@ -544,8 +549,8 @@ pub fn applyProps(
     if (doc) |d| source.targets = try sortedClusterNames(alloc, d);
 
     const selected = selectTarget(env, doc, overrides);
-    if (selected != null and doc == null) return error.TargetWithoutFile;
     source.target = selected;
+    if (selected != null and doc == null) return error.TargetWithoutFile;
     const target = if (selected) |name| doc.?.clusters.get(name) orelse return error.UnknownTarget else null;
 
     if (doc) |*d| {
