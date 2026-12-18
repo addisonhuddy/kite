@@ -1,8 +1,18 @@
 # bash completion for kite — source this file or drop it in
 # /etc/bash_completion.d/ (or ~/.local/share/bash-completion/completions/).
 
+_kite_cluster_names() {
+    case "$1" in
+        *.[yY][aA][mM][lL] | *.[yY][mM][lL])
+            if [ -f "$1" ]; then
+                awk -v prefix="$2" '/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,prefix);sub(/:.*/,"");print}' <"$1" | sort -u
+            fi
+            ;;
+    esac
+}
+
 _kite() {
-    local cur prev cmd w sub i formats rest file value_prefix=""
+    local cur prev cmd w sub i formats rest file value_prefix="" config_path=kite.yaml
     local -a words=()
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
@@ -30,18 +40,18 @@ _kite() {
         esac
         break
     done
-    case "$cmd" in
-        cluster | group | topic)
-            for ((i++; i<${#words[@]}; i++)); do
-                w=${words[i]}
-                case "$w" in
-                    --config | --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset) ((i++)); continue ;;
-                    -* | @*) continue ;;
-                esac
-                sub=$w
-                break
-            done
-            ;;
+    for ((i++; i<${#words[@]}; i++)); do
+        w=${words[i]}
+        case "$w" in
+            --config) ((i++)); config_path=${words[i]-} ;;
+            --config=*) config_path=${w#*=} ;;
+            --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset | -g | --group | -H | --key | --txn | --offset | --partition | -n | --max | -t | --idle) ((i++)) ;;
+            -* | @*) ;;
+            *) if [[ -z $sub ]]; then sub=$w; fi ;;
+        esac
+    done
+    case "$config_path" in
+        \'*\' | \"*\") config_path=${config_path:1:${#config_path}-2} ;;
     esac
 
     case "$cur" in
@@ -85,12 +95,17 @@ _kite() {
             ;;
     esac
 
-    # @NAME picks a cluster from kite.yaml.
-    if [[ -n $cmd && $cmd != cluster && $cmd != update && $cur == @* ]] && [ -f kite.yaml ]; then
-        local names
-        names=$(awk '/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,"@");sub(/:.*/,"");print}' kite.yaml | sort -u)
-        COMPREPLY=($(compgen -W "$names" -- "$cur"))
-        return
+    if [[ -n $cmd && $cmd != cluster && $cmd != update ]]; then
+        if [[ $cur == @ && $COMP_WORDBREAKS == *@* ]]; then
+            COMPREPLY=($(compgen -W "$(_kite_cluster_names "$config_path" "")" -- ""))
+            return
+        elif [[ $rest != [[:space:]]* && ${words[${#words[@]}-1]} == @ ]]; then
+            COMPREPLY=($(compgen -W "$(_kite_cluster_names "$config_path" "")" -- "$cur"))
+            return
+        elif [[ $cur == @* ]]; then
+            COMPREPLY=($(compgen -W "$(_kite_cluster_names "$config_path" @)" -- "$cur"))
+            return
+        fi
     fi
 
     local opts
@@ -106,10 +121,8 @@ _kite() {
                 "") opts="list set init $opts" ;;
                 list) opts="--format --json $opts" ;;
                 set)
-                    if [[ $cur != -* && -f kite.yaml ]]; then
-                        local names
-                        names=$(awk '/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,"");sub(/:.*/,"");print}' kite.yaml | sort -u)
-                        COMPREPLY=($(compgen -W "$names" -- "$cur"))
+                    if [[ $cur != -* ]]; then
+                        COMPREPLY=($(compgen -W "$(_kite_cluster_names "$config_path" "")" -- "$cur"))
                         return
                     fi
                     ;;

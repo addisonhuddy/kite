@@ -23,6 +23,7 @@ export PATH="$TMP/bin:$PATH"
 # A kite.yaml in the cwd, so @NAME completes cluster names.
 mkdir -p "$TMP/work"
 printf 'clusters:\n  local-a:\n    bootstrap.servers: a:1\n  local-b:\n    bootstrap.servers: b:1\n' >"$TMP/work/kite.yaml"
+printf 'clusters:\n  local-alt:\n    bootstrap.servers: alt:1\n' >"$TMP/alternate.yaml"
 cd "$TMP/work"
 
 status=0
@@ -78,6 +79,12 @@ equals_option_cases=(
     'kite topic update --config=|kite.yaml'
     'kite topic update --config=ki|kite.yaml'
     'kite topic update --config ki|kite.yaml'
+)
+target_config_cases=(
+    'kite topic list --config ../alternate.yaml @lo|@local-alt'
+    'kite topic list --config=../alternate.yaml @lo|@local-alt'
+    'kite cluster --config ../alternate.yaml set lo|local-alt'
+    'kite cluster set --config=../alternate.yaml lo|local-alt'
 )
 
 check_cases() {
@@ -169,6 +176,9 @@ if command -v bash >/dev/null; then
         'kite topic -b localhost:9092 update --part|--partitions'
         'kite topic --config=example.yaml update --part|--partitions'
         "${equals_option_cases[@]}"
+        'kite topic list --config ../alternate.yaml @lo|local-alt'
+        'kite topic list --config=../alternate.yaml @lo|local-alt'
+        "${target_config_cases[@]:2}"
     )
     out=$(
         {
@@ -267,6 +277,7 @@ EOF
         'kite topic update example -s cleanup.policy=compact --se|--set'
         'kite topic update example --unset cleanup.policy --uns|--unset'
         "${equals_option_cases[@]}"
+        "${target_config_cases[@]}"
     )
     zsh_lines=("${lines[@]}")
     for test_case in "${zsh_cases[@]}"; do
@@ -293,13 +304,17 @@ if command -v fish >/dev/null; then
         cp '"$ROOT"'/completions/kite.fish $__fish_config_dir/completions/'
     out=$(HOME=$H XDG_CONFIG_HOME= fish -c 'complete -C "kite consume --fr"; complete -C "kite consume --gr"; complete -C "kite consume --read"; complete -C "kite produce --cs"; complete -C "kite produce --tx"; complete -C "kite con"; complete -C "kite clu"' | cut -f1)
     expect fish "$out" --from-beginning --group --read-uncommitted --csv --txn consume cluster
+    fish_lines=("${lines[@]}")
+    for test_case in "${target_config_cases[@]}"; do
+        fish_lines+=("${test_case%%|*}")
+    done
     out=$(HOME=$H XDG_CONFIG_HOME= fish -c '
         for line in $argv
             complete -C "$line" | cut -f1
             echo ">>"
         end
-    ' "${lines[@]}") || fail "fish: could not run regression cases"
-    check_cases fish "$out" "${cases[@]}"
+    ' "${fish_lines[@]}") || fail "fish: could not run regression cases"
+    check_cases fish "$out" "${cases[@]}" "${target_config_cases[@]}"
 else
     echo "SKIP fish"
 fi

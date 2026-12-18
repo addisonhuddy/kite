@@ -34,6 +34,35 @@ function __kite_context
     return 0
 end
 
+function __kite_cluster_names
+    set -l file kite.yaml
+    set -l next
+    for word in (commandline -opc)[2..-1]
+        switch "$next"
+            case config
+                set file "$word"
+                set next
+                continue
+            case other
+                set next
+                continue
+        end
+        switch "$word"
+            case --config
+                set next config
+            case '--config=*'
+                set file (string replace -- '--config=' '' "$word")
+            case --format -b --bootstrap -p --partitions -r --replication-factor -s --set --unset -g --group -H --key --txn --offset --partition -n --max -t --idle
+                set next other
+        end
+    end
+    test -f "$file"; or return
+    switch (string lower -- "$file")
+        case '*.yaml' '*.yml'
+            awk -v prefix="$argv[1]" '/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,prefix);sub(/:.*/,"");print}' <"$file" | sort -u
+    end
+end
+
 # First word: the commands (plus the p/c aliases).
 complete -c kite -n "__kite_context ''" -f -a 'produce p consume c cluster topic group update'
 
@@ -42,8 +71,8 @@ complete -c kite -n "__kite_context group '' list" -s a -l all -d 'Include class
 complete -c kite -n '__kite_context group' -l format -d 'Output shape' -xa 'tsv json'
 complete -c kite -n '__kite_context group' -l json -d 'JSON output'
 
-# Cluster names from kite.yaml for @NAME positionals.
-complete -c kite -n '__kite_context "produce p consume c topic group"' -f -a '(begin; test -f kite.yaml; and awk "/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,\"@\");sub(/:.*/,\"\");print}" kite.yaml | sort -u; end)'
+# Cluster names from the selected config for @NAME positionals.
+complete -c kite -n '__kite_context "produce p consume c topic group"' -f -a '(__kite_cluster_names @)'
 
 complete -c kite -n '__kite_context "produce p consume c cluster topic group"' -s q -l quiet -d 'Suppress summary and progress lines'
 complete -c kite -n '__kite_context "produce p consume c cluster topic group"' -s v -l verbose -d 'Diagnostics on stderr'
@@ -76,8 +105,7 @@ complete -c kite -n '__kite_context "consume c"' -l read-uncommitted -d 'Include
 complete -c kite -n "__kite_context cluster ''" -f -a 'list set init'
 complete -c kite -n '__kite_context cluster list' -l format -d 'Output shape' -xa 'json'
 complete -c kite -n '__kite_context cluster list' -l json -d 'JSON output'
-# kite cluster set NAME completes cluster names from kite.yaml.
-complete -c kite -n '__kite_context cluster set' -f -a '(begin; test -f kite.yaml; and awk "/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,\"\");sub(/:.*/,\"\");print}" kite.yaml | sort -u; end)'
+complete -c kite -n '__kite_context cluster set' -f -a '(__kite_cluster_names)'
 
 # topic.
 complete -c kite -n "__kite_context topic ''" -f -a 'list create delete update'

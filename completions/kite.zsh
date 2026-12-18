@@ -4,23 +4,19 @@
 #   mkdir -p ~/.zfunc && cp completions/kite.zsh ~/.zfunc/_kite
 #   # in ~/.zshrc: fpath=(~/.zfunc $fpath); autoload -Uz compinit && compinit
 
-# Complete the cluster names under `clusters:` in ./kite.yaml.
 _kite_clusters() {
     local -a names
-    names=(${(f)"$(awk '/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,"");sub(/:.*/,"");print}' kite.yaml 2>/dev/null | sort -u)"})
-    compadd -a names
-}
-
-# Complete @NAME cluster positionals.
-_kite_at_targets() {
-    local -a names
-    names=(${(f)"$(awk '/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,"@");sub(/:.*/,"");print}' kite.yaml 2>/dev/null | sort -u)"})
+    case "$config_path" in
+        *.[yY][aA][mM][lL] | *.[yY][mM][lL]) [[ -f $config_path ]] || return 1 ;;
+        *) return 1 ;;
+    esac
+    names=(${(f)"$(awk -v prefix="$1" '/^clusters:/{f=1;next} f&&/^[^ ]/{f=0} f&&/^  [A-Za-z0-9_-]+:/{sub(/^  /,prefix);sub(/:.*/,"");print}' <"$config_path" | sort -u)"})
     compadd -a names
 }
 
 _kite_action_or_target() {
     if [[ $PREFIX == @* ]]; then
-        _kite_at_targets
+        _kite_clusters @
     else
         compadd -- "$@"
     fi
@@ -28,7 +24,7 @@ _kite_action_or_target() {
 
 _kite() {
     local -a shared broker json list_format
-    local cmd action word
+    local cmd action word config_path=kite.yaml
     local -i start i
     shared=(
         '--config=[read this properties file]:file:_files'
@@ -57,19 +53,16 @@ _kite() {
     cmd=$words[start]
     shift $((start - 1)) words
     (( CURRENT -= start - 1 ))
-    case "$cmd" in
-        cluster | group | topic)
-            for (( i = 2; i < CURRENT; i++ )); do
-                word=$words[i]
-                case "$word" in
-                    --config | --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset) (( i++ )); continue ;;
-                    -* | @*) continue ;;
-                esac
-                action=$word
-                break
-            done
-            ;;
-    esac
+    for (( i = 2; i < CURRENT; i++ )); do
+        word=$words[i]
+        case "$word" in
+            --config) (( i++ )); config_path=${(Q)words[i]} ;;
+            --config=*) config_path=${(Q)${word#*=}} ;;
+            --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset | -g | --group | -H | --key | --txn | --offset | --partition | -n | --max | -t | --idle) (( i++ )) ;;
+            -* | @*) ;;
+            *) if [[ -z $action ]]; then action=$word; fi ;;
+        esac
+    done
 
     case "$cmd" in
         consume | c)
@@ -83,13 +76,13 @@ _kite() {
                 '(-t --idle)'{-t,--idle}'[stop after idle duration]:duration:' \
                 '(-f --follow)'{-f,--follow}'[never stop on idle]' \
                 '--read-uncommitted[include open and aborted transactions]' \
-                '*:arg:_kite_at_targets'
+                '*:arg: _kite_clusters @'
             ;;
         cluster)
             case "$action" in
                 "") _arguments -s $shared '1:action:(list set init)' ;;
                 list) _arguments -s $shared $list_format '1:action:' ;;
-                set) _arguments -s $shared '1:action:' '2:cluster:_kite_clusters' ;;
+                set) _arguments -s $shared '1:action:' '2:cluster: _kite_clusters ""' ;;
                 *) _arguments -s $shared '1:action:' ;;
             esac
             ;;
@@ -100,7 +93,7 @@ _kite() {
                 '--csv[read RFC 4180 CSV (same as --format csv)]' \
                 '--key[use CSV column as record key]:column:' \
                 '--txn[produce stdin atomically under transactional ID]:id:' \
-                '*:arg:_kite_at_targets'
+                '*:arg: _kite_clusters @'
             ;;
         update)
             _arguments -s '(-h --help)'{-h,--help}'[show help]'
@@ -112,17 +105,17 @@ _kite() {
                 "" | list) group_args+=('(-a --all)'{-a,--all}'[include classic groups]') ;;
             esac
             case "$action" in
-                "") _arguments -s $group_args '*:arg:_kite_action_or_target list describe' ;;
-                *) _arguments -s $group_args '*:arg:_kite_at_targets' ;;
+                "") _arguments -s $group_args '*:arg: _kite_action_or_target list describe' ;;
+                *) _arguments -s $group_args '*:arg: _kite_clusters @' ;;
             esac
             ;;
         topic)
             shared+=($broker)
             case "$action" in
                 "" | list)
-                    local topic_positionals='*:arg:_kite_at_targets'
+                    local topic_positionals='*:arg: _kite_clusters @'
                     if [[ -z $action ]]; then
-                        topic_positionals='*:arg:_kite_action_or_target list create delete update'
+                        topic_positionals='*:arg: _kite_action_or_target list create delete update'
                     fi
                     _arguments -s $shared $list_format \
                         '(-a --all)'{-a,--all}'[include internal topics]' \
@@ -134,20 +127,20 @@ _kite() {
                         '(-r --replication-factor)'{-r,--replication-factor}'[replication factor]:factor:' \
                         '*'{-s,--set}'[set a topic config]:KEY=VALUE:' \
                         '--if-not-exists[not an error when the topic exists]' \
-                        '*:arg:_kite_at_targets'
+                        '*:arg: _kite_clusters @'
                     ;;
                 delete)
                     _arguments -s $shared \
                         '(-y --yes)'{-y,--yes}'[delete without confirming]' \
                         '--if-exists[a missing topic is not an error]' \
-                        '*:arg:_kite_at_targets'
+                        '*:arg: _kite_clusters @'
                     ;;
                 update)
                     _arguments -s $shared \
                         '(-p --partitions)'{-p,--partitions}'[grow partition count]:partitions:' \
                         '*'{-s,--set}'[set a topic config]:KEY=VALUE:' \
                         '*--unset[remove a topic config]:config:' \
-                        '*:arg:_kite_at_targets'
+                        '*:arg: _kite_clusters @'
                     ;;
             esac
             ;;
