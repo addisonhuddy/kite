@@ -27,6 +27,7 @@ From source: zig build (Zig 0.16.x).
 ## Configure
 
 Precedence: flags > selected cluster settings > environment > shared YAML settings or properties file > built-in defaults.
+Cluster selection: @NAME > KITE_TARGET > saved current > YAML `default:`.
 Validate security.protocol and sasl.mechanism after applying overrides. Ignored tuning values preserve shared defaults.
 -b HOST:PORT[,HOST:PORT]        brokers, e.g. '[::1]:9092'
 BOOTSTRAP_SERVERS               brokers
