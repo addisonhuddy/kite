@@ -108,6 +108,10 @@ def check_first_fetch_idle():
     group = f"{topic}-group"
     run("topic", "create", "-p", "1", topic)
     produce(topic, 0, 1)
+    for idle in ("1ms", "2ms"):
+        tiny_group = f"{group}-{idle}"
+        assert [r["offset"] for r in consume(tiny_group, topic, "-B", "--idle", idle)] == [0]
+        assert rows(run("group", "describe", tiny_group, "--json"))[0]["committed"] == 1
     assert [r["offset"] for r in consume(group, topic, "-B", "--idle", "100ms")] == [0]
 
     log = root / f"{topic}.err"

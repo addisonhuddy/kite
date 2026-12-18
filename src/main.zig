@@ -964,6 +964,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         .partition = consume.partition,
         .max_records = consume.max_records,
         .idle_ms = idle_ms,
+        .idle_fence = consume.idle_ms != null,
         .format = consume.common.format,
         .stats = &stats,
         .stop = &interrupted,
