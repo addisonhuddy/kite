@@ -150,6 +150,8 @@ if command -v bash >/dev/null; then
         'kite topic @prod create --part|--partitions'
         'kite topic --config=prod create --part|--partitions'
         'kite topic --bootstrap broker:9092 create --part|--partitions'
+        'kite topic -b localhost:9092 update --part|--partitions'
+        'kite topic --config=example.yaml update --part|--partitions'
     )
     out=$(
         {
