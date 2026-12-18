@@ -108,6 +108,13 @@ _kite() {
             return
             ;;
         --config)
+            if [[ $cur =~ ^\$([a-zA-Z_][a-zA-Z_0-9]*)(/.*)$ ||
+                  $cur =~ ^\$\{([a-zA-Z_][a-zA-Z_0-9]*)\}(/.*)$ ]]; then
+                local name=${BASH_REMATCH[1]}
+                if [[ -v $name ]]; then
+                    cur=${!name}${BASH_REMATCH[2]}
+                fi
+            fi
             compopt -o filenames 2>/dev/null || :
             while IFS= read -r file; do
                 COMPREPLY+=("$file")

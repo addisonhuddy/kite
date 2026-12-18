@@ -234,12 +234,16 @@ if command -v bash >/dev/null; then
             printf '%s @lo\t\030\013\025\n' "$insertion_line"
             printf '%s\n' 'complete -F _kite kite'
             printf '%s\t\030\013\025\n' 'kite topic list --config=../team'
+            printf '%s\n' 'cd ..'
+            printf '%s\t\030\013\025\n' 'kite topic list --config $PWD/team' 'kite topic list --config=${PWD}/team'
             printf 'exit\n'
         } | HOME=$H INPUTRC=/dev/null TERM=dumb bash --noprofile --norc -i 2>"$TMP/bash-transcript"
     ) || fail "bash: could not run Readline cases"
     out=$(awk '/^<</ { active=1; next } /^>>/ && active { print ">>"; active=0; next } active' <<<"$raw")
     expect 'bash: Readline inserts @NAME' "$(sed -n 's/^INSERTED //p' <<<"$raw")" "$insertion_line @local-alt"
     expect 'bash: Readline escapes spaces in --config=' "$(sed -n 's/^INSERTED //p' <<<"$raw")" 'kite topic list --config=../team\ blue.yaml'
+    expect 'bash: Readline expands config directory variables' "$(sed -n 's/^INSERTED //p' <<<"$raw")" \
+        "kite topic list --config $TMP/team\\ blue.yaml" "kite topic list --config=$TMP/team\\ blue.yaml"
     check_cases bash "$out" "${bash_cases[@]}" "$insertion_line @lo|@local-alt"
 else
     echo "SKIP bash"
