@@ -28,6 +28,7 @@ _kite() {
     local -i start i
     if (( CURRENT > 2 )); then
         case "$words[2]" in
+            -V | --version) return ;;
             help | -h | --help)
                 if (( CURRENT == 3 )); then
                     compadd produce p consume c cluster topic group update
@@ -49,7 +50,7 @@ _kite() {
 
     for (( start = 2; start < CURRENT; start++ )); do
         case "$words[start]" in
-            -h | --help | -V | --version) continue ;;
+            -h | --help) continue ;;
             *) break ;;
         esac
     done

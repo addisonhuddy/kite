@@ -5,15 +5,20 @@ function __kite_is_help
     contains -- (commandline -opc)[2] help -h --help
 end
 
+function __kite_is_version
+    contains -- (commandline -opc)[2] -V --version
+end
+
 function __kite_context
     not __kite_is_help; or return 1
+    not __kite_is_version; or return 1
     set -l cmd ''
     set -l action ''
     set -l skip 0
     for word in (commandline -opc)[2..-1]
         if test -z "$cmd"
             switch "$word"
-                case -h --help -V --version
+                case -h --help
                     continue
             end
             set cmd "$word"
@@ -70,6 +75,7 @@ end
 
 # First word: the commands (plus the p/c aliases).
 complete -c kite -n "__kite_context ''" -f -a 'produce p consume c cluster topic group update help'
+complete -c kite -n '__kite_is_version' -f
 complete -c kite -n '__kite_is_help' -f
 complete -c kite -n '__kite_is_help; and test (count (commandline -opc)[2..-1]) -eq 1' -f -a 'produce p consume c cluster topic group update'
 

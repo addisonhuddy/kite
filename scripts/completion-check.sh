@@ -67,6 +67,10 @@ expect_no_help_tail() {
 }
 
 cases=(
+    'kite -V |'
+    'kite -V c|'
+    'kite --version |'
+    'kite --version c|'
     'kite topic |create delete list update'
     'kite topic update --|--bootstrap --config --help --partitions --quiet --set --unset --verbose'
     'kite topic update list --|--bootstrap --config --help --partitions --quiet --set --unset --verbose'

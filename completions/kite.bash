@@ -20,6 +20,7 @@ _kite() {
     prev="${COMP_WORDS[COMP_CWORD - 1]}"
     if (( COMP_CWORD > 1 )); then
         case "${COMP_WORDS[1]}" in
+            -V | --version) return ;;
             help | -h | --help)
                 if (( COMP_CWORD == 2 )); then
                     COMPREPLY=($(compgen -W "$commands" -- "$cur"))
@@ -46,7 +47,7 @@ _kite() {
     for ((i=1; i<${#words[@]}; i++)); do
         w=${words[i]}
         case "$w" in
-            -h | --help | -V | --version) continue ;;
+            -h | --help) continue ;;
             produce | p | consume | c | cluster | topic | group | update) cmd=$w ;;
         esac
         break
