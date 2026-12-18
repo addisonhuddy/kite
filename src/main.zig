@@ -751,11 +751,11 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
             "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or create kite.properties (searched {s}); see 'kite --help' for the file format",
             .{search_path_hint},
         ),
-        error.ConfigFileNotFound => fatal("config file '{s}' not found", .{source.requested.?}),
-        error.ConfigFileUnreadable => fatal("cannot read config file '{s}'", .{source.requested.?}),
+        error.ConfigFileNotFound => fatal("config file '{f}' not found", .{term.escaped(source.requested.?)}),
+        error.ConfigFileUnreadable => fatal("cannot read config file '{f}'", .{term.escaped(source.requested orelse source.file.?)}),
         error.MissingBootstrapServers => fatal(
-            "'{s}' has no bootstrap.servers; add it, or pass -b HOST:PORT / set BOOTSTRAP_SERVERS",
-            .{source.file.?},
+            "'{f}' has no bootstrap.servers; add it, or pass -b HOST:PORT / set BOOTSTRAP_SERVERS",
+            .{term.escaped(source.file.?)},
         ),
         error.InvalidSecurityProtocol => fatal("invalid security.protocol (want PLAINTEXT, SSL, SASL_SSL, or SASL_PLAINTEXT)", .{}),
         error.InvalidSaslMechanism => fatal("invalid sasl.mechanism (want PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512)", .{}),
@@ -765,7 +765,7 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
             "@NAME requires a properties file (searched {s})",
             .{search_path_hint},
         ),
-        error.ConfigSyntax => fatal("{s}:{d}: {s}", .{ source.file.?, source.diag.line, source.diag.msg }),
+        error.ConfigSyntax => fatal("{f}:{d}: {s}", .{ term.escaped(source.file.?), source.diag.line, source.diag.msg }),
         error.UnknownTarget => unknownTargetFatal(alloc, source),
         error.OutOfMemory => fatal("out of memory", .{}),
     };
@@ -794,12 +794,14 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
 }
 
 fn unknownTargetFatal(alloc: std.mem.Allocator, source: *config.Source) noreturn {
+    const target = term.escaped(source.target.?);
+    const file = term.escaped(source.file.?);
     if (source.file_kind == .properties)
-        fatal("no cluster '{s}' in {s} (properties files define a single cluster; use kite.yaml for several)", .{ source.target.?, source.file.? });
+        fatal("no cluster '{f}' in {f} (properties files define a single cluster; use kite.yaml for several)", .{ target, file });
     if (source.targets.len == 0)
-        fatal("no cluster '{s}' in {s} (file defines no clusters)", .{ source.target.?, source.file.? });
+        fatal("no cluster '{f}' in {f} (file defines no clusters)", .{ target, file });
     const names = std.mem.join(alloc, ", ", source.targets) catch fatal("out of memory", .{});
-    fatal("no cluster '{s}' in {s} (available: {s})", .{ source.target.?, source.file.?, names });
+    fatal("no cluster '{f}' in {f} (available: {s})", .{ target, file, names });
 }
 
 /// Read confirmations from /dev/tty rather than stdin, which may be a pipe.
@@ -1058,9 +1060,9 @@ fn runCluster(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         .config_path = common.config_path,
     }, &source) catch |err| switch (err) {
         error.ConfigNotFound => fatal("no config file found (searched {s}); see 'kite --help' for the file format", .{search_path_hint}),
-        error.ConfigFileNotFound => fatal("config file '{s}' not found", .{source.requested.?}),
-        error.ConfigFileUnreadable => fatal("cannot read config file '{s}'", .{source.requested.?}),
-        error.ConfigSyntax => fatal("{s}:{d}: {s}", .{ source.file.?, source.diag.line, source.diag.msg }),
+        error.ConfigFileNotFound => fatal("config file '{f}' not found", .{term.escaped(source.requested.?)}),
+        error.ConfigFileUnreadable => fatal("cannot read config file '{f}'", .{term.escaped(source.requested orelse source.file.?)}),
+        error.ConfigSyntax => fatal("{f}:{d}: {s}", .{ term.escaped(source.file.?), source.diag.line, source.diag.msg }),
         error.UnknownTarget => unknownTargetFatal(alloc, &source),
         error.OutOfMemory => fatal("out of memory", .{}),
         else => unreachable,
@@ -1368,42 +1370,7 @@ fn groupNumber(alloc: std.mem.Allocator, value: ?i64) []const u8 {
 }
 
 fn terminalText(alloc: std.mem.Allocator, value: []const u8) []const u8 {
-    var escaped: std.Io.Writer.Allocating = .init(alloc);
-    defer escaped.deinit();
-    const writer = &escaped.writer;
-    var start: usize = 0;
-    var i: usize = 0;
-    while (i < value.len) {
-        const byte = value[i];
-        const len = std.unicode.utf8ByteSequenceLength(byte) catch 0;
-        const cp = if (len != 0 and len <= value.len - i)
-            std.unicode.utf8Decode(value[i..][0..len]) catch null
-        else
-            null;
-        const unicode_control = switch (cp orelse 0) {
-            0x0080...0x009f, 0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069 => true,
-            else => false,
-        };
-        const next = i + if (cp != null) @as(usize, len) else 1;
-        if (!unicode_control and cp != null and !std.ascii.isControl(byte) and byte != '\\') {
-            i = next;
-            continue;
-        }
-        writer.writeAll(value[start..i]) catch oom();
-        if (unicode_control) {
-            writer.print("\\u{{{x:0>4}}}", .{cp.?}) catch oom();
-        } else if (byte == '\\') {
-            writer.writeAll("\\\\") catch oom();
-        } else {
-            writer.writeAll("\\x") catch oom();
-            writer.writeAll(&std.fmt.hex(byte)) catch oom();
-        }
-        i = next;
-        start = next;
-    }
-    if (start == 0) return value;
-    writer.writeAll(value[start..]) catch oom();
-    return escaped.toOwnedSlice() catch oom();
+    return term.escapeText(alloc, value) catch oom();
 }
 
 test "group text escapes row separators and terminal controls but preserves UTF-8" {
@@ -1732,7 +1699,7 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
     // Fail early on syntax errors before asking anything.
     var diag: yaml.Diag = .{};
     const top = yaml.parse(alloc, existing, &diag) catch
-        fatal("{s}:{d}: {s}", .{ path, diag.line, diag.msg });
+        fatal("{f}:{d}: {s}", .{ term.escaped(path), diag.line, diag.msg });
     var known: std.ArrayListUnmanaged([]const u8) = .empty;
     if (top.get("clusters")) |node| switch (node) {
         .scalar => {},
@@ -1814,7 +1781,7 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
     // Defensive: the file we just wrote must parse and list cleanly.
     var src2: config.Source = .{};
     _ = config.listTargets(io, alloc, env, .{ .config_path = path }, &src2) catch |err| switch (err) {
-        error.ConfigSyntax => fatal("{s}:{d}: {s}", .{ path, src2.diag.line, src2.diag.msg }),
+        error.ConfigSyntax => fatal("{f}:{d}: {s}", .{ term.escaped(path), src2.diag.line, src2.diag.msg }),
         error.OutOfMemory => oom(),
         else => fatal("wrote {s} but it did not re-parse cleanly ({s})", .{ path, @errorName(err) }),
     };

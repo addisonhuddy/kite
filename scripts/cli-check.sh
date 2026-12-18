@@ -464,6 +464,7 @@ def delete_case(name, args, expected, *, target="", bootstrap="", diagnostic=Non
             or ("[y/N]" in text) != prompt
             or ("topics were not deleted" in text) != prompt
             or (diagnostic is not None and diagnostic not in text.splitlines())
+            or any(byte < 0x20 or byte == 0x7f for byte in output.replace(b"\r\n", b""))
             or "delete-test-user" in text or "delete-test-password" in text):
         sys.exit(f"FAIL {name}: {text}")
     print(f"PASS {name}")
@@ -490,10 +491,16 @@ delete_case("delete-brokers-from-env", ["@sandbox", "orders"],
 delete_case("delete-brokers-from-shared-file", ["@sandbox", "orders"],
             "Delete 'orders' on @sandbox (shared:1; brokers from shared file) and all its records? [y/N]")
 with Path("kite.yaml").open("ab") as config:
-    config.write(b"  unsafe:\n    bootstrap.servers: host\r\x1b[2J:6\n")
+    config.write(b"  unsafe:\n    bootstrap.servers: host\tname, host\r\x1b[2J:6\n")
 delete_case("delete-escapes-terminal-controls", ["@unsafe", "orders\x7f"],
-            r"Delete 'orders\x7f' on @unsafe (host\x0d\x1b[2J:6) and all its records? [y/N]")
+            r"Delete 'orders\x7f' on @unsafe (host\x09name, host\x0d\x1b[2J:6) and all its records? [y/N]",
+            diagnostic=r"kite: warning: bootstrap.servers entry 'host\x09name' lacks a port; using 9092")
+delete_case("delete-escapes-config-path", ["--config", "bad\x1b.yaml", "orders"],
+            r"config file 'bad\x1b.yaml' not found", prompt=False)
 current.unlink()
+Path("kite.yaml").write_bytes(b" " * ((1 << 20) + 1))
+delete_case("delete-unreadable-autodiscovered-config", ["orders"],
+            "cannot read config file './kite.yaml'", prompt=False)
 PY
 )
 printf 'default: dev\nclusters\n  dev:\n' >"$TMP/work/kite.yaml"
