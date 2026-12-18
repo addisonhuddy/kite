@@ -407,9 +407,9 @@ const GroupSession = struct {
     fn beginRound(s: *GroupSession) void {
         s.beginAttempt();
         if (!s.opts.follow) if (s.recoveryDeadline()) |deadline| s.capDeadline(deadline);
-        if (s.assignment_seen and s.idleReady()) if (s.opts.idle_ms) |idle| {
-            const io_slack: u64 = if (s.recoveryDeadline() == null) 1000 else 0;
-            s.capDeadline(s.last_record.addDuration(.fromMilliseconds(@intCast(idle +| io_slack))));
+        if (s.idleReady()) if (s.idleDeadline()) |deadline| {
+            const io_slack: i64 = if (s.recoveryDeadline() == null) 1000 else 0;
+            s.capDeadline(deadline.addDuration(.fromMilliseconds(io_slack)));
         };
     }
 
@@ -457,9 +457,15 @@ const GroupSession = struct {
         s.recovery_deadline = null;
     }
 
+    fn idleDeadline(s: *GroupSession) ?std.Io.Timestamp {
+        const idle = s.opts.idle_ms orelse return null;
+        if (!s.assignment_seen) return null;
+        return s.last_record.addDuration(.fromNanoseconds(@as(i96, idle) * std.time.ns_per_ms));
+    }
+
     fn idleExpired(s: *GroupSession, now: std.Io.Timestamp) bool {
-        const idle = s.opts.idle_ms orelse return false;
-        return s.assignment_seen and s.idleReady() and s.last_record.durationTo(now).toMilliseconds() >= idle;
+        const deadline = s.idleDeadline() orelse return false;
+        return now.nanoseconds >= deadline.nanoseconds and s.idleReady();
     }
 
     fn idleReady(s: *GroupSession) bool {
@@ -1236,6 +1242,11 @@ test "a successful empty assignment clears recovery from an earlier fetch failur
     try session.checkRecovery();
     try std.testing.expect(try c.groupRemainingMs() > session.interval - 1000);
     try std.testing.expectEqual(@as(usize, 0), session.owned.items.len);
+
+    session.opts.idle_ms = 100;
+    session.last_record = now;
+    try std.testing.expect(!session.idleExpired(now.addDuration(.fromMilliseconds(99))));
+    try std.testing.expect(session.idleExpired(now.addDuration(.fromMilliseconds(100))));
 }
 
 test "partition outage recovery survives unrelated fetches and drops on revocation" {
@@ -1374,6 +1385,7 @@ test "idle waits for initial positions and first ready fetches but not ongoing o
     var session: GroupSession = .{ .c = &c, .opts = .{ .topic = "t", .idle_ms = 1 }, .member = @splat('m'), .last_heartbeat = now, .last_record = .zero, .assignment_seen = true, .positions_pending_initial = true };
     try session.owned.append(std.testing.allocator, .{ .pidx = 0, .leader = 1, .offset = -1, .awaiting_position = true, .initial_fetch_pending = true });
     defer session.owned.deinit(std.testing.allocator);
+    try std.testing.expectEqual(std.Io.Timestamp.fromNanoseconds(std.time.ns_per_ms), session.idleDeadline().?);
     try std.testing.expect(!session.idleExpired(now));
     session.positions_pending_initial = false;
     try std.testing.expect(session.idleExpired(now));
@@ -1620,16 +1632,22 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             continue;
         }
         fetch_opts.fetch_wait_ms = @min(c.cfg.fetch_max_wait_ms, @min(@max(50, session.interval), remaining - @min(1000, remaining / 2)));
-        if (session.idleReady()) if (opts.idle_ms) |idle| {
-            const idle_remaining = idle -| @as(u64, @intCast(@max(0, session.last_record.durationTo(std.Io.Timestamp.now(c.io, .awake)).toMilliseconds())));
-            if (idle_remaining <= 1) {
-                c.sleep(idle_remaining);
-                continue;
+        if (session.idleDeadline()) |deadline| {
+            if (std.Io.Timestamp.now(c.io, .awake).nanoseconds < deadline.nanoseconds) {
+                if (deadline.nanoseconds <= c.group_deadline.?.nanoseconds) fetch_opts.fetch_idle_deadline = deadline;
+            } else {
+                if (session.idleReady()) break;
+                // Assignment setup can use the window. Check for queued records without long-polling.
+                fetch_opts.fetch_wait_ms = 0;
             }
-            fetch_opts.fetch_wait_ms = @min(fetch_opts.fetch_wait_ms.?, idle_remaining / 2);
-        };
+        }
         var progress = false;
         const outcomes = fetchLeader(c, arena.allocator(), fetch_opts, parts.items, out, &scratch, &count, &progress) catch |err| {
+            if (err == error.FetchIdleExpired or err == error.FetchTimedOut) {
+                for (parts.items) |part| part.cursor.initial_fetch_pending = false;
+                session.position_fetch_due = false;
+                continue;
+            }
             if (err == error.WaitHookAborted) {
                 try out.flush();
                 if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;
@@ -2114,7 +2132,9 @@ fn fetchLeader(
     @memset(outcomes, .retry);
     const leader = parts[0].cursor.leader;
     const saved_deadline = c.group_deadline;
-    if (opts.fetch_idle_deadline) |deadline| c.group_deadline = deadline;
+    if (opts.fetch_idle_deadline) |deadline| {
+        if (saved_deadline == null or deadline.nanoseconds < saved_deadline.?.nanoseconds) c.group_deadline = deadline;
+    }
     defer c.group_deadline = saved_deadline;
     if (opts.fetch_idle_deadline != null) {
         _ = c.groupRemainingMs() catch return error.FetchIdleExpired;
