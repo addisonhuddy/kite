@@ -80,6 +80,39 @@ cmp -s "$TMP/topic-help.out" "$TMP/topic-short-help.out" || {
     echo "FAIL topic help differs between -h and --help"
     exit 1
 }
+run_case help-consume 0 nonempty empty help consume
+cmp "$TMP/consume-help.out" "$TMP/help-consume.out"
+
+(
+    mkdir "$TMP/bin"
+    printf '#!/bin/sh\n: > "$KITE_TEST_UPDATER"\nexit 1\n' >"$TMP/bin/curl"
+    chmod +x "$TMP/bin/curl"
+    export PATH="$TMP/bin:$PATH"
+    export KITE_TEST_UPDATER="$TMP/updater-ran"
+    export BOOTSTRAP_SERVERS=127.0.0.1:1
+    printf 'clusters:\n  prod:\n    bootstrap.servers: 127.0.0.1:1\n' >"$TMP/leading-help.yaml"
+    for invocation in "topic create demo" "topic delete -y demo" "produce demo" "cluster set prod" "update"; do
+        read -r -a command <<<"$invocation"
+        if [ "${command[0]}" = cluster ]; then
+            command+=(--config "$TMP/leading-help.yaml")
+        fi
+        for flag in -h --help -V --version; do
+            name="leading${flag}-${invocation// /-}"
+            case "$flag" in
+                -h|--help)
+                    run_case "$name" 0 nonempty empty "$flag" "${command[@]}"
+                    cmp "$TMP/${command[0]}-help.out" "$TMP/$name.out"
+                    ;;
+                -V|--version)
+                    run_case "$name" 1 empty "kite: --version does not take arguments" "$flag" "${command[@]}"
+                    ;;
+            esac
+        done
+    done
+    [ ! -e "$TMP/xdg/kite/current" ] || { echo "FAIL leading flag wrote cluster selection"; exit 1; }
+    [ ! -e "$KITE_TEST_UPDATER" ] || { echo "FAIL leading flag ran updater"; exit 1; }
+) </dev/null
+
 for page in "$TMP/root-help.out" "$TMP/consume-help.out" "$TMP/produce-help.out" "$TMP/cluster-help.out" "$TMP/topic-help.out" "$TMP/update-help.out"; do
     if awk 'length($0) > 80 { bad=1 } END { exit bad }' "$page"; then :; else
         echo "FAIL help line exceeds 80 columns"; exit 1

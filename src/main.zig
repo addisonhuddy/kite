@@ -164,16 +164,16 @@ pub fn main(init: std.process.Init) !void {
     term.color = .{ .enabled = term.detect(io, std.Io.File.stderr(), init.environ_map) };
 
     const args = init.minimal.args.toSlice(alloc) catch fatal("out of memory", .{});
-    if (args.len == 2 and (std.mem.eql(u8, args[1], "-V") or std.mem.eql(u8, args[1], "--version"))) {
-        writeText(init, std.Io.File.stdout(), "kite " ++ cli_args.version ++ "\n");
-        return;
-    }
     const split = cli_args.splitCommand(alloc, args[1..]);
     const command_args = switch (split) {
         .err => |message| parseFatal(init, message, cli_args.overview_usage),
         .ok => |value| value,
-        .help => {
-            showHelpPage(init, alloc, cli_args.overview_help);
+        .help => |command| {
+            showHelpPage(init, alloc, if (command) |cmd| cmd.helpPage() else cli_args.overview_help);
+            return;
+        },
+        .version => {
+            writeText(init, std.Io.File.stdout(), "kite " ++ cli_args.version ++ "\n");
             return;
         },
     };

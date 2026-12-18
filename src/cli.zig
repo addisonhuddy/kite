@@ -60,6 +60,17 @@ pub const Command = enum {
     topic,
     group,
     update,
+
+    pub fn helpPage(command: Command) []const u8 {
+        return switch (command) {
+            .produce => produce_help,
+            .consume => consume_help,
+            .cluster => cluster_help,
+            .topic => topic_help,
+            .group => group_help,
+            .update => update_help,
+        };
+    }
 };
 
 pub const ClusterAction = enum { pick, list, set, init };
@@ -191,9 +202,16 @@ pub const UpdateArgs = struct {
     version: ?[]const u8 = null,
 };
 
-pub const CommandSplit = struct {
+const CommandSplit = struct {
     command: Command,
     rest: []const []const u8,
+};
+
+const SplitResult = union(enum) {
+    help: ?Command,
+    version,
+    ok: CommandSplit,
+    err: []const u8,
 };
 
 fn matchCommand(arg: []const u8) ?Command {
@@ -229,24 +247,22 @@ fn suggestCommand(name: []const u8) ?[]const u8 {
     return best;
 }
 
-/// The first argument that is not a top-level -h/--help/-V/--version flag
-/// names the command; everything after it is left for the command's parser.
-pub fn splitCommand(alloc: std.mem.Allocator, args: []const []const u8) Result(CommandSplit) {
-    var i: usize = 0;
-    var want_help = false;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-            want_help = true;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "-V") or std.mem.eql(u8, arg, "--version")) continue;
-        if (matchCommand(arg)) |command|
-            return .{ .ok = .{ .command = command, .rest = args[i + 1 ..] } };
-        return .{ .err = firstArgError(alloc, arg) };
+pub fn splitCommand(alloc: std.mem.Allocator, args: []const []const u8) SplitResult {
+    if (args.len == 0)
+        return .{ .err = "missing command (want produce, consume, cluster, topic, or group)" };
+    const arg = args[0];
+    if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "help")) {
+        return .{ .help = if (args.len > 1) matchCommand(args[1]) else null };
     }
-    if (want_help) return .help;
-    return .{ .err = "missing command (want produce, consume, cluster, topic, or group)" };
+    if (std.mem.eql(u8, arg, "-V") or std.mem.eql(u8, arg, "--version")) {
+        if (args.len == 1) return .version;
+        if (std.mem.startsWith(u8, args[1], "-"))
+            return .{ .err = firstArgError(alloc, args[1]) };
+        return .{ .err = "--version does not take arguments" };
+    }
+    if (matchCommand(arg)) |command|
+        return .{ .ok = .{ .command = command, .rest = args[1..] } };
+    return .{ .err = firstArgError(alloc, arg) };
 }
 
 /// Migration errors for the 0.1 flag-mode spellings and the removed
@@ -309,6 +325,7 @@ pub const overview_help =
     "  kite cluster [list|set NAME|init]         Pick or set the current cluster.\n" ++
     "  kite update [VERSION]                     Install the latest kite release.\n" ++
     "  kite --help                               Show this help.\n" ++
+    "  kite help COMMAND                         Show help for COMMAND.\n" ++
     "  kite --version                            Print the version.\n" ++
     "\n" ++
     "'p' and 'c' are short for 'produce' and 'consume'. @NAME picks a\n" ++
@@ -1253,6 +1270,13 @@ fn expectErr(comptime T: type, result: Result(T), expected: []const u8) !void {
     }
 }
 
+fn expectSplitErr(result: SplitResult, expected: []const u8) !void {
+    switch (result) {
+        .err => |message| try std.testing.expectEqualStrings(expected, message),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
 test "produce parser accepts option spellings and zero-independent fields" {
     const result = parseProduce(std.heap.page_allocator, &.{
         "-H", "one: value", "-Hv: one", "--csv", "--key", "id", "-v", "-b", "h:1", "--config", "x.properties", "events",
@@ -1438,9 +1462,37 @@ test "the first argument names the command" {
         }
     }
     // -h / --help with no command asks for the top-level overview.
-    try std.testing.expectEqual(Result(CommandSplit).help, splitCommand(alloc, &.{"--help"}));
-    try std.testing.expectEqual(Result(CommandSplit).help, splitCommand(alloc, &.{"-h"}));
-    try expectErr(CommandSplit, splitCommand(alloc, &.{}), "missing command (want produce, consume, cluster, topic, or group)");
+    try std.testing.expectEqual(SplitResult{ .help = null }, splitCommand(alloc, &.{"--help"}));
+    try std.testing.expectEqual(SplitResult{ .help = null }, splitCommand(alloc, &.{"-h"}));
+    try expectSplitErr(splitCommand(alloc, &.{}), "missing command (want produce, consume, cluster, topic, or group)");
+}
+
+test "leading help and version never return a runnable command" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { command: Command, args: []const []const u8 }{
+        .{ .command = .topic, .args = &.{ "topic", "create", "demo" } },
+        .{ .command = .topic, .args = &.{ "topic", "delete", "-y", "demo" } },
+        .{ .command = .produce, .args = &.{ "produce", "demo" } },
+        .{ .command = .cluster, .args = &.{ "cluster", "set", "prod" } },
+        .{ .command = .update, .args = &.{"update"} },
+    };
+    for (cases) |case| {
+        var buffer: [5][]const u8 = undefined;
+        const args = buffer[0 .. 1 + case.args.len];
+        @memcpy(args[1..], case.args);
+        for ([_][]const u8{ "-h", "--help" }) |flag| {
+            args[0] = flag;
+            try std.testing.expectEqual(SplitResult{ .help = case.command }, splitCommand(alloc, args));
+        }
+        for ([_][]const u8{ "-V", "--version" }) |flag| {
+            args[0] = flag;
+            try expectSplitErr(splitCommand(alloc, args), "--version does not take arguments");
+        }
+    }
+    try std.testing.expectEqual(SplitResult.version, splitCommand(alloc, &.{"-V"}));
+    try std.testing.expectEqual(SplitResult.version, splitCommand(alloc, &.{"--version"}));
+    try std.testing.expectEqual(SplitResult{ .help = .consume }, splitCommand(alloc, &.{ "help", "consume" }));
+    try std.testing.expectEqual(SplitResult{ .help = .consume }, splitCommand(alloc, &.{ "help", "c" }));
 }
 
 test "update takes an optional release tag" {
@@ -1470,20 +1522,20 @@ test "update takes an optional release tag" {
     try expectErr(UpdateArgs, parseUpdate(alloc, &.{"--bogus"}), "unknown option '--bogus'");
     try expectErr(UpdateArgs, parseUpdate(alloc, &.{"main;rm"}), "'main;rm' is not a release tag (want e.g. v0.3.0)");
     try expectErr(UpdateArgs, parseUpdate(alloc, &.{"main"}), "'main' is not a release tag (want e.g. v0.3.0)");
-    try expectErr(CommandSplit, splitCommand(alloc, &.{"updte"}), "unknown command 'updte'; did you mean 'update'?");
+    try expectSplitErr(splitCommand(alloc, &.{"updte"}), "unknown command 'updte'; did you mean 'update'?");
 }
 
 test "0.1 spellings report migration errors" {
     const alloc = std.heap.page_allocator;
-    try expectErr(CommandSplit, splitCommand(alloc, &.{ "-c", "events" }), "'-c' is now a command: kite consume [@CLUSTER] TOPIC");
-    try expectErr(CommandSplit, splitCommand(alloc, &.{ "--consume", "events" }), "'--consume' is now a command: kite consume [@CLUSTER] TOPIC");
-    try expectErr(CommandSplit, splitCommand(alloc, &.{"--show-config"}), "'--show-config' was removed; use 'kite cluster list' to see the selected cluster");
-    try expectErr(CommandSplit, splitCommand(alloc, &.{"config"}), "'kite config' was removed; use 'kite cluster list' to see the selected cluster");
-    try expectErr(CommandSplit, splitCommand(alloc, &.{"--targets"}), "'--targets' is now: kite cluster list");
-    try expectErr(CommandSplit, splitCommand(alloc, &.{"targets"}), "'kite targets' is now: kite cluster list");
-    try expectErr(CommandSplit, splitCommand(alloc, &.{ "--target", "prod", "events" }), "'--target NAME' was replaced by the @NAME positional (e.g. @prod)");
-    try expectErr(CommandSplit, splitCommand(alloc, &.{"--target=prod"}), "'--target NAME' was replaced by the @NAME positional (e.g. @prod)");
-    try expectErr(CommandSplit, splitCommand(alloc, &.{ "--bogus", "events" }), "unknown option '--bogus'");
+    try expectSplitErr(splitCommand(alloc, &.{ "-c", "events" }), "'-c' is now a command: kite consume [@CLUSTER] TOPIC");
+    try expectSplitErr(splitCommand(alloc, &.{ "--consume", "events" }), "'--consume' is now a command: kite consume [@CLUSTER] TOPIC");
+    try expectSplitErr(splitCommand(alloc, &.{"--show-config"}), "'--show-config' was removed; use 'kite cluster list' to see the selected cluster");
+    try expectSplitErr(splitCommand(alloc, &.{"config"}), "'kite config' was removed; use 'kite cluster list' to see the selected cluster");
+    try expectSplitErr(splitCommand(alloc, &.{"--targets"}), "'--targets' is now: kite cluster list");
+    try expectSplitErr(splitCommand(alloc, &.{"targets"}), "'kite targets' is now: kite cluster list");
+    try expectSplitErr(splitCommand(alloc, &.{ "--target", "prod", "events" }), "'--target NAME' was replaced by the @NAME positional (e.g. @prod)");
+    try expectSplitErr(splitCommand(alloc, &.{"--target=prod"}), "'--target NAME' was replaced by the @NAME positional (e.g. @prod)");
+    try expectSplitErr(splitCommand(alloc, &.{ "--bogus", "events" }), "unknown option '--bogus'");
     // --target is a migration error mid-command too, wherever it appears.
     try expectErr(ProduceArgs, parseProduce(alloc, &.{ "--target", "prod", "events" }), "'--target NAME' was replaced by the @NAME positional (e.g. @prod)");
     try expectErr(ConsumeArgs, parseConsume(alloc, &.{ "events", "--target=prod" }), "'--target NAME' was replaced by the @NAME positional (e.g. @prod)");
@@ -1492,9 +1544,9 @@ test "0.1 spellings report migration errors" {
 
 test "unknown first argument names a command or gets a hint" {
     const alloc = std.heap.page_allocator;
-    try expectErr(CommandSplit, splitCommand(alloc, &.{"events"}), "unknown command 'events' (kite now needs a command: kite produce events)");
-    try expectErr(CommandSplit, splitCommand(alloc, &.{"produse"}), "unknown command 'produse'; did you mean 'produce'?");
-    try expectErr(CommandSplit, splitCommand(alloc, &.{"produe"}), "unknown command 'produe'; did you mean 'produce'?");
+    try expectSplitErr(splitCommand(alloc, &.{"events"}), "unknown command 'events' (kite now needs a command: kite produce events)");
+    try expectSplitErr(splitCommand(alloc, &.{"produse"}), "unknown command 'produse'; did you mean 'produce'?");
+    try expectSplitErr(splitCommand(alloc, &.{"produe"}), "unknown command 'produe'; did you mean 'produce'?");
 }
 
 test "topic parser: default list, actions, and options" {

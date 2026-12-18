@@ -24,6 +24,8 @@ curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/main/install.sh |
 Options: --bin-dir DIR (or KITE_BIN_DIR), --version vX.Y.Z (or KITE_VERSION). Release checksums (SHA256SUMS) are verified.
 From source: zig build (Zig 0.16.x).
 
+Help: `kite --help` shows the overview. `kite help COMMAND`, `kite --help COMMAND`, and `kite COMMAND --help` show command help. Leading -h/--help never runs the command. `kite --version` / `kite -V` takes no extra arguments.
+
 ## Configure
 
 Precedence: flags > selected cluster settings > environment > YAML defaults or properties file > built-in defaults.

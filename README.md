@@ -106,8 +106,11 @@ It can still read from partitions with stable offsets.
 For compatible brokers, `kite topic list` requires Metadata v12 after the
 connection handshake. Produce and Fetch are checked for their respective commands.
 
-Run `kite --help` or `kite <command> --help` for flags. kite supports
-PLAINTEXT, TLS, and SASL (PLAIN and SCRAM-SHA-256/512). It doesn't manage ACLs
+Run `kite --help` for an overview, or `kite help <command>`, `kite --help <command>`,
+or `kite <command> --help` for a command's flags. Leading `-h`/`--help` never
+runs the command. Run `kite --version` or `kite -V` without extra arguments.
+
+kite supports PLAINTEXT, TLS, and SASL (PLAIN and SCRAM-SHA-256/512). It doesn't manage ACLs
 or reset group offsets. For Confluent Schema Registry with JSON Schema, use
 [wing](https://github.com/addisonhuddy/wing) in the pipeline.
 
