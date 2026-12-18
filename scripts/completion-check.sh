@@ -24,6 +24,7 @@ export PATH="$TMP/bin:$PATH"
 mkdir -p "$TMP/work"
 printf 'clusters:\n  local-a:\n    bootstrap.servers: a:1\n  local-b:\n    bootstrap.servers: b:1\n' >"$TMP/work/kite.yaml"
 printf 'clusters:\n  local-alt:\n    bootstrap.servers: alt:1\n' >"$TMP/alternate.yaml"
+printf 'clusters:\n  local-team:\n    bootstrap.servers: team:1\n' >"$TMP/team blue.yaml"
 cd "$TMP/work"
 
 status=0
@@ -212,6 +213,8 @@ if command -v bash >/dev/null; then
         'kite topic --config=example.yaml update --part|--partitions'
         "${equals_option_cases[@]}"
         "${target_config_cases[@]}"
+        'kite topic list --config=../team\ blue.yaml @lo|@local-team'
+        'kite topic list --config ../team\ blue.yaml @lo|@local-team'
     )
     insertion_line='kite topic delete --yes --config=../alternate.yaml'
     raw=$(
@@ -225,11 +228,14 @@ if command -v bash >/dev/null; then
                 printf '%s\t\025\n' "${test_case%%|*}"
             done
             printf '%s @lo\t\030\013\025\n' "$insertion_line"
+            printf '%s\n' 'complete -F _kite kite'
+            printf '%s\t\030\013\025\n' 'kite topic list --config=../team'
             printf 'exit\n'
         } | HOME=$H INPUTRC=/dev/null TERM=dumb bash --noprofile --norc -i 2>"$TMP/bash-transcript"
     ) || fail "bash: could not run Readline cases"
     out=$(awk '/^<</ { active=1; next } /^>>/ && active { print ">>"; active=0; next } active' <<<"$raw")
     expect 'bash: Readline inserts @NAME' "$(sed -n 's/^INSERTED //p' <<<"$raw")" "$insertion_line @local-alt"
+    expect 'bash: Readline escapes spaces in --config=' "$(sed -n 's/^INSERTED //p' <<<"$raw")" 'kite topic list --config=../team\ blue.yaml'
     check_cases bash "$out" "${bash_cases[@]}" "$insertion_line @lo|@local-alt"
 else
     echo "SKIP bash"

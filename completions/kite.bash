@@ -63,6 +63,17 @@ _kite() {
     done
     case "$config_path" in
         \'*\' | \"*\") config_path=${config_path:1:${#config_path}-2} ;;
+        *\\*)
+            local path=$config_path
+            config_path=
+            while [[ $path == *\\* ]]; do
+                config_path+=${path%%\\*}
+                path=${path#*\\}
+                config_path+=${path:0:1}
+                path=${path:1}
+            done
+            config_path+=$path
+            ;;
     esac
 
     case "$cur" in
@@ -96,6 +107,7 @@ _kite() {
             return
             ;;
         --config)
+            compopt -o filenames 2>/dev/null || :
             while IFS= read -r file; do
                 COMPREPLY+=("$file")
             done < <(compgen -P "$value_prefix" -f -- "$cur")
