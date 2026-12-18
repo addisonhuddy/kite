@@ -96,13 +96,10 @@ _kite() {
     esac
 
     if [[ -n $cmd && $cmd != cluster && $cmd != update ]]; then
-        if [[ $cur == @ && $COMP_WORDBREAKS == *@* ]]; then
-            COMPREPLY=($(compgen -W "$(_kite_cluster_names "$config_path" "")" -- ""))
-            return
-        elif [[ $rest != [[:space:]]* && ${words[${#words[@]}-1]} == @ ]]; then
-            COMPREPLY=($(compgen -W "$(_kite_cluster_names "$config_path" "")" -- "$cur"))
-            return
-        elif [[ $cur == @* ]]; then
+        if [[ $rest != [[:space:]]* && ${words[${#words[@]}-1]} == @ ]]; then
+            cur=@$cur
+        fi
+        if [[ $cur == @* ]]; then
             COMPREPLY=($(compgen -W "$(_kite_cluster_names "$config_path" @)" -- "$cur"))
             return
         fi

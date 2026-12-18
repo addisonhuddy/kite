@@ -178,23 +178,26 @@ if command -v bash >/dev/null; then
         'kite topic -b localhost:9092 update --part|--partitions'
         'kite topic --config=example.yaml update --part|--partitions'
         "${equals_option_cases[@]}"
-        'kite topic list --config ../alternate.yaml @lo|local-alt'
-        'kite topic list --config=../alternate.yaml @lo|local-alt'
-        "${target_config_cases[@]:2}"
+        "${target_config_cases[@]}"
     )
-    out=$(
+    insertion_line='kite topic delete --yes --config=../alternate.yaml'
+    raw=$(
         {
             printf '%s\n' 'source ~/.local/share/bash-completion/completions/kite
                 _kite_probe() { _kite; printf "\n<<\n"; printf "%s\n" "${COMPREPLY[@]}"; printf ">>\n"; }
-                complete -F _kite_probe kite'
+                _kite_inserted() { printf "\nINSERTED %s\n" "${READLINE_LINE% }"; }
+                complete -F _kite_probe kite
+                bind -x '"'"'"\C-x\C-k":_kite_inserted'"'"''
             for test_case in "${bash_cases[@]}"; do
                 printf '%s\t\025\n' "${test_case%%|*}"
             done
+            printf '%s @lo\t\030\013\025\n' "$insertion_line"
             printf 'exit\n'
-        } | HOME=$H INPUTRC=/dev/null TERM=dumb bash --noprofile --norc -i 2>"$TMP/bash-transcript" |
-            awk '/^<</ { active=1; next } /^>>/ && active { print ">>"; active=0; next } active'
+        } | HOME=$H INPUTRC=/dev/null TERM=dumb bash --noprofile --norc -i 2>"$TMP/bash-transcript"
     ) || fail "bash: could not run Readline cases"
-    check_cases bash "$out" "${bash_cases[@]}"
+    out=$(awk '/^<</ { active=1; next } /^>>/ && active { print ">>"; active=0; next } active' <<<"$raw")
+    expect 'bash: Readline inserts @NAME' "$(sed -n 's/^INSERTED //p' <<<"$raw")" "$insertion_line @local-alt"
+    check_cases bash "$out" "${bash_cases[@]}" "$insertion_line @lo|@local-alt"
 else
     echo "SKIP bash"
 fi
