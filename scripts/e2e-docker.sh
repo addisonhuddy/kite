@@ -156,6 +156,86 @@ fi
 [ "$got" = "hello" ] || fail "quickstart: expected 'hello' from the README consume line, got '$got'"
 echo "PASS quickstart"
 
+CREATE_TOPIC="kite-auto-create-$(date +%s)-$RANDOM"
+export CREATE_TOPIC
+prompt="topic '$CREATE_TOPIC-tty' does not exist on the cluster at $BOOTSTRAP_SERVERS. Create it? [y/N]"
+rc=0
+printf 'n\n' | KITE_COLOR=never timeout 15s script -qec \
+    'printf "hello\n" | zig-out/bin/kite produce -q "$CREATE_TOPIC-tty"' /dev/null \
+    >"$TMP/create-declined.out" || rc=$?
+[ "$rc" -eq 1 ] || fail "produce auto-create: declining with -q exited $rc, want 1"
+grep -Fq "$prompt" "$TMP/create-declined.out" || fail "produce auto-create: -q prompt missing topic or endpoint"
+topics=$(zig-out/bin/kite topic list)
+if grep -Fxq "$CREATE_TOPIC-tty" <<<"$topics"; then
+    fail "produce auto-create: declining created the topic"
+fi
+printf 'y\n' | KITE_COLOR=never timeout 15s script -qec \
+    'printf "hello\n" | zig-out/bin/kite produce -q "$CREATE_TOPIC-tty"' /dev/null \
+    >"$TMP/create-accepted.out" || fail "produce auto-create: accepting the prompt failed"
+grep -Fq "$prompt" "$TMP/create-accepted.out" || fail "produce auto-create: missing prompt on acceptance"
+
+export CREATE_CONFIG="$TMP/create.yaml"
+printf 'default: default-cluster\nclusters:\n  default-cluster:\n    bootstrap.servers: %s\n  explicit-cluster:\n    bootstrap.servers: %s\n' \
+    "$BOOTSTRAP_SERVERS" "$BOOTSTRAP_SERVERS" >"$CREATE_CONFIG"
+for target in default-cluster explicit-cluster; do
+    export CREATE_SELECTOR=""
+    if [ "$target" = explicit-cluster ]; then CREATE_SELECTOR="@explicit-cluster"; fi
+    rc=0
+    printf 'n\n' | env -u KITE_TARGET XDG_CONFIG_HOME="$TMP" KITE_COLOR=never timeout 15s script -qec \
+        'printf "hello\n" | zig-out/bin/kite produce --config "$CREATE_CONFIG" ${CREATE_SELECTOR:+"$CREATE_SELECTOR"} "$CREATE_TOPIC-named"' /dev/null \
+        >"$TMP/create-named.out" || rc=$?
+    [ "$rc" -eq 1 ] || fail "produce auto-create: declining on $target exited $rc, want 1"
+    grep -Fq "topic '$CREATE_TOPIC-named' does not exist on cluster '$target' ($BOOTSTRAP_SERVERS). Create it? [y/N]" \
+        "$TMP/create-named.out" || fail "produce auto-create: missing cluster name or endpoint for $target"
+done
+
+CREATE_STDERR="$TMP/create-redirected.err" timeout 15s script -qec \
+    'printf "hello\n" | zig-out/bin/kite produce -q "$CREATE_TOPIC-redirected" 2>"$CREATE_STDERR"' /dev/null \
+    </dev/null >"$TMP/create-redirected.out" || fail "produce auto-create: redirected stderr failed"
+[ ! -s "$TMP/create-redirected.err" ] || fail "produce auto-create: redirected stderr was not quiet"
+for suffix in tty redirected; do
+    got=$(zig-out/bin/kite consume -q -B -n 1 --idle 3s --format value "$CREATE_TOPIC-$suffix")
+    [ "$got" = hello ] || fail "produce auto-create: $suffix did not write the piped record"
+done
+
+zig-out/bin/kite produce -q "$CREATE_TOPIC-empty" </dev/null 2>"$TMP/create-empty.err" \
+    || fail "produce auto-create: empty input failed"
+[ ! -s "$TMP/create-empty.err" ] || fail "produce auto-create: empty input was not quiet"
+rc=0
+printf '%s\n' '{"value":tru}' | zig-out/bin/kite produce -q --json "$CREATE_TOPIC-invalid" 2>"$TMP/create-invalid.err" || rc=$?
+[ "$rc" -eq 1 ] || fail "produce auto-create: malformed JSON exited $rc, want 1"
+grep -Fq 'kite: line 1: invalid JSON' "$TMP/create-invalid.err" || fail "produce auto-create: missing JSON error with -q"
+topics=$(zig-out/bin/kite topic list)
+for suffix in empty invalid; do
+    grep -Fxq "$CREATE_TOPIC-$suffix" <<<"$topics" || fail "produce auto-create: missing topic after $suffix input"
+done
+echo "PASS produce auto-create: terminal prompts, redirected stderr, quiet, empty and malformed input"
+
+rc=0
+printf 'hello\n' | zig-out/bin/kite produce --require-existing "$CREATE_TOPIC-strict-pipe" \
+    2>"$TMP/create-strict-pipe.err" || rc=$?
+[ "$rc" -eq 1 ] || fail "produce require-existing: redirected stderr exited $rc, want 1"
+grep -Fq "topic '$CREATE_TOPIC-strict-pipe' does not exist (--require-existing prevents creation)" \
+    "$TMP/create-strict-pipe.err" || fail "produce require-existing: missing error with redirected stderr"
+rc=0
+printf 'y\n' | KITE_COLOR=never timeout 15s script -qec \
+    'printf "hello\n" | zig-out/bin/kite produce --require-existing "$CREATE_TOPIC-strict-tty"' /dev/null \
+    >"$TMP/create-strict-tty.out" || rc=$?
+[ "$rc" -eq 1 ] || fail "produce require-existing: terminal stderr exited $rc, want 1"
+grep -Fq "topic '$CREATE_TOPIC-strict-tty' does not exist (--require-existing prevents creation)" \
+    "$TMP/create-strict-tty.out" || fail "produce require-existing: missing terminal error"
+if grep -Fq 'Create it?' "$TMP/create-strict-tty.out"; then
+    fail "produce require-existing: prompted with terminal stderr"
+fi
+topics=$(zig-out/bin/kite topic list)
+if grep -Fxq -e "$CREATE_TOPIC-strict-pipe" -e "$CREATE_TOPIC-strict-tty" <<<"$topics"; then
+    fail "produce require-existing: created a missing topic"
+fi
+printf 'strict\n' | zig-out/bin/kite produce -q --require-existing "$CREATE_TOPIC-redirected"
+got=$(zig-out/bin/kite consume -q -B -n 2 --idle 3s --format value "$CREATE_TOPIC-redirected")
+[ "$got" = $'hello\nstrict' ] || fail "produce require-existing: did not write to the existing topic"
+echo "PASS produce require-existing: refuses missing topics and writes to existing topics"
+
 # Invalid UTF-8 in record fields must survive a jq pass and a JSON produce.
 B64_SRC="kite-b64-src-$(date +%s)-$RANDOM"
 B64_DST="kite-b64-dst-$(date +%s)-$RANDOM"
@@ -558,6 +638,8 @@ expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on bootstrap
 expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on bootstrap '$BOOTSTRAP_SERVERS' (overriding cluster 'e2e-other'): UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list @e2e-other --config $diagnostic_config_arg --bootstrap $BOOTSTRAP_SERVERS" \
     consume kite-e2e-missing @e2e-other --config "$diagnostic_config" --bootstrap "$BOOTSTRAP_SERVERS"
 replay_list_hint e2e-other
+expect_missing_error "kite: topic 'kite-e2e-missing' does not exist (--require-existing prevents creation) on cluster 'e2e': UNKNOWN_TOPIC_OR_PARTITION; try: kite topic list @e2e --config $diagnostic_config_arg" \
+    produce --require-existing kite-e2e-missing @e2e --config "$diagnostic_config"
 for unsafe_path in "$TMP/"$'new\nline.yaml' "$TMP/"$'bidi\u202e.yaml'; do
     cp "$diagnostic_config" "$unsafe_path"
     expect_missing_error "kite: topic 'kite-e2e-missing' does not exist on cluster 'e2e': UNKNOWN_TOPIC_OR_PARTITION" \

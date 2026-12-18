@@ -60,6 +60,15 @@ cmp -s "$TMP/root-help.out" "$TMP/consume-help.out" && {
     exit 1
 }
 run_case produce-help 0 nonempty empty produce --help
+for text in 'If stderr is a terminal and /dev/tty is available' \
+    '(including redirected stderr), kite creates the topic without prompting.' \
+    'Creation happens before stdin is read, even if input is empty or invalid.' \
+    '--require-existing   Fail if the topic does not exist'; do
+    grep -Fq -- "$text" "$TMP/produce-help.out" || {
+        echo "FAIL produce help omits '$text'"
+        exit 1
+    }
+done
 run_case cluster-help 0 nonempty empty cluster --help
 run_case topic-help 0 nonempty empty topic --help
 run_case group-help 0 nonempty empty group --help
@@ -116,6 +125,8 @@ run_case key-without-csv 1 empty "kite: --key requires --csv" produce --key id d
 run_case missing-txn 1 empty "kite: --txn requires a value" produce --txn
 run_case empty-txn 1 empty "kite: --txn must not be empty" produce --txn= demo
 run_case txn-in-consume 1 empty "kite: '--txn' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --txn tx1 demo
+run_case require-existing-no-topic 1 empty "kite: missing TOPIC" produce --require-existing
+run_case require-existing-in-consume 1 empty "kite: '--require-existing' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --require-existing demo
 run_case extra-topic 1 empty "kite: unexpected argument 'b'" produce a b
 run_case offset-text 1 empty "kite: --offset: 'abc' is not a non-negative integer" consume --offset abc demo
 run_case offset-negative 1 empty "kite: --offset: '-1' is not a non-negative integer" consume --offset -1 demo
@@ -340,6 +351,64 @@ run_case cluster-list-after-set 0 nonempty empty cluster list -q
 printf 'dev\nprod *\n' | cmp -s - "$TMP/cluster-list-after-set.out" || {
     echo "FAIL cluster-list-after-set: unexpected stdout"; cat "$TMP/cluster-list-after-set.out"; exit 1;
 }
+# Exercise cluster list color with terminal and piped streams.
+(cd "$TMP/work" && HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg" python3 - "$BIN" <<'PY'
+import errno
+import os
+import pty
+import subprocess
+import sys
+
+def list_clusters(env, **streams):
+    return subprocess.run(
+        [sys.argv[1], "cluster", "list"], env=env, check=True, timeout=10, **streams,
+    )
+
+
+def list_with_pty(env, stdout_tty=False):
+    master, slave = pty.openpty()
+    try:
+        try:
+            result = list_clusters(
+                env,
+                stdout=slave if stdout_tty else subprocess.PIPE, stderr=slave,
+            )
+        finally:
+            os.close(slave)
+        terminal_output = b""
+        try:
+            while chunk := os.read(master, 4096):
+                terminal_output += chunk
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                raise
+        return result.stdout or b"", terminal_output.replace(b"\r\n", b"\n")
+    finally:
+        os.close(master)
+
+
+auto_env = os.environ.copy()
+auto_env.pop("NO_COLOR", None)
+auto_env.pop("KITE_COLOR", None)
+note = b"kite: clusters from ./kite.yaml"
+for setting, value in [("NO_COLOR", "1"), ("KITE_COLOR", "never")]:
+    for stdout_tty in (True, False):
+        stdout, terminal_output = list_with_pty(dict(auto_env, **{setting: value}), stdout_tty)
+        output = stdout + terminal_output
+        layout = "TTY stdout" if stdout_tty else "piped stdout"
+        selected = b"* prod" if stdout_tty else b"prod *"
+        if b"\x1b" in output or note not in output or selected not in output:
+            sys.exit(f"FAIL cluster-list {setting}={value} ({layout}): {output!r}")
+        print(f"PASS cluster-list {setting}={value} ({layout})")
+
+_, auto_stderr = list_with_pty(auto_env)
+always_stderr = list_clusters(dict(auto_env, KITE_COLOR="always"), capture_output=True).stderr
+for label, stderr in [("auto (TTY stderr)", auto_stderr), ("KITE_COLOR=always (piped stderr)", always_stderr)]:
+    if stderr != b"\x1b[2m" + note + b"\x1b[0m\n":
+        sys.exit(f"FAIL cluster-list {label}: {stderr!r}")
+    print(f"PASS cluster-list {label}")
+PY
+)
 # Non-TTY stdin: bare `kite cluster` falls back to the list.
 run_case cluster-fallback 0 nonempty empty cluster -q
 printf 'dev\nprod *\n' | cmp -s - "$TMP/cluster-fallback.out" || {

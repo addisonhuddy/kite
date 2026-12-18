@@ -51,9 +51,11 @@ kite produce [OPTIONS] [@CLUSTER] TOPIC   one stdin line = one record
   key<TAB>name: v<TAB>value     with headers
 --json                          JSON records; non-string value sent verbatim; key_b64/value_b64 and array-header value_b64 decode padded standard base64
 --csv [--key COL]               RFC 4180 CSV rows -> JSON object values, unique header names, optional UTF-8 BOM and key column
+--require-existing              fail if the topic is missing; never prompt or create it
 -H 'name: value'                header on every record (repeatable)
 --txn ID                        produce all of stdin atomically under transactional ID (commits on EOF, aborts on error or interrupt before commit; if interrupted after commit is sent, exits 130 reporting unknown outcome instead of aborting; requires enable.idempotence=true and broker transaction.partition.verification.enable=true, default in Kafka 3.6+)
 Produce is batched and idempotent by default. stdout is never written.
+A missing topic is created before reading stdin, even for empty or invalid input. Produce prompts only when stderr is a terminal and /dev/tty is available, even with piped stdin or -q. Otherwise (including redirected stderr), it creates the topic without prompting. Pre-create topics for unattended runs.
 Partial input cannot extend the linger wait for a complete record. Produce throttling is per broker. Routing uses the initial partition count until exit, including pending batches and retries. Drain and restart producers together after growth because keys may move.
 
 ## Topics
@@ -90,7 +92,7 @@ Group list and describe honor --format tsv on terminals. Listing commands fail o
 
 stdout: data only. stderr: diagnostics and end-of-run summary.
 Exit 0 success; 1 on errors; 130 on interrupted consume or transactional produce. Usage errors include a help hint.
-A missing topic can prompt during produce when stderr has a controlling terminal; piping stdin alone does not bypass it. Pre-create topics for unattended runs. Pass -y for topic delete. Cluster set/init and update write files. NO_COLOR and KITE_COLOR control styling.
+Pass -y for topic delete. Cluster set/init and update write files. NO_COLOR and KITE_COLOR control styling.
 -q suppresses summaries; -v adds connection/retry diagnostics; KITE_DEBUG=1 adds frame/TLS traces.
 
 ## Schema Registry (wing)
@@ -105,7 +107,12 @@ Configure them separately: kite uses `BOOTSTRAP_SERVERS`; wing uses `SCHEMA_REGI
 printf 'hello\n' | kite produce -b localhost:9092 events
 kite consume -B -n 100 --idle 3s events
 kite consume -B --json events | jq -c .value
-kite consume -B --json src | kite produce --json dst
+
+# Copy existing records and stop after 5s without a record:
+kite consume -B --idle 5s --json src | kite produce --json dst
+# Forward only new records continuously:
+kite consume --follow --json src | kite produce --json dst
+
 kite consume -B -n 2 --idle 3s --json orders | wing read | jq -c .value
 kite produce --csv --key user_id events < users.csv
 tail -f app.log | kite produce logs

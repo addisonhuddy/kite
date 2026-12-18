@@ -212,13 +212,14 @@ pub fn main(init: std.process.Init) !void {
     const value_mode = produce.common.format == .value;
     const csv_key_col = produce.key_col;
 
-    var cfg = loadConfig(init, alloc, produce.common, &dummy_source);
+    var source: config.Source = .{};
+    var cfg = loadConfig(init, alloc, produce.common, &source);
     if (produce.txn != null and !cfg.enable_idempotence)
         fatal("--txn requires enable.idempotence=true", .{});
     var cli = client.Client.init(std.heap.page_allocator, io, init.environ_map, &cfg);
     cli.operation = .produce;
-    const error_target: ErrorTarget = .{ .name = dummy_source.target, .common = produce.common };
-    connectAndResolve(&cli, alloc, topic, "write", error_target, true);
+    const error_target: ErrorTarget = .{ .name = source.target, .common = produce.common };
+    connectAndResolve(&cli, alloc, topic, "write", error_target, if (produce.require_existing) .require_existing else .create);
     if (produce.txn) |txn_id| {
         installSignalHandlers();
         cli.initTransaction(txn_id) catch |err| produceFatal(&cli, err);
@@ -858,7 +859,7 @@ fn writeShellArg(w: *std.Io.Writer, value: []const u8) void {
 }
 
 fn missingTopic(alloc: std.mem.Allocator, target: ErrorTarget, topic: []const u8, code: []const u8, comptime extra: []const u8) []const u8 {
-    return std.fmt.allocPrint(alloc, "topic '{s}' does not exist{s}: {s}" ++ extra ++ "{s}", .{
+    return std.fmt.allocPrint(alloc, "topic '{s}' does not exist" ++ extra ++ "{s}: {s}{s}", .{
         groupText(alloc, topic), target.context(alloc), code, target.listHint(alloc, .topic),
     }) catch oom();
 }
@@ -891,18 +892,41 @@ fn confirm(io: std.Io, comptime fmt: []const u8, args: anytype) ?bool {
     return std.ascii.eqlIgnoreCase(answer, "y") or std.ascii.eqlIgnoreCase(answer, "yes");
 }
 
+fn formatCreationTarget(alloc: std.mem.Allocator, cfg: *const config.Config, target: ?[]const u8) ![]const u8 {
+    const bootstrap = try config.valueString(cfg, alloc, .bootstrap_servers);
+    defer alloc.free(bootstrap);
+    return if (target) |name|
+        std.fmt.allocPrint(alloc, "cluster '{s}' ({s})", .{ name, bootstrap })
+    else
+        std.fmt.allocPrint(alloc, "the cluster at {s}", .{bootstrap});
+}
+
+test "produce creation target names the selected cluster and bootstrap endpoints" {
+    const alloc = std.testing.allocator;
+    var servers = [_][]const u8{ "broker:9092", "[::1]:9092" };
+    const cfg: config.Config = .{ .bootstrap_servers = &servers };
+    const named = try formatCreationTarget(alloc, &cfg, "prod");
+    defer alloc.free(named);
+    try std.testing.expectEqualStrings("cluster 'prod' (broker:9092,[::1]:9092)", named);
+    const unnamed = try formatCreationTarget(alloc, &cfg, null);
+    defer alloc.free(unnamed);
+    try std.testing.expectEqualStrings("the cluster at broker:9092,[::1]:9092", unnamed);
+}
+
 /// True when a missing topic should be created: automatically when stderr
-/// is not a terminal (scripts, pipes) or /dev/tty cannot be opened, else
+/// is not a terminal or /dev/tty cannot be opened, else
 /// only when the user confirms at the /dev/tty prompt.
-fn shouldCreateTopic(io: std.Io, topic: []const u8) bool {
-    return confirm(io, "topic '{s}' does not exist. Create it? [y/N] ", .{topic}) orelse true;
+fn shouldCreateTopic(cli: *client.Client, topic: []const u8, target: ?[]const u8) bool {
+    const label = formatCreationTarget(cli.alloc, cli.cfg, target) catch oom();
+    defer cli.alloc.free(label);
+    return confirm(cli.io, "topic '{s}' does not exist on {s}. Create it? [y/N] ", .{ topic, label }) orelse true;
 }
 
 /// Create the missing topic, then poll metadata until the brokers agree on
 /// its partition->leader table (a fresh topic reports no leader briefly).
 fn createAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget) void {
-    if (!shouldCreateTopic(cli.io, topic))
-        fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), " (not created)")});
+    if (!shouldCreateTopic(cli, topic, target.name))
+        fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), " and was not created")});
     // TopicAlreadyExists counts as success: someone else won the race.
     _ = cli.createTopic(topic, .{}) catch |err| switch (err) {
         error.TopicAlreadyExists => client.Client.CreateResult{ .partitions = -1, .replication_factor = -1 },
@@ -944,11 +968,14 @@ fn waitForTopic(cli: *client.Client, topic: []const u8, access: []const u8, quie
     }
 }
 
+const MissingTopic = enum {
+    fail,
+    require_existing,
+    create,
+};
+
 /// Bootstrap and fetch topic metadata, exiting with a mode-aware message.
-/// When `create_missing` (produce only) a missing topic is created on the
-/// spot — after confirmation on a terminal, silently otherwise; consume
-/// treats it as a plain error.
-fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget, create_missing: bool) void {
+fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget, missing: MissingTopic) void {
     cli.bootstrap() catch fatalErr(cli, "could not reach any bootstrap server");
     var retry: client.Retry = .{};
     while (true) {
@@ -957,10 +984,11 @@ fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []con
                 if (retry.pause(cli)) continue;
                 fatalErr(cli, "metadata lookup failed");
             },
-            error.TopicNotFound => if (create_missing)
-                createAndResolve(cli, alloc, topic, access, target)
-            else
-                fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), "")}),
+            error.TopicNotFound => switch (missing) {
+                .fail => fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), "")}),
+                .require_existing => fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), " (--require-existing prevents creation)")}),
+                .create => createAndResolve(cli, alloc, topic, access, target),
+            },
             error.TopicAuthorizationFailed => fatal(
                 "not authorized to {s} topic '{s}' (check ACLs for this principal; on managed clusters this is also what a missing topic looks like)",
                 .{ access, topic },
@@ -994,7 +1022,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     var cli = client.Client.init(client_alloc, init.io, init.environ_map, &cfg);
     cli.operation = .consume;
     const target: ErrorTarget = .{ .name = dummy_source.target, .common = consume.common };
-    connectAndResolve(&cli, alloc, topic_name, "read", target, false);
+    connectAndResolve(&cli, alloc, topic_name, "read", target, .fail);
 
     const stdout_tty = std.Io.File.stdout().isTty(init.io) catch false;
     const stdout_color = term.detect(init.io, std.Io.File.stdout(), init.environ_map);
@@ -1208,7 +1236,6 @@ fn runCluster(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
             outw.writeByte('\n') catch stdoutFailed();
         }
         if (!common.quiet) {
-            term.color.enabled = std.Io.File.stderr().isTty(init.io) catch false;
             if (targets.names.len == 0)
                 note("{s} defines no clusters", .{source.file.?})
             else
@@ -1223,7 +1250,6 @@ fn runCluster(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
             outw.writeByte('\n') catch stdoutFailed();
         }
         if (!common.quiet) {
-            term.color.enabled = std.Io.File.stderr().isTty(init.io) catch false;
             if (targets.names.len == 0)
                 note("{s} defines no clusters", .{source.file.?})
             else
