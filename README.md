@@ -68,7 +68,8 @@ stderr. `-B` reads existing records; `-n 1` caps the record count and
 Kite prompts when stderr is a terminal and `/dev/tty` is available, even with
 piped input or `-q`. Otherwise, including when stderr is redirected, Kite
 creates the topic without prompting. This can happen even if stdin is empty
-or the input is invalid.
+or the input is invalid. Use `kite produce --require-existing TOPIC` in scripts
+that should fail if a topic is missing instead of prompting or creating it.
 
 Producers use the partition count at startup for the entire stream, including
 retries. After growing a topic, drain and restart all producers together.

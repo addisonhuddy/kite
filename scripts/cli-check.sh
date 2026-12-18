@@ -62,8 +62,9 @@ cmp -s "$TMP/root-help.out" "$TMP/consume-help.out" && {
 run_case produce-help 0 nonempty empty produce --help
 for text in 'If stderr is a terminal and /dev/tty is available' \
     '(including redirected stderr), kite creates the topic without prompting.' \
-    'Creation happens before stdin is read, even if input is empty or invalid.'; do
-    grep -Fq "$text" "$TMP/produce-help.out" || {
+    'Creation happens before stdin is read, even if input is empty or invalid.' \
+    '--require-existing   Fail if the topic does not exist'; do
+    grep -Fq -- "$text" "$TMP/produce-help.out" || {
         echo "FAIL produce help omits '$text'"
         exit 1
     }
@@ -124,6 +125,8 @@ run_case key-without-csv 1 empty "kite: --key requires --csv" produce --key id d
 run_case missing-txn 1 empty "kite: --txn requires a value" produce --txn
 run_case empty-txn 1 empty "kite: --txn must not be empty" produce --txn= demo
 run_case txn-in-consume 1 empty "kite: '--txn' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --txn tx1 demo
+run_case require-existing-no-topic 1 empty "kite: missing TOPIC" produce --require-existing
+run_case require-existing-in-consume 1 empty "kite: '--require-existing' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --require-existing demo
 run_case extra-topic 1 empty "kite: unexpected argument 'b'" produce a b
 run_case offset-text 1 empty "kite: --offset: 'abc' is not a non-negative integer" consume --offset abc demo
 run_case offset-negative 1 empty "kite: --offset: '-1' is not a non-negative integer" consume --offset -1 demo
