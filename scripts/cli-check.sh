@@ -82,6 +82,11 @@ cmp -s "$TMP/topic-help.out" "$TMP/topic-short-help.out" || {
 }
 run_case help-consume 0 nonempty empty help consume
 cmp "$TMP/consume-help.out" "$TMP/help-consume.out"
+run_case help-unknown-command 1 empty "unknown command 'comsume'; did you mean 'consume'?" help comsume
+run_case help-bare 0 nonempty empty help
+cmp "$TMP/root-help.out" "$TMP/help-bare.out"
+run_case leading-help-unknown-command 0 nonempty empty --help comsume
+cmp "$TMP/root-help.out" "$TMP/leading-help-unknown-command.out"
 
 (
     mkdir "$TMP/bin"

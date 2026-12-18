@@ -2,7 +2,7 @@
 #   mkdir -p ~/.config/fish/completions && cp completions/kite.fish ~/.config/fish/completions/
 
 # First word: the commands (plus the p/c aliases).
-complete -c kite -n 'test (count (commandline -opc)[2..-1]) -eq 0' -f -a 'produce p consume c cluster topic group update'
+complete -c kite -n 'test (count (commandline -opc)[2..-1]) -eq 0' -f -a 'produce p consume c cluster topic group update help'
 
 complete -c kite -n '__fish_seen_subcommand_from group' -s b -l bootstrap -x
 complete -c kite -n '__fish_seen_subcommand_from group' -l config -rF

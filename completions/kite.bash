@@ -105,7 +105,7 @@ _kite() {
             fi
             ;;
         *)
-            opts="produce p consume c cluster topic group update \
+            opts="produce p consume c cluster topic group update help \
                 -V --version -h --help"
             ;;
     esac

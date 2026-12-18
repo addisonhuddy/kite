@@ -251,8 +251,13 @@ pub fn splitCommand(alloc: std.mem.Allocator, args: []const []const u8) SplitRes
     if (args.len == 0)
         return .{ .err = "missing command (want produce, consume, cluster, topic, or group)" };
     const arg = args[0];
-    if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "help")) {
+    if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
         return .{ .help = if (args.len > 1) matchCommand(args[1]) else null };
+    }
+    if (std.mem.eql(u8, arg, "help")) {
+        if (args.len == 1) return .{ .help = null };
+        const command = matchCommand(args[1]) orelse return .{ .err = firstArgError(alloc, args[1]) };
+        return .{ .help = command };
     }
     if (std.mem.eql(u8, arg, "-V") or std.mem.eql(u8, arg, "--version")) {
         if (args.len == 1) return .version;
@@ -1493,6 +1498,15 @@ test "leading help and version never return a runnable command" {
     try std.testing.expectEqual(SplitResult.version, splitCommand(alloc, &.{"--version"}));
     try std.testing.expectEqual(SplitResult{ .help = .consume }, splitCommand(alloc, &.{ "help", "consume" }));
     try std.testing.expectEqual(SplitResult{ .help = .consume }, splitCommand(alloc, &.{ "help", "c" }));
+}
+
+test "explicit help reports command typos while leading help can show the overview" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    try expectSplitErr(splitCommand(alloc, &.{ "help", "comsume" }), "unknown command 'comsume'; did you mean 'consume'?");
+    try std.testing.expectEqual(SplitResult{ .help = null }, splitCommand(alloc, &.{"help"}));
+    try std.testing.expectEqual(SplitResult{ .help = null }, splitCommand(alloc, &.{ "--help", "comsume" }));
 }
 
 test "update takes an optional release tag" {
