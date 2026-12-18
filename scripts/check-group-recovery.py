@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 
@@ -837,6 +838,7 @@ def check_hints():
                 if live:
                     master, slave = pty.openpty()
                     try:
+                        termios.tcsetwinsize(slave, (24, 160))
                         result = subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=slave, text=True, timeout=5)
                         output = os.read(master, 4096).decode()
                     finally:

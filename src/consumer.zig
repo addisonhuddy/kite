@@ -464,9 +464,12 @@ const GroupSession = struct {
     fn render(s: *const GroupSession) void {
         const display = s.opts.stats orelse return;
         if (!display.live) return;
-        if (display.records == 0)
-            display.waiting_hint = Diagnostics.summarize(s.assignment_seen, s.owned.items).waitingHint(s.opts.start);
-        display.maybeRender();
+        if (display.records == 0) {
+            const hint = Diagnostics.summarize(s.assignment_seen, s.owned.items).waitingHint(s.opts.start);
+            display.renderWaiting(hint);
+        } else {
+            display.maybeRender();
+        }
     }
 
     fn beginAttempt(s: *GroupSession) void {
