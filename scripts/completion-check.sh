@@ -182,6 +182,14 @@ if command -v bash >/dev/null; then
     ' _ "$TMP/bash-help-targets") || fail "bash: completion script did not load"
     expect bash "$out" --from-beginning --group --read-uncommitted --csv --txn --require-existing consume @local-b cluster set init --partitions topic help
     expect_help_targets bash "$(cat "$TMP/bash-help-targets")"
+    for help_flag in -h --help; do
+        out=$(HOME=$H bash --noprofile --norc -c '
+            source ~/.local/share/bash-completion/completions/kite
+            COMP_WORDS=(kite "$1" ""); COMP_CWORD=2; COMP_LINE="kite $1 "; COMP_POINT=${#COMP_LINE}
+            _kite && printf "%s\n" "${COMPREPLY[@]}"
+        ' _ "$help_flag")
+        expect_help_targets "bash $help_flag" "$out"
+    done
     out=$(HOME=$H bash --noprofile --norc -c '
         source ~/.local/share/bash-completion/completions/kite
         for COMP_LINE; do
@@ -302,6 +310,14 @@ EOF
     }
     out=$(zsh_candidates <<<"$raw") || true
     expect_help_targets zsh "$out"
+    for help_flag in -h --help; do
+        raw=$(HOME=$H TERM=dumb timeout 60s zsh -f "$TMP/zsh-driver.zsh" "kite $help_flag " 2>"$TMP/zsh-help-transcript") || {
+            cat -v "$TMP/zsh-help-transcript" >&2
+            fail "zsh: $help_flag target completion did not finish"
+        }
+        out=$(zsh_candidates <<<"$raw") || true
+        expect_help_targets "zsh $help_flag" "$out"
+    done
     raw=$(HOME=$H TERM=dumb timeout 60s zsh -f "$TMP/zsh-driver.zsh" 'kite help group ' 'kite help group --' 2>"$TMP/zsh-help-tail-transcript") || {
         cat -v "$TMP/zsh-help-tail-transcript" >&2
         fail "zsh: completion after help target did not finish"
@@ -351,6 +367,10 @@ if command -v fish >/dev/null; then
     expect fish "$out" --from-beginning --group --read-uncommitted --csv --txn --require-existing consume cluster help
     out=$(HOME=$H XDG_CONFIG_HOME= fish -c 'complete -C "kite help "' | cut -f1)
     expect_help_targets fish "$out"
+    for help_flag in -h --help; do
+        out=$(HOME=$H XDG_CONFIG_HOME= fish -c 'complete -C "kite $argv[1] "' -- "$help_flag" | cut -f1)
+        expect_help_targets "fish $help_flag" "$out"
+    done
     out=$(HOME=$H XDG_CONFIG_HOME= fish -c 'complete -C "kite help group "; complete -C "kite help group --"')
     expect_no_help_tail fish "$out"
     fish_lines=("${lines[@]}")

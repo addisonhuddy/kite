@@ -1,7 +1,12 @@
 # fish completion for kite — install with
 #   mkdir -p ~/.config/fish/completions && cp completions/kite.fish ~/.config/fish/completions/
 
+function __kite_is_help
+    contains -- (commandline -opc)[2] help -h --help
+end
+
 function __kite_context
+    not __kite_is_help; or return 1
     set -l cmd ''
     set -l action ''
     set -l skip 0
@@ -65,8 +70,8 @@ end
 
 # First word: the commands (plus the p/c aliases).
 complete -c kite -n "__kite_context ''" -f -a 'produce p consume c cluster topic group update help'
-complete -c kite -n '__kite_context help' -f
-complete -c kite -n '__kite_context help; and test (count (commandline -opc)[2..-1]) -eq 1' -f -a 'produce p consume c cluster topic group update'
+complete -c kite -n '__kite_is_help' -f
+complete -c kite -n '__kite_is_help; and test (count (commandline -opc)[2..-1]) -eq 1' -f -a 'produce p consume c cluster topic group update'
 
 complete -c kite -n "__kite_context group ''" -f -a 'list describe'
 complete -c kite -n "__kite_context group '' list" -s a -l all -d 'Include classic groups'

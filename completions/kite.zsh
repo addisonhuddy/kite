@@ -26,6 +26,17 @@ _kite() {
     local -a shared broker json list_format
     local cmd action word config_path=kite.yaml
     local -i start i
+    if (( CURRENT > 2 )); then
+        case "$words[2]" in
+            help | -h | --help)
+                if (( CURRENT == 3 )); then
+                    compadd produce p consume c cluster topic group update
+                fi
+                return
+                ;;
+        esac
+    fi
+
     shared=(
         '--config=[read this properties file]:file:_files'
         '(-q --quiet)'{-q,--quiet}'[suppress summary and progress lines]'
@@ -65,11 +76,6 @@ _kite() {
     done
 
     case "$cmd" in
-        help)
-            if (( CURRENT == 2 )); then
-                compadd produce p consume c cluster topic group update
-            fi
-            ;;
         consume | c)
             _arguments -s $shared $broker $json \
                 '--format=[record shape]:format:(value tsv json)' \

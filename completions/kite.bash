@@ -18,12 +18,15 @@ _kite() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD - 1]}"
-    if (( COMP_CWORD > 1 )) && [ "${COMP_WORDS[1]}" = help ]; then
-        COMPREPLY=()
-        if (( COMP_CWORD == 2 )); then
-            COMPREPLY=($(compgen -W "$commands" -- "$cur"))
-        fi
-        return
+    if (( COMP_CWORD > 1 )); then
+        case "${COMP_WORDS[1]}" in
+            help | -h | --help)
+                if (( COMP_CWORD == 2 )); then
+                    COMPREPLY=($(compgen -W "$commands" -- "$cur"))
+                fi
+                return
+                ;;
+        esac
     fi
     cmd=""
     sub=""
