@@ -11,7 +11,8 @@ SCRAM vectors, and the isolated CLI parser.
 
 ## CLI regression checks
 
-Build first, then run the offline checks:
+The offline CLI checks require Python 3 with POSIX PTY support. Build first,
+then run:
 
 ```sh
 scripts/cli-check.sh
