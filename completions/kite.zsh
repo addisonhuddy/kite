@@ -31,7 +31,7 @@ _kite() {
     local cmd action word
     local -i start i
     shared=(
-        '--config[read this properties file]:file:_files'
+        '--config=[read this properties file]:file:_files'
         '(-q --quiet)'{-q,--quiet}'[suppress summary and progress lines]'
         '(-v --verbose)'{-v,--verbose}'[diagnostics on stderr]'
         '(-h --help)'{-h,--help}'[show help]'

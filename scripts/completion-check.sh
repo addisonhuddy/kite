@@ -68,13 +68,16 @@ lines=()
 for test_case in "${cases[@]}"; do
     lines+=("${test_case%%|*}")
 done
-equals_format_cases=(
+equals_option_cases=(
     'kite consume --format=|json tsv value'
     'kite consume --format=js|json'
     'kite produce --format=|csv json tsv value'
     'kite topic list --format=|json'
     'kite cluster list --format=|json'
     'kite group list --format=|json tsv'
+    'kite topic update --config=|kite.yaml'
+    'kite topic update --config=ki|kite.yaml'
+    'kite topic update --config ki|kite.yaml'
 )
 
 check_cases() {
@@ -93,6 +96,7 @@ check_cases() {
         actual=$(printf '%s' "$candidates" | sed '/^$/d' | LC_ALL=C sort -u)
         case "${test_cases[i]%%|*}" in
             'kite topic ' | 'kite cluster ') actual=$(sed '/^[-@]/d' <<<"$actual") ;;
+            *' --config='*) actual=$(sed '/^--config$/d' <<<"$actual") ;;
         esac
         want=$(printf '%s\n' ${test_cases[i]#*|})
         if [ "$actual" = "$want" ]; then
@@ -164,7 +168,7 @@ if command -v bash >/dev/null; then
         'kite topic --bootstrap broker:9092 create --part|--partitions'
         'kite topic -b localhost:9092 update --part|--partitions'
         'kite topic --config=example.yaml update --part|--partitions'
-        "${equals_format_cases[@]}"
+        "${equals_option_cases[@]}"
     )
     out=$(
         {
@@ -256,7 +260,7 @@ EOF
         'kite topic update example --set cleanup.policy=compact -s|-s'
         'kite topic update example -s cleanup.policy=compact --se|--set'
         'kite topic update example --unset cleanup.policy --uns|--unset'
-        "${equals_format_cases[@]}"
+        "${equals_option_cases[@]}"
     )
     zsh_lines=("${lines[@]}")
     for test_case in "${zsh_cases[@]}"; do

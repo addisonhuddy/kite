@@ -2,7 +2,7 @@
 # /etc/bash_completion.d/ (or ~/.local/share/bash-completion/completions/).
 
 _kite() {
-    local cur prev cmd w sub i formats rest format_prefix=""
+    local cur prev cmd w sub i formats rest file value_prefix=""
     local -a words=()
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
@@ -44,15 +44,23 @@ _kite() {
             ;;
     esac
 
-    if [[ $cur == --format=* ]]; then
-        prev=--format
-        format_prefix=--format=
-        cur=${cur#*=}
-    elif [[ $cur == = && $prev == --format && $rest == = ]]; then
-        cur=""
-    elif [[ $prev == = && $rest != [[:space:]]* && ${words[${#words[@]}-1]} == --format= ]]; then
-        prev=--format
-    fi
+    case "$cur" in
+        --format=* | --config=*)
+            prev=${cur%%=*}
+            value_prefix=$prev=
+            cur=${cur#*=}
+            ;;
+        *)
+            if [[ $cur == = && $rest == = ]]; then
+                case "$prev" in --format | --config) cur="" ;; esac
+            elif [[ $prev == = && $rest != [[:space:]]* ]]; then
+                case "${words[${#words[@]}-1]}" in
+                    --format=) prev=--format ;;
+                    --config=) prev=--config ;;
+                esac
+            fi
+            ;;
+    esac
 
     case "$prev" in
         --format)
@@ -63,11 +71,13 @@ _kite() {
                 topic: | topic:list | cluster:list) formats="json" ;;
                 *) return ;;
             esac
-            COMPREPLY=($(compgen -P "$format_prefix" -W "$formats" -- "$cur"))
+            COMPREPLY=($(compgen -P "$value_prefix" -W "$formats" -- "$cur"))
             return
             ;;
         --config)
-            COMPREPLY=($(compgen -f -- "$cur"))
+            while IFS= read -r file; do
+                COMPREPLY+=("$file")
+            done < <(compgen -P "$value_prefix" -f -- "$cur")
             return
             ;;
         -g | --group | -b | --bootstrap | -H | --key | --txn | --offset | --partition | -n | --max | -t | --idle | --set | --unset | -p | --partitions | -r | --replication-factor | -s)
