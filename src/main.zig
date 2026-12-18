@@ -240,10 +240,8 @@ pub fn main(init: std.process.Init) !void {
     defer next_batch_arena.deinit();
 
     var stdin_buf: [64 * 1024]u8 = undefined;
-    const stdin_fd = std.Io.File.stdin().handle;
-    var stdin_reader = std.Io.File.stdin().reader(io, &stdin_buf);
-    var txn_stdin = InterruptibleStdin.init(stdin_fd, &stdin_buf);
-    const r: *std.Io.Reader = if (produce.txn != null) &txn_stdin.interface else &stdin_reader.interface;
+    var stdin = ProduceStdin.init(&cli, topic, std.Io.File.stdin().handle, &stdin_buf);
+    const r = &stdin.interface;
     const stderr_tty = std.Io.File.stderr().isTty(io) catch false;
     if (!quiet and stderr_tty and (std.Io.File.stdin().isTty(io) catch false))
         note("reading records from the terminal, one per line (Ctrl-D to finish)", .{});
@@ -306,7 +304,7 @@ pub fn main(init: std.process.Init) !void {
             t_drain += timer.lap();
         }
         if (pending_bytes > 0) {
-            const ready = inputReady(io, stdin_fd, r, csv_mode, cfg.linger_ms) catch {
+            const ready = inputReady(&stdin, csv_mode, cfg.linger_ms) catch {
                 if (produce.txn != null and interrupted.load(.acquire)) abortInterrupted();
                 fatal("failed reading stdin", .{});
             };
@@ -2322,15 +2320,12 @@ fn stripCr(s: []const u8) []const u8 {
 
 /// Read only into the reusable stdin buffer until a complete record is ready.
 /// A partial write must not restart the timer or pin the pending batch arena.
-fn inputReady(io: std.Io, fd: std.posix.fd_t, r: *std.Io.Reader, csv_mode: bool, linger_ms: u64) !bool {
+fn inputReady(stdin: *ProduceStdin, csv_mode: bool, linger_ms: u64) !bool {
+    const r = &stdin.interface;
     if (recordReady(r, csv_mode)) return true;
-    const end = std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(@min(linger_ms, std.math.maxInt(i32))));
+    const end = std.Io.Timestamp.now(stdin.client.io, .awake).addDuration(.fromMilliseconds(@min(linger_ms, std.math.maxInt(i32))));
     while (r.buffered().len < r.buffer.len) {
-        const left = std.Io.Timestamp.now(io, .awake).durationTo(end).nanoseconds;
-        if (left <= 0) return false;
-        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        const ms = std.math.divCeil(i96, left, std.time.ns_per_ms) catch unreachable;
-        if (try std.posix.poll(&fds, @intCast(ms)) == 0) return false;
+        if (!try stdin.waitReady(end)) return false;
         r.fillMore() catch |err| switch (err) {
             error.EndOfStream => {
                 // Terminal EOF is a single event. Finish any unterminated
@@ -2350,15 +2345,19 @@ fn recordReady(r: *std.Io.Reader, csv_mode: bool) bool {
     return if (csv_mode) csv.rowReady(r) else std.mem.indexOfScalar(u8, r.buffered(), '\n') != null;
 }
 
-/// Stdin reader for transactional produce that polls before reading so
-/// SIGINT/SIGTERM wakes up even when a pipe stalls mid-line or mid-CSV row.
-const InterruptibleStdin = struct {
+/// Service broker replies and transactional interrupts even when stdin stalls
+/// mid-line or mid-CSV row.
+const ProduceStdin = struct {
     fd: std.posix.fd_t,
+    client: *client.Client,
+    topic: []const u8,
     interface: std.Io.Reader,
 
-    fn init(fd: std.posix.fd_t, buf: []u8) InterruptibleStdin {
+    fn init(c: *client.Client, topic: []const u8, fd: std.posix.fd_t, buf: []u8) ProduceStdin {
         return .{
             .fd = fd,
+            .client = c,
+            .topic = topic,
             .interface = .{
                 .vtable = &.{ .stream = stream },
                 .buffer = buf,
@@ -2368,17 +2367,33 @@ const InterruptibleStdin = struct {
         };
     }
 
-    fn stream(io_r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
-        const self: *InterruptibleStdin = @fieldParentPtr("interface", io_r);
+    fn waitReady(self: *ProduceStdin, deadline: ?std.Io.Timestamp) error{ReadFailed}!bool {
+        const c = self.client;
         while (true) {
-            if (interrupted.load(.acquire)) return error.ReadFailed;
+            if (c.produce_stop) |stop| if (stop.load(.acquire)) return error.ReadFailed;
+            const waiting = if (c.outstanding_bytes != 0)
+                c.produceDrainReady(self.topic) catch |err| produceFatal(c, err)
+            else
+                false;
+            var timeout: i32 = if (deadline) |end| blk: {
+                const left = std.Io.Timestamp.now(c.io, .awake).durationTo(end).nanoseconds;
+                if (left <= 0) return false;
+                break :blk @intCast(std.math.divCeil(i96, left, std.time.ns_per_ms) catch unreachable);
+            } else std.math.maxInt(i32);
+            // Probe without blocking on incomplete broker frames or idle stdin.
+            if (waiting) timeout = @min(timeout, 5);
+            if (c.produce_stop != null) timeout = @min(timeout, 100);
             var fds = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            const nready = std.posix.poll(&fds, 100) catch {
-                if (interrupted.load(.acquire)) return error.ReadFailed;
-                continue;
-            };
-            if (interrupted.load(.acquire)) return error.ReadFailed;
-            if (nready == 0) continue;
+            const nready = std.posix.poll(&fds, timeout) catch return error.ReadFailed;
+            if (c.produce_stop) |stop| if (stop.load(.acquire)) return error.ReadFailed;
+            if (nready != 0) return true;
+        }
+    }
+
+    fn stream(io_r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *ProduceStdin = @fieldParentPtr("interface", io_r);
+        while (true) {
+            _ = try self.waitReady(null);
             const dest = limit.slice(try w.writableSliceGreedy(1));
             const rc = std.posix.system.read(self.fd, dest.ptr, dest.len);
             switch (std.posix.errno(rc)) {
@@ -2388,10 +2403,7 @@ const InterruptibleStdin = struct {
                     w.advance(n);
                     return n;
                 },
-                .INTR => {
-                    if (interrupted.load(.acquire)) return error.ReadFailed;
-                    continue;
-                },
+                .INTR => continue,
                 else => return error.ReadFailed,
             }
         }
