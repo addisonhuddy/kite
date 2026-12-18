@@ -406,10 +406,12 @@ pub const consume_help =
     "  --offset N            Start at offset N in each selected partition.\n" ++
     "                        Cannot be combined with --from-beginning.\n" ++
     "  --partition P         Read partition P only (default: all partitions).\n" ++
-    "  -n, --max MAX         Stop after MAX records.\n" ++
+    "  -n, --max MAX         Stop after MAX records; can wait indefinitely.\n" ++
+    "                        Pair with --idle 3s to bound empty reads.\n" ++
     "  --idle DUR            Stop after DUR without a record (3s, 500ms, 1m;\n" ++
     "                        a bare number is milliseconds). Also -t.\n" ++
-    "  -f, --follow          Never stop on idle; wait for new records.\n" ++
+    "  -f, --follow          Follow new records without an idle timeout.\n" ++
+    "                        Still stops at --max if set.\n" ++
     "  --read-uncommitted    Include open and aborted transactions.\n" ++
     "  --format FMT          Record shape: value, tsv, json (default: auto; see\n" ++
     "                        below). --json is short for --format json.\n" ++
@@ -427,7 +429,7 @@ pub const consume_help =
     "\n" ++
     "By default, skip aborted transactions and read only up to the last stable\n" ++
     "offset, including with --group. Without a start offset, start at latest.\n" ++
-    "When stdout is a terminal, follow until Ctrl-C. For a pipe or file, stop\n" ++
+    "With no limit, wait until Ctrl-C on a terminal. For a pipe or file, stop\n" ++
     "after 5s idle unless --max, --idle, or --follow is given.\n" ++
     "With --group, resume committed offsets; -B applies only without a commit.\n" ++
     "Group idle time starts with the first assignment heartbeat, including an\n" ++

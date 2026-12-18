@@ -952,9 +952,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     const stdout_tty = std.Io.File.stdout().isTty(init.io) catch false;
     const stdout_color = term.detect(init.io, std.Io.File.stdout(), init.environ_map);
     const stderr_tty = std.Io.File.stderr().isTty(init.io) catch false;
-    // Unbounded reads only make sense on a terminal (or with --follow); a
-    // pipe/file consumer without a bound stops after a short idle so scripts
-    // and agents never hang.
+    // An explicit record cap or --follow disables the default piped idle bound.
     const idle_ms: ?u64 = if (consume.follow)
         null
     else if (consume.idle_ms) |ms|
@@ -963,6 +961,12 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         default_idle_ms
     else
         null;
+    const limits: stats_mod.ConsumeLimits = .{
+        .max_records = consume.max_records,
+        .idle_ms = idle_ms,
+        .follow = consume.follow,
+        .default_idle = idle_ms != null and consume.idle_ms == null,
+    };
 
     var stdout_buf: [64 * 1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &stdout_buf);
@@ -971,20 +975,20 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     defer stats.deinit();
     live_stats = &stats;
     stats.clear_before_output = stdout_tty;
-    stats.waiting_hint = switch (consume.start) {
+    stats.consume_limits = limits;
+    stats.waiting_hint = if (consume.group != null) "" else switch (consume.start) {
         .latest => " (new records only; use -B for history)",
         .earliest => " from the beginning",
         .offset => " from the given offset",
     };
     if (verbose) {
-        if (idle_ms) |ms|
-            std.debug.print("kite: consuming '{s}', stop after {d} idle ms{s}\n", .{
-                topic_name, ms, if (consume.idle_ms == null) " (default for non-terminal stdout)" else "",
-            })
-        else
-            std.debug.print("kite: consuming '{s}' until Ctrl-C\n", .{topic_name});
+        var line: [128]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&line);
+        limits.writeVerbose(&w) catch unreachable;
+        std.debug.print("kite: consuming '{s}'{s}\n", .{ topic_name, w.buffered() });
     }
     installSignalHandlers();
+    if (consume.max_records != 0 and !stdoutClosed()) stats.maybeRender();
     const consumed = consumer.run(&cli, .{
         .topic = topic_name,
         .group = consume.group,
@@ -1005,7 +1009,10 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         error.OffsetOutOfRange => fatalErr(&cli, "cannot start consuming"),
         error.WriteFailed => {
             const write_err = stdout.err orelse error.Unexpected;
-            if (write_err == error.BrokenPipe or stdoutClosed()) std.process.exit(0);
+            if (write_err == error.BrokenPipe or stdoutClosed()) {
+                stats.clearLine();
+                std.process.exit(0);
+            }
             fatal("cannot write stdout: {s}", .{@errorName(write_err)});
         },
         error.FetchFailed => fatalErr(&cli, "consume failed"),
@@ -1013,7 +1020,10 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         else => fatalErr(&cli, "consume failed"),
     };
     stdout.flush() catch |err| switch (err) {
-        error.BrokenPipe => std.process.exit(0),
+        error.BrokenPipe => {
+            stats.clearLine();
+            std.process.exit(0);
+        },
         else => fatal("cannot write stdout: {s}", .{@errorName(err)}),
     };
     const stopped_by_signal = interrupted.load(.acquire);

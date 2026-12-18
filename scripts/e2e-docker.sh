@@ -390,22 +390,106 @@ print("PASS linger with partial stdin and fixed routing across partition growth"
 PY
 
 # Stopping bounds: `-n 1` on an empty topic bounds records, not time, so it
-# must still be running after 3s; `-n 1 --idle 500ms` must stop on its own.
+# must outlast the default 5s piped idle timeout; explicit idle still stops it.
 EMPTY_TOPIC="kite-empty-$(date +%s)-$RANDOM"
 docker exec "$NAME" /opt/kafka/bin/kafka-topics.sh \
     --bootstrap-server localhost:9092 --create --topic "$EMPTY_TOPIC" \
     --partitions 1 --replication-factor 1 >/dev/null
 set +e
-timeout 3s zig-out/bin/kite consume -B -n 1 "$EMPTY_TOPIC" >/dev/null 2>&1
+timeout -k 2s 7s zig-out/bin/kite consume -v -B -n 1 "$EMPTY_TOPIC" >/dev/null 2>"$TMP/cap.err"
 rc=$?
 set -e
-[ "$rc" -eq 124 ] || fail "bounds: 'kite consume -n 1' on an empty topic exited $rc within 3s; -n should only bound records"
+[ "$rc" -eq 124 ] || fail "bounds: 'kite consume -n 1' on an empty topic exited $rc before 7s; -n should only bound records"
+grep -Fxq "kite: consuming '$EMPTY_TOPIC'; stop after 1 record; no idle timeout" "$TMP/cap.err" \
+    || fail "bounds: missing cap-only diagnostic: $(<"$TMP/cap.err")"
 set +e
-timeout 10s zig-out/bin/kite consume -B -n 1 --idle 500ms "$EMPTY_TOPIC" >/dev/null 2>&1
+timeout 10s zig-out/bin/kite consume -v -B -n 1 --idle 500ms "$EMPTY_TOPIC" >/dev/null 2>"$TMP/cap-idle.err"
 rc=$?
 set -e
 [ "$rc" -eq 0 ] || fail "bounds: 'kite consume -n 1 --idle 500ms' on an empty topic exited $rc; expected a clean idle stop"
+grep -Fxq "kite: consuming '$EMPTY_TOPIC'; stop after 1 record; idle timeout: 500 ms" "$TMP/cap-idle.err" \
+    || fail "bounds: missing cap-and-idle diagnostic: $(<"$TMP/cap-idle.err")"
 echo "PASS bounds"
+
+STATUS_TOPIC="kite-status-$(date +%s)-$RANDOM"
+zig-out/bin/kite topic create -p 1 -r 1 "$STATUS_TOPIC"
+printf 'one\ntwo\n' | zig-out/bin/kite produce "$STATUS_TOPIC"
+python3 - "$EMPTY_TOPIC" "$STATUS_TOPIC" <<'PY'
+import errno
+import os
+import pty
+import re
+import select
+import subprocess
+import sys
+import termios
+
+empty, topic = sys.argv[1:]
+kite = ["zig-out/bin/kite", "consume"]
+env = dict(os.environ, NO_COLOR="1")
+
+def with_status(args, cols=80, stdout=subprocess.PIPE):
+    master, slave = pty.openpty()
+    termios.tcsetwinsize(slave, (24, cols))
+    try:
+        proc = subprocess.Popen(kite + args, stdout=stdout, stderr=slave, env=env)
+    finally:
+        os.close(slave)
+    return proc, master
+
+def finish(proc, master):
+    try:
+        out, _ = proc.communicate(timeout=12)
+        err = bytearray()
+        try:
+            while chunk := os.read(master, 4096):
+                err.extend(chunk)
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                raise
+        assert proc.returncode == 0, err
+        return out, bytes(err)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+
+read_end, write_end = os.pipe()
+os.close(read_end)
+proc, master = with_status(["-B", "-n", "1", topic], stdout=write_end)
+os.close(write_end)
+_, err = finish(proc, master)
+assert err == b"", err
+
+proc, master = with_status(["-n", "1", empty])
+try:
+    assert select.select([master], [], [], 8)[0], "no waiting status"
+    assert b"waiting for 1 record" in os.read(master, 4096)
+finally:
+    proc.stdout.close()
+_, err = finish(proc, master)
+assert err.endswith(b"\r\x1b[K"), err
+print("PASS consume clears status on closed stdout")
+
+proc, master = with_status(["-B", topic])
+out, err = finish(proc, master)
+assert out == b"one\ntwo\n", out
+frames = re.findall(rb"\r\x1b\[K([^\r\n]+)", err)
+assert any(b"2 msgs  idle 5000 ms" in frame for frame in frames), frames
+assert all(len(frame) < 80 for frame in frames), frames
+assert b"default for non-terminal stdout" not in err, err
+print("PASS consume status fits an 80-column PTY")
+
+group = topic + "-group"
+first = subprocess.check_output(kite + ["-q", "-g", group, "-B", "-n", "1", "--idle", "8s", topic], timeout=12)
+assert first == b"one\n", first
+proc, master = with_status(["-g", group, "-n", "1", "--idle", "8s", topic], cols=120)
+out, err = finish(proc, master)
+assert out == b"two\n" and b"waiting for 1 record" in err, (out, err)
+assert b"new records only" not in err and b"use -B for history" not in err, err
+print("PASS consume group resumes after its committed record without a misleading hint")
+PY
 
 FOLLOW_TOPIC="kite-follow-$(date +%s)-$RANDOM"
 zig-out/bin/kite topic create -p 1 -r 1 "$FOLLOW_TOPIC" >/dev/null
