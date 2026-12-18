@@ -1805,7 +1805,7 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
         fatal("cannot store current cluster ({s})", .{@errorName(err)});
     if (!common.quiet) {
         done("cluster set to '{s}'", .{name});
-        note("try: kite consume -B TOPIC", .{});
+        note("try: kite consume -B @{s} TOPIC", .{name});
     }
     std.process.exit(0);
 }
