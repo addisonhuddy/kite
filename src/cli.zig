@@ -249,8 +249,7 @@ fn suggestCommand(name: []const u8) ?[]const u8 {
 }
 
 pub fn splitCommand(alloc: std.mem.Allocator, args: []const []const u8) SplitResult {
-    if (args.len == 0)
-        return .{ .err = "missing command (want produce, consume, cluster, topic, or group)" };
+    if (args.len == 0) return .{ .help = null };
     const arg = args[0];
     if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
         return .{ .help = if (args.len > 1) matchCommand(args[1]) else null };
@@ -323,10 +322,20 @@ const config_help =
     "  KITE_TARGET (named cluster).\n" ++
     "  kite.yaml's `clusters:` maps names to settings. Cluster selection:\n" ++
     "  @NAME, then KITE_TARGET, saved current cluster, then YAML `default:`.\n" ++
-    "  Templates are in examples/config/.\n";
+    "  Run 'kite cluster init' to create a kite.yaml.\n";
 
 pub const overview_help =
     "kite - Ultra-lightweight Kafka CLI: produce, consume, and manage topics\n" ++
+    "\n" ++
+    "Quickstart (sh/bash/zsh; replace localhost:9092 with your broker):\n" ++
+    "  export BOOTSTRAP_SERVERS=localhost:9092\n" ++
+    "  topic=$(mktemp -u kite-quickstart-XXXXXXXX) &&\n" ++
+    "    kite topic create \"$topic\" &&\n" ++
+    "    printf 'hello\\n' | kite produce \"$topic\" &&\n" ++
+    "    kite consume -B -n 1 --idle 3s \"$topic\"\n" ++
+    "\n" ++
+    "Fish: replace the topic= line with:\n" ++
+    "  set topic (mktemp -u kite-quickstart-XXXXXXXX) &&\n" ++
     "\n" ++
     "Usage:\n" ++
     "  kite produce [OPTIONS] [@CLUSTER] TOPIC   Write stdin records to TOPIC.\n" ++
@@ -345,7 +354,6 @@ pub const overview_help =
     "cluster from kite.yaml for this run only.\n" ++
     "\n" ++
     "Examples:\n" ++
-    "  kite produce events < examples/data/lines.txt\n" ++
     "  kite consume -B -n 1 --idle 3s events\n" ++
     "  kite consume @prod events\n" ++
     "  kite topic list\n" ++
@@ -364,6 +372,9 @@ pub const produce_help =
     "\n" ++
     "Usage:\n" ++
     "  kite produce [OPTIONS] [@CLUSTER] TOPIC   ('p' works too)\n" ++
+    "\n" ++
+    "Quickstart (use a reachable broker and a topic you can write to):\n" ++
+    "  printf 'hello\\n' | kite produce -b localhost:9092 events\n" ++
     "\n" ++
     "Missing topics:\n" ++
     "  If stderr is a terminal and /dev/tty is available, kite prompts there\n" ++
@@ -404,12 +415,10 @@ pub const produce_help =
     "                        padded base64 (including array header values).\n" ++
     "\n" ++
     "Examples:\n" ++
-    "  kite produce events < examples/data/lines.txt\n" ++
-    "  kite produce -b localhost:9092 events < examples/data/lines.txt\n" ++
-    "  kite produce -H 'source: import' events < examples/data/headers.tsv\n" ++
-    "  kite produce --csv --key user_id events < examples/data/events.csv\n" ++
-    "  kite produce @prod events < examples/data/lines.txt\n" ++
-    "  kite produce --txn import-1 events < examples/data/lines.txt\n" ++
+    "  printf 'hello\\n' | kite produce -H 'source: import' events\n" ++
+    "  printf 'user_id,name\\n1,Ada\\n' | kite produce --csv --key user_id events\n" ++
+    "  printf 'hello\\n' | kite produce @prod events\n" ++
+    "  printf 'hello\\n' | kite produce --txn import-1 events\n" ++
     "  printf '%s\\n' '{\"id\":1,\"value\":\"sale\"}' | kite produce --format value events\n" ++
     "  printf '%s\\n' '{\"key\":\"1\",\"value\":\"sale\",\"headers\":{\"src\":\"app\"}}' |\n" ++
     "    kite produce --json events\n" ++
@@ -532,7 +541,7 @@ pub const topic_help =
     config_help;
 
 pub const cluster_usage =
-    "Usage: kite cluster [list|set NAME|init] [OPTIONS]\n" ++
+    "Usage: kite cluster [list|set NAME|init [@NAME]] [OPTIONS]\n" ++
     "Try 'kite cluster --help' for details.\n";
 
 pub const cluster_help =
@@ -542,7 +551,7 @@ pub const cluster_help =
     "  kite cluster                  Interactive picker (terminals only).\n" ++
     "  kite cluster list             Print the clusters in kite.yaml.\n" ++
     "  kite cluster set NAME         Make NAME the current cluster.\n" ++
-    "  kite cluster init             Add a cluster by answering questions.\n" ++
+    "  kite cluster init [@NAME]     Add a cluster by answering questions.\n" ++
     "\n" ++
     "Options:\n" ++
     "  --config FILE         Read this config file instead of searching.\n" ++
@@ -567,6 +576,7 @@ pub const cluster_help =
     "existing name may be overwritten after confirmation) and makes it\n" ++
     "the current cluster. Other protocols, SCRAM, and CA bundle paths\n" ++
     "are set by editing kite.yaml.\n" ++
+    "The name prompt defaults to @NAME, then $KITE_TARGET, if supplied.\n" ++
     "\n" ++
     "The current cluster is stored in $XDG_CONFIG_HOME/kite/current\n" ++
     "(default ~/.config/kite/current) and is used when neither @NAME nor\n" ++
@@ -860,7 +870,7 @@ pub fn parseCluster(alloc: std.mem.Allocator, args: []const []const u8) Result(C
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) return .help;
-        if (arg.len > 0 and arg[0] == '@')
+        if (arg.len > 0 and arg[0] == '@' and parsed.action != .init)
             return .{ .err = "use 'kite cluster set NAME' to switch clusters" };
         if (parseCommon(alloc, &parsed.common, args, &i)) |step| {
             switch (step) {
@@ -1502,7 +1512,7 @@ test "the first argument names the command" {
     // -h / --help with no command asks for the top-level overview.
     try std.testing.expectEqual(SplitResult{ .help = null }, splitCommand(alloc, &.{"--help"}));
     try std.testing.expectEqual(SplitResult{ .help = null }, splitCommand(alloc, &.{"-h"}));
-    try expectSplitErr(splitCommand(alloc, &.{}), "missing command (want produce, consume, cluster, topic, or group)");
+    try std.testing.expectEqual(SplitResult{ .help = null }, splitCommand(alloc, &.{}));
 }
 
 test "leading help and version never return a runnable command" {

@@ -48,8 +48,8 @@ of inactivity. Leader recovery can take up to 500 ms more in this example.
 If `kite consume --follow orders` reports a recreated topic,
 run `kite consume -B --follow orders` to include its first records.
 
-See the [Common recipes](../README.md#common-recipes) section in the main
-README for the canonical cookbook.
+See [Records and pipelines](https://github.com/addisonhuddy/kite/wiki/Records-and-Pipelines)
+for more recipes.
 
 To inspect a broker that exposes only metadata after the handshake, run
 `kite topic list -b localhost:9092`. Listing requires Metadata v12.

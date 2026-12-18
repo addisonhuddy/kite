@@ -849,7 +849,7 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
         .target = common.target,
     }, source) catch |err| switch (err) {
         error.ConfigNotFound => fatal(
-            "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or create kite.properties (searched {s}); see 'kite --help' for the file format",
+            "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or run 'kite cluster init' to create a kite.yaml (searched {s})",
             .{search_path_hint},
         ),
         error.ConfigFileNotFound => fatal("config file '{f}' not found", .{term.escaped(source.requested.?)}),
@@ -862,10 +862,12 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
         error.InvalidSaslMechanism => fatal("invalid sasl.mechanism (want PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512)", .{}),
         error.MissingSaslMechanism => fatal("security.protocol=SASL_* requires sasl.mechanism", .{}),
         error.MissingSaslCredentials => fatal("sasl.mechanism set but sasl.username/sasl.password missing", .{}),
-        error.TargetWithoutFile => fatal(
-            "@NAME requires a properties file (searched {s})",
-            .{search_path_hint},
-        ),
+        error.TargetWithoutFile => {
+            const target = source.target.?;
+            if (!config.validTargetName(target))
+                fatal("'{f}' is not a valid cluster name (letters, digits, '-' and '_' only)", .{term.escaped(target)});
+            fatal("cluster '{s}' requires a config file (searched {s}); run 'kite cluster init @{s}' to create a kite.yaml", .{ target, search_path_hint, target });
+        },
         error.ConfigSyntax => fatal("{f}:{d}: {s}", .{ term.escaped(source.file.?), source.diag.line, source.diag.msg }),
         error.UnknownTarget => unknownTargetFatal(alloc, source),
         error.OutOfMemory => fatal("out of memory", .{}),
@@ -1197,7 +1199,7 @@ fn runCluster(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     const targets = config.listTargets(init.io, alloc, init.environ_map, .{
         .config_path = common.config_path,
     }, &source) catch |err| switch (err) {
-        error.ConfigNotFound => fatal("no config file found (searched {s}); see 'kite --help' for the file format", .{search_path_hint}),
+        error.ConfigNotFound => fatal("no config file found (searched {s}); run 'kite cluster init' to create a kite.yaml", .{search_path_hint}),
         error.ConfigFileNotFound => fatal("config file '{f}' not found", .{term.escaped(source.requested.?)}),
         error.ConfigFileUnreadable => fatal("cannot read config file '{f}'", .{term.escaped(source.requested orelse source.file.?)}),
         error.ConfigSyntax => fatal("{f}:{d}: {s}", .{ term.escaped(source.file.?), source.diag.line, source.diag.msg }),
@@ -1819,6 +1821,11 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
     const io = init.io;
     const env = init.environ_map;
     term.color.enabled = term.detect(io, std.Io.File.stderr(), env);
+    const requested_name = config.requestedTarget(env, common.target);
+    if (requested_name) |name| {
+        if (!config.validTargetName(name))
+            fatal("'{f}' is not a valid cluster name (letters, digits, '-' and '_' only)", .{term.escaped(name)});
+    }
 
     const path = (config.findConfigFile(io, alloc, env, .{ .config_path = common.config_path }) catch
         oom()) orelse
@@ -1853,10 +1860,12 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
     const name = name_blk: {
         var n: usize = 2;
         var default_buf: [64]u8 = undefined;
-        var default: []const u8 = "local";
-        while (hasName(known.items, default)) {
-            default = std.fmt.bufPrint(&default_buf, "local-{d}", .{n}) catch unreachable;
-            n += 1;
+        var default = requested_name orelse "local";
+        if (requested_name == null) {
+            while (hasName(known.items, default)) {
+                default = std.fmt.bufPrint(&default_buf, "local-{d}", .{n}) catch unreachable;
+                n += 1;
+            }
         }
         while (true) {
             const answer = ask(r, alloc, "Cluster name ({s}): ", .{default}) orelse fatal("aborted", .{});
@@ -1916,7 +1925,7 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
 
     // Defensive: the file we just wrote must parse and list cleanly.
     var src2: config.Source = .{};
-    _ = config.listTargets(io, alloc, env, .{ .config_path = path }, &src2) catch |err| switch (err) {
+    _ = config.listTargets(io, alloc, env, .{ .config_path = path, .target = name }, &src2) catch |err| switch (err) {
         error.ConfigSyntax => fatal("{f}:{d}: {s}", .{ term.escaped(path), src2.diag.line, src2.diag.msg }),
         error.OutOfMemory => oom(),
         else => fatal("wrote {s} but it did not re-parse cleanly ({s})", .{ path, @errorName(err) }),
@@ -1927,7 +1936,7 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
         fatal("cannot store current cluster ({s})", .{@errorName(err)});
     if (!common.quiet) {
         done("cluster set to '{s}'", .{name});
-        note("try: kite consume -B TOPIC", .{});
+        note("try: kite consume -B @{s} TOPIC", .{name});
     }
     std.process.exit(0);
 }

@@ -27,8 +27,8 @@ jobs:
       - run: zig fmt --check src build.zig
       - run: zig build
       - run: zig build test
-      - run: scripts/cli-check.sh
       - run: sudo apt-get update && sudo apt-get install -y zsh fish
+      - run: scripts/cli-check.sh
       - run: scripts/completion-check.sh
       - run: zig build -Dtarget=x86_64-linux -p zig-out-release && scripts/check-size.sh zig-out-release/bin/kite
 

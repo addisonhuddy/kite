@@ -46,52 +46,31 @@ source builds, updates, and shell completions.
 
 ## Quickstart
 
-Use brackets for IPv6 brokers, as in `kite topic list -b '[::1]:9092'`.
-For TLS, use a DNS name covered by the broker certificate.
-Named cluster settings override matching environment variables before validation.
+Use a reachable Kafka 4.0+ broker where you can create, read, and write topics.
+If you don't have a broker, [run a local one with Docker](https://github.com/addisonhuddy/kite/wiki/Local-Kafka-and-Troubleshooting#run-a-local-broker).
+Replace `localhost:9092` with your broker's address if needed.
 
-Use a reachable Kafka 4.0+ broker and a fresh topic you can create, read, and
-write. If you don't have a broker, [run a local one with Docker](https://github.com/addisonhuddy/kite/wiki/Local-Kafka-and-Troubleshooting#run-a-local-broker).
+For sh, bash, or zsh:
 
 ```sh
 export BOOTSTRAP_SERVERS=localhost:9092
-kite topic create --if-not-exists kite-quickstart
-printf 'hello\n' | kite produce kite-quickstart
-kite consume -B -n 1 --idle 3s kite-quickstart
+topic=$(mktemp -u kite-quickstart-XXXXXXXX) &&
+  kite topic create "$topic" &&
+  printf 'hello\n' | kite produce "$topic" &&
+  kite consume -B -n 1 --idle 3s "$topic"
 ```
 
-The last command prints `hello` to stdout. Diagnostics and summaries go to
-stderr. `-B` reads existing records; `-n 1` caps the record count and
-`--idle 3s` stops the read if no record arrives.
+In fish, replace the `topic=` line with:
 
-`kite produce` checks for the topic before reading stdin. If it is missing,
-Kite prompts when stderr is a terminal and `/dev/tty` is available, even with
-piped input or `-q`. Otherwise, including when stderr is redirected, Kite
-creates the topic without prompting. This can happen even if stdin is empty
-or the input is invalid. Use `kite produce --require-existing TOPIC` in scripts
-that should fail if a topic is missing instead of prompting or creating it.
+```fish
+set topic (mktemp -u kite-quickstart-XXXXXXXX) &&
+```
 
-Producers use the partition count at startup for the entire stream, including
-retries. After growing a topic, drain and restart all producers together.
-Changing the partition count can move a key and affect ordering.
+Each run creates a fresh topic. The last command prints `hello` to stdout.
+Diagnostics and summaries go to stderr. `-B` reads existing records;
+`-n 1` caps the record count and `--idle 3s` stops the read if no record arrives.
 
 ![Demo: create a topic, produce, consume, list, and delete](examples/demo.gif)
-
-### Consumer limits and recovery
-
-`--max` stops decoding at the last requested record and disables the default
-5 s idle timeout for piped or redirected output. It can wait indefinitely for
-the requested count; pair it with `--idle 3s` to stop early if no record arrives
-for 3 seconds. Independent consumers bound each Fetch by the remaining idle
-time. During leader recovery, metadata and a zero-wait Fetch can take up to
-one extra idle interval, capped at one second. A standalone `--follow` exits
-with an error if the topic ID changes.
-Run again with `-B` to read the replacement topic from the beginning.
-
-Group consumers commit the leader epoch of the last consumed batch. On
-resume and after leader changes, Kite checks known epochs when the broker
-supports OffsetForLeaderEpoch v4. If the epoch ends before the saved position,
-Kite stops so you can investigate log truncation before resetting the group.
 
 ## Commands
 
@@ -146,6 +125,41 @@ or reset group offsets. For Confluent Schema Registry with JSON Schema, use
 
 CSV input accepts a UTF-8 BOM before the header. Column names must be unique,
 and a closing quote must be followed by a comma or the end of the row.
+
+`kite produce` checks for the topic before reading stdin. If it is missing,
+Kite prompts when stderr is a terminal and `/dev/tty` is available, even with
+piped input or `-q`. Otherwise, including when stderr is redirected, Kite
+creates the topic without prompting. This can happen even if stdin is empty
+or the input is invalid. Use `kite produce --require-existing TOPIC` in scripts
+that should fail if a topic is missing instead of prompting or creating it.
+
+### Connecting to brokers
+
+Use brackets for IPv6 brokers, as in `kite topic list -b '[::1]:9092'`.
+For TLS, use a DNS name covered by the broker certificate.
+Named cluster settings override matching environment variables before validation.
+
+### Producer partition changes
+
+Producers use the partition count at startup for the entire stream, including
+retries. After growing a topic, drain and restart all producers together.
+Changing the partition count can move a key and affect ordering.
+
+### Consumer limits and recovery
+
+`--max` stops decoding at the last requested record and disables the default
+5 s idle timeout for piped or redirected output. It can wait indefinitely for
+the requested count; pair it with `--idle 3s` to stop early if no record arrives
+for 3 seconds. Independent consumers bound each Fetch by the remaining idle
+time. During leader recovery, metadata and a zero-wait Fetch can take up to
+one extra idle interval, capped at one second. A standalone `--follow` exits
+with an error if the topic ID changes.
+Run again with `-B` to read the replacement topic from the beginning.
+
+Group consumers commit the leader epoch of the last consumed batch. On
+resume and after leader changes, Kite checks known epochs when the broker
+supports OffsetForLeaderEpoch v4. If the epoch ends before the saved position,
+Kite stops so you can investigate log truncation before resetting the group.
 
 ## Documentation
 

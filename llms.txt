@@ -42,8 +42,8 @@ SSL_TRUSTSTORE_LOCATION         optional PEM CA bundle
 kite cluster                    interactive picker (TTY) or the same output as `list`
 kite cluster list [--json]      list clusters, `*` marks the effective one; never connects
 kite cluster set NAME           store NAME as current (below KITE_TARGET, above `default:`)
-kite cluster init               wizard: add a cluster to kite.yaml by answering questions
-kite -v                         verbose: prints which config sources were used
+kite cluster init [@NAME]       wizard: add a cluster; prompt defaults to @NAME or KITE_TARGET
+kite topic list -v              verbose: prints which config sources were used
 kite update [VERSION]           replace this binary with the latest (or VERSION) GitHub release
 
 ## Produce
