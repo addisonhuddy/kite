@@ -90,6 +90,7 @@ complete -c kite -n '__kite_context "produce p"' -s H -d 'Add a name: value head
 complete -c kite -n '__kite_context "produce p"' -l csv -d 'Read RFC 4180 CSV (--format csv)'
 complete -c kite -n '__kite_context "produce p"' -l key -d 'Use CSV column as record key' -x
 complete -c kite -n '__kite_context "produce p"' -l txn -d 'Produce stdin atomically under transactional ID' -x
+complete -c kite -n '__kite_context "produce p"' -l require-existing -d 'Fail if the topic does not exist'
 
 # consume only.
 complete -c kite -n '__kite_context "consume c"' -s g -l group -d 'Join consumer group' -x

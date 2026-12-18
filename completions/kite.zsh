@@ -93,6 +93,7 @@ _kite() {
                 '--csv[read RFC 4180 CSV (same as --format csv)]' \
                 '--key[use CSV column as record key]:column:' \
                 '--txn[produce stdin atomically under transactional ID]:id:' \
+                '--require-existing[fail if the topic does not exist]' \
                 '*:arg: _kite_clusters @'
             ;;
         update)
