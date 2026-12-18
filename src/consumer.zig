@@ -345,6 +345,7 @@ const group_rebalance_timeout_ms = 30000;
 const group_session_assumed_ms = 45000;
 const group_commit_floor_ms = 1000;
 const group_rpc_min_timeout_ms = 1000;
+const idle_fence_timeout_ms = 250;
 const heartbeat_min_timeout_ms = 50;
 const heartbeat_slack_ms = 100;
 
@@ -1769,8 +1770,10 @@ fn fetchIdleFence(session: *GroupSession, alloc: std.mem.Allocator, out: *std.Io
     opts.fetch_idle_deadline = null;
     if (!std.mem.allEqual(u8, &topic_id, 0)) opts.fetch_topic_id = topic_id;
     session.beginAttempt();
+    session.capDeadline(session.attempt_started.addDuration(.fromMilliseconds(idle_fence_timeout_ms)));
     if (session.recoveryDeadline()) |deadline| session.capDeadline(deadline);
     for (by_leader.values()) |parts| {
+        _ = c.groupRemainingMs() catch break;
         if (opts.stop) |stop| if (stop.load(.acquire)) break;
         if (opts.max_records) |max| if (count.* >= max) break;
         var progress = false;
@@ -2501,6 +2504,7 @@ fn decodeFetch(
     try d.tagBuffer();
     if (throttle_ms > 0) {
         if (!has_records and !has_partition_error) @memset(outcomes, .throttled);
+        if (parts[0].end_offset != null) return outcomes;
         var delay = if (opts.group != null) @min(throttle_ms, c.groupRemainingMs() catch 0) else throttle_ms;
         if (opts.group == null) if (opts.fetch_idle_deadline) |deadline| {
             const remaining = std.Io.Timestamp.now(c.io, .awake).durationTo(deadline).toMilliseconds();

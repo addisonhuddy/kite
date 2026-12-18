@@ -535,6 +535,8 @@ class Handler(socketserver.StreamRequestHandler):
                     size = bytes([length]) if length < 128 else bytes([length % 128 + 128, length // 128])
                     part = pack("ihqqq", self.server.node - 1 if split else 0, fetch_code, end, end, -1) + b"\x00" + pack("i", -1) + size + records + b"\x00"
                     response = b"\x00" * 10 + b"\x02" + text(b"example") + b"\x02" + part + b"\x00\x00"
+                    if broker.mode == "idle-fenced-queued":
+                        response = pack("i", 30000) + response[4:]
                     if connection_test:
                         parts = b""
                         for p in (0, 1):
@@ -671,6 +673,8 @@ def check(mode):
             assert result.returncode == 0 and [r["offset"] for r in rows] == [0], result
             assert len(broker.fetches) == 1 and all(p == 0 and offset == 1 for p, offset, _ in broker.offset_epochs), (broker.fetches, broker.offset_epochs)
             assert broker.offset_epochs, result.stderr
+            delay = broker.commits[0] - broker.fetches[0]
+            assert delay < 0.15, f"fenced Fetch delayed the commit by {delay:.3f}s"
             print("PASS group recovery", mode, flush=True)
             return
         if mode.startswith("epoch-"):
