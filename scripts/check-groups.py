@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Consumer-group checks against the broker started by e2e-docker.sh."""
+import fcntl
 import json
 import os
 from pathlib import Path
 import pty
 import signal
+import struct
 import subprocess
 import sys
+import termios
 import time
 
 kite, directory = sys.argv[1:]
@@ -25,9 +28,10 @@ def rows(text):
     return [json.loads(line) for line in text.splitlines() if line]
 
 
-def terminal(*args):
+def terminal(*args, columns=0):
     master, slave = pty.openpty()
     try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
         result = subprocess.run([kite, *args], stdout=slave, stderr=subprocess.PIPE,
                                 text=True, timeout=90)
         os.close(slave)
@@ -338,6 +342,39 @@ try:
     assert run("group", "describe", "kite-resume").splitlines() == [f"kite-resume\t{topic}\t0\t10\t13\t3\t-\t-"]
     assert any(line.split("\t") == ["kite-resume", "Empty"] for line in run("group", "list").splitlines())
     print("PASS groups terminal columns and piped TSV", flush=True)
+
+    long_group = "orders-inventory-reconciliation-service-production-west"
+    assert len(consume(long_group, topic, "-B", "-n", "10", "--idle", "10s")) == 10
+    describe = ("group", "describe", long_group)
+    narrow = terminal(*describe, columns=80)
+    heading, _, table = narrow.partition("\n")
+    assert heading == f"Group: {long_group} (Empty)", narrow
+    headers = ["TOPIC", "PARTITION", "COMMITTED", "END", "LAG", "MEMBER_ID", "CLIENT_ID"]
+    aligned_table(table, headers)
+    lag_column = table.splitlines()[0].index("LAG")
+    assert lag_column + len("LAG") <= 80 and table.splitlines()[1][lag_column] == "3", narrow
+    assert terminal(*describe) == narrow
+    wide = terminal(*describe, columns=160)
+    aligned_table(wide, ["GROUP", *headers])
+    assert wide.splitlines()[0].index("LAG") >= 80, wide
+    tsv = f"{long_group}\t{topic}\t0\t10\t13\t3\t-\t-\n"
+    assert run(*describe) == terminal(*describe, "--format", "tsv", columns=80) == tsv
+    jsonl = (f'{{"group":"{long_group}","topic":"{topic}","partition":0,'
+             '"committed":10,"end":13,"lag":3,"member_id":"","client_id":""}\n')
+    assert run(*describe, "--json") == terminal(*describe, "--json", columns=80) == jsonl
+    print("PASS group describe fits LAG on 80-column terminals and preserves wide, TSV, and JSON output", flush=True)
+
+    long_topic = "t" * 64
+    run("topic", "create", "-p", "1", long_topic)
+    produce(long_topic, 0, 2)
+    assert len(consume(long_group, long_topic, "-B", "-n", "1", "--idle", "10s")) == 1
+    vertical = terminal(*describe, columns=80)
+    assert vertical == (
+        f"Group: {long_group} (Empty)\n"
+        f"TOPIC: {topic}\nPARTITION: 0\nCOMMITTED: 10\nEND: 13\nLAG: 3\nMEMBER_ID: -\nCLIENT_ID: -\n\n"
+        f"TOPIC: {long_topic}\nPARTITION: 0\nCOMMITTED: 1\nEND: 2\nLAG: 1\nMEMBER_ID: -\nCLIENT_ID: -\n"
+    ), vertical
+    print("PASS group describe uses a vertical layout for a long topic on an 80-column terminal", flush=True)
 
     scale = "kite-group-scale"
     run("topic", "create", "-p", "6", scale)

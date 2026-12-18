@@ -1685,9 +1685,16 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
             }
         }
     }
-    if (!as_json) writeGroupTable(8, outw, .{ "GROUP", "TOPIC", "PARTITION", "COMMITTED", "END", "LAG", "MEMBER_ID", "CLIENT_ID" }, human_rows.items, tty) catch stdoutFailed();
+    const state_text = if (tty or !opts.common.quiet) terminalText(alloc, described.state) else "";
+    const terminal_columns = if (tty) term.columns(.stdout()) orelse 80 else null;
+    const compact = if (!as_json)
+        writeGroupDescription(outw, human_rows.items, group_text, state_text, terminal_columns) catch stdoutFailed()
+    else
+        false;
     outw.flush() catch stdoutFailed();
-    if (!opts.common.quiet) note("{s}: {s}, {d} partition(s)", .{ group_text, terminalText(alloc, described.state), reported });
+    if (!opts.common.quiet) {
+        if (compact) note("{d} partition(s)", .{reported}) else note("{s}: {s}, {d} partition(s)", .{ group_text, state_text, reported });
+    }
     std.process.exit(0);
 }
 
@@ -1714,23 +1721,97 @@ test "group text escapes row separators and terminal controls but preserves UTF-
 }
 
 fn writeGroupTable(comptime columns: usize, writer: *std.Io.Writer, headers: [columns][]const u8, rows: []const [columns][]const u8, tty: bool) !void {
+    try writeGroupTableRows(columns, writer, headers, rows, if (tty) groupTableWidths(columns, headers, rows) else null, 0);
+}
+
+fn groupCellWidth(cell: []const u8) usize {
+    var codepoints = std.unicode.Utf8View.initUnchecked(cell).iterator();
+    var width: usize = 0;
+    var previous_width: usize = 0;
+    var previous_emoji = false;
+    var joined = false;
+    while (codepoints.nextCodepoint()) |cp| {
+        const emoji_base = cp >= 0x1f300 and cp <= 0x1faff;
+        const cp_width: usize = if (emoji_base) (if (joined) 0 else 2) else switch (cp) {
+            0x0300...0x036f,
+            0x1ab0...0x1aff,
+            0x200d,
+            0x20d0...0x20ff,
+            0xfe00...0xfe0e,
+            0xfe20...0xfe2f,
+            => 0,
+            0xfe0f => @intFromBool(previous_width == 1),
+            0x1100...0x115f,
+            0x2329...0x232a,
+            0x2e80...0x303e,
+            0x3040...0xa4cf,
+            0xac00...0xd7a3,
+            0xf900...0xfaff,
+            0xfe10...0xfe19,
+            0xfe30...0xfe6f,
+            0xff01...0xff60,
+            0xffe0...0xffe6,
+            0x20000...0x3fffd,
+            => 2,
+            else => 1,
+        };
+        width += cp_width;
+        previous_width = if (cp == 0xfe0f) 0 else cp_width;
+        if (cp_width != 0) previous_emoji = emoji_base or cp == 0xfe0f;
+        joined = cp == 0x200d and previous_emoji;
+    }
+    return width;
+}
+
+fn groupTableWidths(comptime columns: usize, headers: [columns][]const u8, rows: []const [columns][]const u8) [columns]usize {
     var widths: [columns]usize = undefined;
     for (headers, 0..) |header, i| widths[i] = header.len;
-    if (tty) {
-        for (rows) |row| for (row, 0..) |cell, i| {
-            widths[i] = @max(widths[i], cell.len);
-        };
-    }
-    const header_rows: []const [columns][]const u8 = if (tty) &.{headers} else &.{};
+    for (rows) |row| for (row, 0..) |cell, i| {
+        widths[i] = @max(widths[i], groupCellWidth(cell));
+    };
+    return widths;
+}
+
+fn writeGroupTableRows(comptime columns: usize, writer: *std.Io.Writer, headers: [columns][]const u8, rows: []const [columns][]const u8, widths: ?[columns]usize, first_column: usize) !void {
+    const header_rows: []const [columns][]const u8 = if (widths != null) &.{headers} else &.{};
     for ([_][]const [columns][]const u8{ header_rows, rows }) |section| for (section) |row| {
-        for (row, 0..) |cell, i| {
+        for (row[first_column..], first_column..) |cell, i| {
             try writer.writeAll(cell);
             if (i + 1 < columns) {
-                if (tty) try writer.splatByteAll(' ', widths[i] - cell.len + 2) else try writer.writeByte('\t');
+                if (widths) |w| try writer.splatByteAll(' ', w[i] - groupCellWidth(cell) + 2) else try writer.writeByte('\t');
             }
         }
         try writer.writeByte('\n');
     };
+}
+
+const group_description_headers: [8][]const u8 = .{ "GROUP", "TOPIC", "PARTITION", "COMMITTED", "END", "LAG", "MEMBER_ID", "CLIENT_ID" };
+
+fn writeGroupDescription(writer: *std.Io.Writer, rows: []const [8][]const u8, group: []const u8, state: []const u8, terminal_columns: ?u16) !bool {
+    const headers = group_description_headers;
+    const widths = if (terminal_columns != null) groupTableWidths(headers.len, headers, rows) else null;
+    if (widths) |w| {
+        const lag_column = 5;
+        var compact_lag_end = w[lag_column];
+        for (w[1..lag_column]) |width| compact_lag_end += width + 2;
+        const full_lag_end = w[0] + 2 + compact_lag_end;
+        if (full_lag_end > terminal_columns.?) {
+            try writer.print("Group: {s} ({s})\n", .{ group, state });
+            if (compact_lag_end <= terminal_columns.?) {
+                try writeGroupTableRows(headers.len, writer, headers, rows, widths, 1);
+            } else {
+                for (rows, 0..) |row, i| {
+                    if (i != 0) try writer.writeByte('\n');
+                    for (headers[1..], row[1..]) |header, cell| {
+                        try writer.print("{s}: {s}\n", .{ header, cell });
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    try writeGroupTableRows(headers.len, writer, headers, rows, widths, 0);
+    return false;
 }
 
 test "group tables align terminal headers and rows and preserve piped TSV" {
@@ -1769,6 +1850,93 @@ test "group tables align terminal headers and rows and preserve piped TSV" {
     try std.testing.expectEqualStrings("", output.written());
     var full = std.Io.Writer.fixed(&.{});
     try std.testing.expectError(error.WriteFailed, writeGroupTable(2, &full, .{ "GROUP", "STATE" }, &.{}, true));
+}
+
+test "group description moves the group above the table only when lag would not fit" {
+    const group = "orders-inventory-reconciliation-service-production-west";
+    const rows: []const [8][]const u8 = &.{
+        .{ group, "events", "0", "10", "13", "3", "-", "-" },
+        .{ group, "events", "1", "2", "1234567890", "1234567888", "member", "client" },
+    };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    try std.testing.expect(try writeGroupDescription(&output.writer, rows, group, "Stable", 80));
+    try std.testing.expectEqualStrings(
+        "Group: " ++ group ++ " (Stable)\n" ++
+            "TOPIC   PARTITION  COMMITTED  END         LAG         MEMBER_ID  CLIENT_ID\n" ++
+            "events  0          10         13          3           -          -\n" ++
+            "events  1          2          1234567890  1234567888  member     client\n",
+        output.written(),
+    );
+    output.clearRetainingCapacity();
+    try std.testing.expect(!try writeGroupDescription(&output.writer, rows, group, "Stable", 160));
+    var wide: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer wide.deinit();
+    try writeGroupTable(8, &wide.writer, group_description_headers, rows, true);
+    try std.testing.expectEqualStrings(wide.written(), output.written());
+    output.clearRetainingCapacity();
+    try std.testing.expect(!try writeGroupDescription(&output.writer, rows, group, "Stable", null));
+    try std.testing.expectEqualStrings(
+        group ++ "\tevents\t0\t10\t13\t3\t-\t-\n" ++
+            group ++ "\tevents\t1\t2\t1234567890\t1234567888\tmember\tclient\n",
+        output.written(),
+    );
+}
+
+test "group descriptions measure multibyte names in terminal cells" {
+    const group = "é" ** 18 ++ "猫";
+    const rows: []const [8][]const u8 = &.{.{ group, "events", "0", "10", "13", "3", "-", "-" }};
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    try std.testing.expect(!try writeGroupDescription(&output.writer, rows, group, "Empty", 60));
+    try std.testing.expectEqualStrings(
+        "GROUP                 TOPIC   PARTITION  COMMITTED  END  LAG  MEMBER_ID  CLIENT_ID\n" ++
+            group ++ "  events  0          10         13   3    -          -\n",
+        output.written(),
+    );
+    output.clearRetainingCapacity();
+    try std.testing.expect(try writeGroupDescription(&output.writer, rows, group, "Empty", 59));
+}
+
+test "emoji and combining marks keep lag values aligned with the header" {
+    const emoji = "😀" ** 20;
+    const combining = "e\u{0301}" ** 20;
+    const heart = "❤\u{fe0f}" ** 20;
+    const text_heart = "❤\u{fe0e}" ** 20;
+    const family = "👨\u{200d}👩\u{200d}👧" ** 10;
+    const joined_text = "a\u{200d}b" ** 20;
+    const joined_heart = "❤\u{fe0f}\u{200d}🔥" ** 10;
+    const joined_emoji_and_text = "😀\u{200d}b" ** 14;
+    const cases = [_]struct { group: []const u8, group_width: usize, columns: u16, compact: bool, lag_index: usize }{
+        .{ .group = emoji, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
+        .{ .group = emoji, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
+        .{ .group = combining, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
+        .{ .group = combining, .group_width = 20, .columns = 160, .compact = false, .lag_index = 68 },
+        .{ .group = heart, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
+        .{ .group = heart, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
+        .{ .group = text_heart, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
+        .{ .group = family, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
+        .{ .group = family, .group_width = 20, .columns = 160, .compact = false, .lag_index = 68 },
+        .{ .group = joined_text, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
+        .{ .group = joined_text, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
+        .{ .group = joined_heart, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
+        .{ .group = joined_emoji_and_text, .group_width = 42, .columns = 80, .compact = true, .lag_index = 46 },
+    };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    for (cases) |case| {
+        const rows: []const [8][]const u8 = &.{.{ case.group, "kite-group-resume", "0", "1", "13", "12", "-", "-" }};
+        try std.testing.expectEqual(case.compact, try writeGroupDescription(&output.writer, rows, case.group, "Empty", case.columns));
+        var lines = std.mem.tokenizeScalar(u8, output.written(), '\n');
+        if (case.compact) _ = lines.next().?;
+        const header = lines.next().?;
+        const row = lines.next().?;
+        const value_index = std.mem.indexOf(u8, row, "12").?;
+        const value_cell = if (case.compact) value_index else value_index - case.group.len + case.group_width;
+        try std.testing.expectEqual(case.lag_index, std.mem.indexOf(u8, header, "LAG").?);
+        try std.testing.expectEqual(case.lag_index, value_cell);
+        output.clearRetainingCapacity();
+    }
 }
 
 fn groupLag(committed: i64, end: ?i64) ?i64 {

@@ -191,7 +191,7 @@ pub const Stats = struct {
         if (!force and s.shown and s.last_render.durationTo(now).toNanoseconds() < 250_000_000) return;
         s.last_render = now;
         var line: [384]u8 = undefined;
-        const cols = term.columns(.stderr());
+        const cols = term.columns(.stderr()) orelse 80;
         const text = s.progressLine(&line, now, cols) catch return;
         std.debug.print("{s}", .{text});
         s.shown = true;

@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 
 pub const bold = "\x1b[1m";
 pub const dim = "\x1b[2m";
@@ -200,14 +199,13 @@ pub fn detect(io: std.Io, file: std.Io.File, env: *const std.process.Environ.Map
     return file.isTty(io) catch false;
 }
 
-pub fn columns(file: std.Io.File) usize {
+pub fn columns(file: std.Io.File) ?u16 {
+    const posix = std.posix;
+    if (!@hasDecl(posix.system, "ioctl") or @TypeOf(posix.system.ioctl) == void) return null;
     var size: std.posix.winsize = undefined;
-    const ok = switch (builtin.os.tag) {
-        .linux => std.os.linux.errno(std.os.linux.ioctl(file.handle, std.os.linux.T.IOCGWINSZ, @intFromPtr(&size))) == .SUCCESS,
-        .macos => std.c.ioctl(file.handle, std.posix.T.IOCGWINSZ, &size) == 0,
-        else => false,
-    };
-    return if (ok and size.col != 0) size.col else 80;
+    const result = posix.system.ioctl(file.handle, @intCast(posix.T.IOCGWINSZ), @intFromPtr(&size));
+    if (posix.errno(result) != .SUCCESS) return null;
+    return if (size.col == 0) null else size.col;
 }
 
 fn appendStyled(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, enabled: bool, code: []const u8, text: []const u8) !void {
