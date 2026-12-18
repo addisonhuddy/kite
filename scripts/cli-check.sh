@@ -397,6 +397,8 @@ run_case cluster-properties-file 0 empty "defines no clusters" cluster list
 rm "$TMP/work/kite.properties"
 cat >"$TMP/work/kite.yaml" <<'EOF'
 default: dev
+defaults:
+  linger.ms: 20
 clusters:
   dev:
     bootstrap.servers: dev:2
@@ -460,7 +462,7 @@ def delete_case(name, args, expected, *, target="", diagnostic=None, prompt=True
     if (os.waitstatus_to_exitcode(status) != 1 or expected not in text
             or ("[y/N]" in text) != prompt
             or ("topics were not deleted" in text) != prompt
-            or (diagnostic is not None and diagnostic not in text)
+            or (diagnostic is not None and diagnostic not in text.splitlines())
             or "delete-test-user" in text or "delete-test-password" in text):
         sys.exit(f"FAIL {name}: {text}")
     print(f"PASS {name}")
@@ -476,7 +478,7 @@ delete_case("delete-explicit", ["@prod", "orders"],
             "Delete 'orders' on @prod (prod:3) and all its records? [y/N]", target="dev")
 delete_case("delete-bootstrap-override", ["@prod", "-b", "override:4,backup:5", "-v", "orders", "other"],
             "Delete 'orders', 'other' on @prod (override:4, backup:5; -b override) and all their records? [y/N]",
-            diagnostic="kite: config from flags > environment > ./kite.yaml")
+            diagnostic="kite: config from flags > @prod (./kite.yaml) > environment > ./kite.yaml (shared)")
 delete_case("delete-unknown", ["@unknown", "orders"],
             "no cluster 'unknown' in ./kite.yaml (available: dev, prod)", prompt=False)
 with Path("kite.yaml").open("ab") as config:

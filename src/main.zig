@@ -771,15 +771,24 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
     };
     cfg.verbose = common.verbose;
     if (common.verbose) {
-        std.debug.print("kite: config from {s}{s}{s}{s}{s}\n", .{
-            if (source.flags) "flags" else "",
-            if (source.flags and (source.env or source.file != null)) " > " else "",
-            if (source.env) "environment" else "",
-            if (source.env and source.file != null) " > " else "",
-            if (source.file) |f| f else if (!source.env and !source.flags) "(nothing)" else "",
-        });
-        if (source.env and source.file != null) std.debug.print("kite: (env overrides file)\n", .{});
-        if (source.target) |t| std.debug.print("kite: cluster '{s}'\n", .{t});
+        const file = if (source.file) |path| terminalText(alloc, path) else null;
+        var layers: std.ArrayListUnmanaged([]const u8) = .empty;
+        if (source.flags) layers.append(alloc, "flags") catch oom();
+        if (source.target) |target| {
+            const layer = std.fmt.allocPrint(alloc, "@{s} ({s})", .{ terminalText(alloc, target), file.? }) catch oom();
+            layers.append(alloc, layer) catch oom();
+        }
+        if (source.env) layers.append(alloc, "environment") catch oom();
+        if (file) |path| {
+            if (source.target == null) {
+                layers.append(alloc, path) catch oom();
+            } else if (std.mem.indexOfScalar(config.Origin, &source.origins.values, .file) != null) {
+                const layer = std.fmt.allocPrint(alloc, "{s} (shared)", .{path}) catch oom();
+                layers.append(alloc, layer) catch oom();
+            }
+        }
+        const trace = if (layers.items.len == 0) "(nothing)" else std.mem.join(alloc, " > ", layers.items) catch oom();
+        std.debug.print("kite: config from {s}\n", .{trace});
     }
     return cfg;
 }
