@@ -144,6 +144,11 @@ pub const Stats = struct {
         return @min(columns -| 1, 59, buffer_size -| control_bytes);
     }
 
+    fn fitTopic(topic: []const u8, limit: usize) struct { []const u8, []const u8 } {
+        const ellipsis = if (topic.len > limit and limit >= 4) "..." else "";
+        return .{ topic[0..@min(topic.len, limit - ellipsis.len)], ellipsis };
+    }
+
     fn waitingLine(buf: []u8, columns: usize, color: bool, topic: []const u8, waiting: Waiting, elapsed: i128, secs: f64) ![]const u8 {
         const clear = "\r\x1b[K";
         const cyan = if (color) term.cyan else "";
@@ -177,8 +182,7 @@ pub const Stats = struct {
             const topic_limit = limit -| (body_len + 2);
             if (i != variants.len - 1 and topic.len > topic_limit) continue;
             if (body_len > limit) break;
-            const ellipsis = if (topic.len > topic_limit and topic_limit >= 4) "..." else "";
-            const name = topic[0..@min(topic.len, topic_limit - ellipsis.len)];
+            const name, const ellipsis = fitTopic(topic, topic_limit);
             return std.fmt.bufPrint(buf, "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
                 clear, cyan,          name,           ellipsis,      reset, if (name.len > 0) "  " else "",
                 dim,   variant.label, variant.detail, variant.frame, reset, time,
@@ -204,12 +208,14 @@ pub const Stats = struct {
                 clear, cyan, topic, reset, bold, count, reset, bold, msg_rate, reset, bold, byte_rate, reset, detail, time,
             });
         }
-        const compact_len = "  ".len + count.len + " msgs  ".len +
+        const compact_len = count.len + " msgs  ".len +
             msg_rate.len + " msg/s  ".len + byte_rate.len + "/s".len + time.len;
-        if (topic.len + compact_len <= limit) {
-            const detail = if (topic.len + compact_len + offset.len <= limit) offset else "";
-            return std.fmt.bufPrint(buf, "{s}{s}{s}{s}  {s}{s}{s} msgs  {s}{s}{s} msg/s  {s}{s}{s}/s{s}{s}", .{
-                clear, cyan, topic, reset, bold, count, reset, bold, msg_rate, reset, bold, byte_rate, reset, detail, time,
+        if (compact_len <= limit) {
+            const name, const ellipsis = fitTopic(topic, limit -| (compact_len + 2));
+            const sep = if (name.len > 0) "  " else "";
+            const detail = if (name.len + ellipsis.len + sep.len + compact_len + offset.len <= limit) offset else "";
+            return std.fmt.bufPrint(buf, "{s}{s}{s}{s}{s}{s}{s}{s}{s} msgs  {s}{s}{s} msg/s  {s}{s}{s}/s{s}{s}", .{
+                clear, cyan, name, ellipsis, reset, sep, bold, count, reset, bold, msg_rate, reset, bold, byte_rate, reset, detail, time,
             });
         }
         const total_len = count.len + " msgs".len;
@@ -419,6 +425,13 @@ test "throughput drops padding before rates and elapsed time" {
     var buf: [256]u8 = undefined;
     const compact = try Stats.throughputLine(&buf, 120, false, "project-production-events", "1", "1", "23 B", "  offset 0", 12.7);
     try std.testing.expectEqualStrings("\r\x1b[Kproject-production-events  1 msgs  1 msg/s  23 B/s  12.7s", compact);
+    try std.testing.expect(compact.len - "\r\x1b[K".len < 60);
+}
+
+test "throughput ellipsizes a long topic before dropping rates and elapsed time" {
+    var buf: [256]u8 = undefined;
+    const compact = try Stats.throughputLine(&buf, 120, false, "project-production-orders-fulfillment-events", "1", "1", "23 B", "  offset 0", 12.7);
+    try std.testing.expectEqualStrings("\r\x1b[Kproject-production-order...  1 msgs  1 msg/s  23 B/s  12.7s", compact);
     try std.testing.expect(compact.len - "\r\x1b[K".len < 60);
 }
 
