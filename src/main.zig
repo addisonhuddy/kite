@@ -1542,7 +1542,7 @@ fn groupCellWidth(cell: []const u8) usize {
     var joined = false;
     while (codepoints.nextCodepoint()) |cp| {
         const emoji_base = cp >= 0x1f300 and cp <= 0x1faff;
-        const cp_width: usize = if (joined) 0 else if (emoji_base) 2 else switch (cp) {
+        const cp_width: usize = if (emoji_base) (if (joined) 0 else 2) else switch (cp) {
             0x0300...0x036f,
             0x1ab0...0x1aff,
             0x200d,
@@ -1716,6 +1716,7 @@ test "emoji and combining marks keep lag values aligned with the header" {
     const family = "👨\u{200d}👩\u{200d}👧" ** 10;
     const joined_text = "a\u{200d}b" ** 20;
     const joined_heart = "❤\u{fe0f}\u{200d}🔥" ** 10;
+    const joined_emoji_and_text = "😀\u{200d}b" ** 14;
     const cases = [_]struct { group: []const u8, group_width: usize, columns: u16, compact: bool, lag_index: usize }{
         .{ .group = emoji, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
         .{ .group = emoji, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
@@ -1729,6 +1730,7 @@ test "emoji and combining marks keep lag values aligned with the header" {
         .{ .group = joined_text, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
         .{ .group = joined_text, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
         .{ .group = joined_heart, .group_width = 20, .columns = 80, .compact = false, .lag_index = 68 },
+        .{ .group = joined_emoji_and_text, .group_width = 42, .columns = 80, .compact = true, .lag_index = 46 },
     };
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
