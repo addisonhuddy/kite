@@ -1633,21 +1633,12 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         }
         fetch_opts.fetch_wait_ms = @min(c.cfg.fetch_max_wait_ms, @min(@max(50, session.interval), remaining - @min(1000, remaining / 2)));
         if (session.idleDeadline()) |deadline| {
-            if (std.Io.Timestamp.now(c.io, .awake).nanoseconds < deadline.nanoseconds) {
-                if (deadline.nanoseconds <= c.group_deadline.?.nanoseconds) fetch_opts.fetch_idle_deadline = deadline;
-            } else {
-                if (session.idleReady()) break;
-                // Assignment setup can use the window. Check for queued records without long-polling.
-                fetch_opts.fetch_wait_ms = 0;
-            }
+            if (std.Io.Timestamp.now(c.io, .awake).nanoseconds >= deadline.nanoseconds) break;
+            if (deadline.nanoseconds <= c.group_deadline.?.nanoseconds) fetch_opts.fetch_idle_deadline = deadline;
         }
         var progress = false;
         const outcomes = fetchLeader(c, arena.allocator(), fetch_opts, parts.items, out, &scratch, &count, &progress) catch |err| {
-            if (err == error.FetchIdleExpired or err == error.FetchTimedOut) {
-                for (parts.items) |part| part.cursor.initial_fetch_pending = false;
-                session.position_fetch_due = false;
-                continue;
-            }
+            if (err == error.FetchIdleExpired or err == error.FetchTimedOut) break;
             if (err == error.WaitHookAborted) {
                 try out.flush();
                 if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;

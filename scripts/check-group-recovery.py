@@ -4,6 +4,7 @@ import json
 import concurrent.futures
 import contextlib
 import os
+import signal
 import socketserver
 import ssl
 import struct
@@ -255,7 +256,7 @@ class Handler(socketserver.StreamRequestHandler):
                     return
                 if api == 68 and broker.mode == "no-join-heartbeat":
                     return
-                split = broker.mode in ("healthy", "partition-bound", "follow-partition", "reset-fair")
+                split = broker.mode in ("healthy", "partition-bound", "follow-partition", "reset-fair", "idle-late-other-broker")
                 connection_test = broker.mode.endswith("-connection")
                 paired = split or connection_test
                 if api == 3 and split and broker.fetch_old_fault and not (broker.mode == "follow-partition" and time.monotonic() - broker.started >= 50):
@@ -264,6 +265,13 @@ class Handler(socketserver.StreamRequestHandler):
                     broker.fetch_nodes.append(self.server.node)
                     if self.server.node == 1 and broker.mode != "reset-fair" and not (broker.mode == "follow-partition" and time.monotonic() - broker.started >= 50):
                         broker.fetch_old_fault = True
+                        if broker.mode == "idle-late-other-broker":
+                            broker.consumer.send_signal(signal.SIGSTOP)
+                            try:
+                                time.sleep(0.3)
+                            finally:
+                                broker.consumer.send_signal(signal.SIGCONT)
+                            return
                         time.sleep(1.1)
                         return
                 elapsed = time.monotonic() - broker.delivered if broker.delivered else 0
@@ -443,7 +451,8 @@ class Handler(socketserver.StreamRequestHandler):
                         epoch = -1 if broker.mode == "epoch-unknown" else 0
                         response = response[:-25] + pack("iqi", 0, 5, epoch) + bytes(9)
                     if paired:
-                        offsets = b"".join(pack("iqi", p, -1, -1) + b"\x00" * 4 for p in (0, 1))
+                        offset = 0 if broker.mode == "idle-late-other-broker" else -1
+                        offsets = b"".join(pack("iqi", p, offset, -1) + b"\x00" * 4 for p in (0, 1))
                         response = b"\x00" * 4 + b"\x02" + text(b"g") + b"\x02" + text(b"example") + b"\x03" + offsets + b"\x00" * 5
                 elif api == 2:
                     code = 6 if broker.mode == "adoption" and adopting else 0
@@ -576,7 +585,7 @@ def check(mode):
             ssl_ctx, cert_path = make_tls_context(tmpdir)
             extra_env = {"SECURITY_PROTOCOL": "SSL", "SSL_TRUSTSTORE_LOCATION": cert_path}
         broker = stack.enter_context(Broker(mode.removesuffix("-legacy"), ssl_context=ssl_ctx))
-        if mode in ("leader", "healthy", "partition-bound", "follow-partition", "reset-fair", "short-heartbeat-coord-failover", "short-heartbeat-rediscover-alt-broker", "short-heartbeat-rediscover-silent-broker") or mode.startswith("position-"):
+        if mode in ("leader", "healthy", "partition-bound", "follow-partition", "reset-fair", "idle-late-other-broker", "short-heartbeat-coord-failover", "short-heartbeat-rediscover-alt-broker", "short-heartbeat-rediscover-silent-broker") or mode.startswith("position-"):
             broker.secondary = stack.enter_context(Broker(mode, broker))
             threading.Thread(target=broker.secondary.serve_forever, daemon=True).start()
         if mode == "position-slow-leaders":
@@ -584,7 +593,9 @@ def check(mode):
             broker.tertiary.node = 3
             threading.Thread(target=broker.tertiary.serve_forever, daemon=True).start()
         threading.Thread(target=broker.serve_forever, daemon=True).start()
-        if mode == "throttle-idle":
+        if mode == "idle-late-other-broker":
+            flags = ["--idle", "100ms"]
+        elif mode == "throttle-idle":
             flags = ["--idle", "200ms"]
         elif mode in ("reset", "reset-fail"):
             flags = ["--idle", "2m", "-n", "1"]
@@ -607,17 +618,31 @@ def check(mode):
         else:
             flags = ["--idle", "20s", "-n", "1"]
         host = "localhost" if mode.endswith("-tls") else "127.0.0.1"
-        result = subprocess.run(
-            [sys.argv[1], "consume", *([] if mode == "throttle-idle" or mode.endswith("-legacy") else ["-g", "g"]), *([] if mode == "position-latest" else ["-B"]), *flags, "--json", "example"],
-            env={**os.environ, "BOOTSTRAP_SERVERS": f"{host}:{broker.server_address[1]}", **extra_env},
-            capture_output=True, text=True, timeout=65,
-        )
+        args = [sys.argv[1], "consume", *([] if mode == "throttle-idle" or mode.endswith("-legacy") else ["-g", "g"]), *([] if mode == "position-latest" else ["-B"]), *flags, "--json", "example"]
+        env = {**os.environ, "BOOTSTRAP_SERVERS": f"{host}:{broker.server_address[1]}", **extra_env}
+        if mode == "idle-late-other-broker":
+            with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as consumer:
+                broker.consumer = consumer
+                try:
+                    stdout, stderr = consumer.communicate(timeout=5)
+                finally:
+                    if consumer.poll() is None:
+                        consumer.kill()
+                        consumer.wait()
+                result = subprocess.CompletedProcess(args, consumer.returncode, stdout, stderr)
+        else:
+            result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=65)
         broker.shutdown()
         if broker.secondary:
             broker.secondary.shutdown()
         if broker.tertiary:
             broker.tertiary.shutdown()
         rows = [json.loads(line) for line in result.stdout.splitlines()]
+        if mode == "idle-late-other-broker":
+            assert result.returncode == 0 and not rows and not broker.commits, (result, broker.commits)
+            assert broker.fetch_nodes == [1], broker.fetch_nodes
+            print("PASS group recovery", mode, flush=True)
+            return
         if mode.startswith("epoch-"):
             expected = [] if mode == "epoch-unknown" else [(b"example", 0, 1, 0)]
             assert broker.epoch_queries == expected, (broker.epoch_queries, result.stderr)
@@ -776,6 +801,9 @@ def check(mode):
             assert broker.epochs[0] == 0 and all(e == 1 for e in broker.epochs[1:]), broker.epochs
         print(f"PASS group recovery {mode}", flush=True)
 
+
+if len(sys.argv) == 2:
+    check("idle-late-other-broker")
 
 with concurrent.futures.ThreadPoolExecutor() as pool:
     list(pool.map(check, sys.argv[2:] or ("epoch-divergent", "epoch-resume", "epoch-unknown", "position-slow-leaders", "position-backlog", "position-latest", "position-timeout", "partition-connection", "partition-connection-legacy", "request-connection", "transport-connection", "assignment", "leader", "healthy", "short-heartbeat", "short-heartbeat-slow-coordinator", "short-heartbeat-slow-107ms", "short-heartbeat-slow-125ms", "short-heartbeat-slow-130ms", "short-heartbeat-slow-350ms", "short-heartbeat-slow-125ms-revoke", "short-heartbeat-slow-leader", "short-heartbeat-session", "short-heartbeat-session-slow-leader", "short-heartbeat-lost-reply", "short-heartbeat-lost-reply-tls", "short-heartbeat-lost-reply-below-min", "short-heartbeat-lost-reply-after-slow", "short-heartbeat-fragmented-reply", "short-heartbeat-1000ms-slow", "short-heartbeat-fence-during-fetch", "short-heartbeat-fence-commit-backoff", "short-heartbeat-revoke-during-fetch", "short-heartbeat-coord-failover", "short-heartbeat-rediscover-alt-broker", "short-heartbeat-rediscover-silent-broker", "short-heartbeat-slow-metadata", "short-heartbeat-metadata-fallback-socket", "short-heartbeat-slow-offset-fetch", "short-heartbeat-1ms", "short-heartbeat-2ms", "partition-bound", "reset", "reset-fail", "reset-fair", "throttle-idle", "adoption", "metadata", "offsets", "idle-confirmed", "idle-unconfirmed", "bounded", "commit-bound", "follow-commit", "follow-fetch", "follow-partition", "follow-coordinator", "no-join", "no-join-heartbeat", "follow-join")))
