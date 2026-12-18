@@ -83,6 +83,13 @@ resume and after leader changes, Kite checks known epochs when the broker
 supports OffsetForLeaderEpoch v4. If the epoch ends before the saved position,
 Kite stops so you can investigate log truncation before resetting the group.
 
+With `--group` and `--idle`, Kite snapshots end offsets before the first
+assignment starts the idle clock. If assignment setup uses up the window before
+any Fetch is sent, Kite makes a bounded zero-wait check for queued records below
+those offsets. Records at or beyond the snapshot are left for a later read.
+If a partition has no usable snapshot, Kite skips its fallback check and warns
+on stderr that queued records were deferred.
+
 ## Commands
 
 | Command | Use it to |

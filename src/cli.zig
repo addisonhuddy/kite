@@ -418,6 +418,9 @@ pub const consume_help =
     "With --group, resume committed offsets; -B applies only without a commit.\n" ++
     "Group idle time starts with the first assignment heartbeat, including an\n" ++
     "empty assignment; a member with zero partitions exits after that window.\n" ++
+    "With --group and --idle, if setup uses up the window before any Fetch,\n" ++
+    "Kite makes a bounded zero-wait check for records below pre-assignment end\n" ++
+    "offsets. It warns on stderr and skips partitions without a usable snapshot.\n" ++
     "Commits mean records reached stdout, not that a downstream reader processed\n" ++
     "them. Failed output is not committed; records may be replayed after a crash.\n" ++
     "Drain stdout within the group session timeout (45s default), or the broker\n" ++

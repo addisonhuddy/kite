@@ -91,7 +91,10 @@ pub const Cursor = struct {
 const ListPart = struct {
     pidx: i32,
     cursor: *Cursor,
+    idle_fence: bool = false,
 };
+
+const failed_idle_fence_offset = -2;
 
 const FetchPart = struct {
     pidx: i32,
@@ -474,7 +477,7 @@ const GroupSession = struct {
         return now.nanoseconds >= deadline.nanoseconds and s.idleReady();
     }
 
-    fn captureIdleFence(s: *GroupSession, alloc: std.mem.Allocator) !void {
+    fn captureIdleFence(s: *GroupSession) !void {
         if (!s.opts.idle_fence or s.idle_fence_topic_id != null) return;
         // A snapshot taken after the assignment heartbeat could include late records.
         s.idle_fence_topic_id = s.c.topic_id;
@@ -489,11 +492,27 @@ const GroupSession = struct {
         }
         const saved_err = s.c.err_ctx;
         defer s.c.err_ctx = saved_err;
-        s.beginRound();
-        s.capDeadline(s.attempt_started.addDuration(.fromMilliseconds(500)));
-        listOffsetsOnce(s.c, alloc, s.opts.topic, s.idle_fence.items, .latest, s.opts.isolation) catch |err| {
-            if (err == error.OutOfMemory) return err;
-        };
+        var arena = std.heap.ArenaAllocator.init(s.c.alloc);
+        defer arena.deinit();
+        var retry: client.Retry = .{};
+        while (true) {
+            listOffsetsOnce(s.c, arena.allocator(), s.opts.topic, s.idle_fence.items, .latest, s.opts.isolation, true) catch |err| {
+                if (err != error.RetryFetch) return err;
+                if (!try retry.pauseOrAbort(s.c)) return;
+                s.c.refreshMetadata(s.opts.topic) catch |refresh_err| switch (refresh_err) {
+                    error.OutOfMemory => return refresh_err,
+                    error.TopicAuthorizationFailed => return,
+                    else => {},
+                };
+                if (!std.mem.eql(u8, &s.idle_fence_topic_id.?, &s.c.topic_id)) return;
+                for (s.idle_fence.items) |*fence| {
+                    if (fence.offset == -1) fence.updateLeader(s.c);
+                }
+                _ = arena.reset(.retain_capacity);
+                continue;
+            };
+            return;
+        }
     }
 
     fn idleReady(s: *GroupSession) bool {
@@ -1567,7 +1586,8 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         session.beginRound();
         const elapsed = session.last_heartbeat.durationTo(std.Io.Timestamp.now(c.io, .awake)).toMilliseconds();
         if (session.epoch == 0) {
-            try session.captureIdleFence(arena.allocator());
+            try session.captureIdleFence();
+            if (opts.stop) |flag| if (flag.load(.acquire)) break;
             session.beat(&arena) catch |err| {
                 if (err == error.WaitHookAborted) continue;
                 if (!session.recoverEpoch(err)) {
@@ -1753,17 +1773,19 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
 fn fetchIdleFence(session: *GroupSession, alloc: std.mem.Allocator, out: *std.Io.Writer, scratch: *std.Io.Writer.Allocating, count: *u64) !void {
     const topic_id = session.idle_fence_topic_id orelse return;
     const c = session.c;
-    if (!std.mem.eql(u8, &topic_id, &c.topic_id)) return;
+    const fences = if (std.mem.eql(u8, &topic_id, &c.topic_id)) session.idle_fence.items else &.{};
     var by_leader: std.AutoArrayHashMapUnmanaged(i32, std.ArrayList(FetchPart)) = .empty;
     for (session.owned.items) |*cursor| {
-        if (cursor.awaiting_position or cursor.leader_stale or cursor.offset < 0) continue;
-        for (session.idle_fence.items) |fence| {
-            if (fence.pidx != cursor.pidx or fence.leader != cursor.leader or fence.leader_epoch != cursor.leader_epoch or fence.offset <= cursor.offset) continue;
-            const entry = try by_leader.getOrPut(alloc, cursor.leader);
-            if (!entry.found_existing) entry.value_ptr.* = .empty;
-            try entry.value_ptr.append(alloc, .{ .pidx = cursor.pidx, .cursor = cursor, .end_offset = fence.offset });
-            break;
-        }
+        const end_offset = for (fences) |fence| {
+            if (fence.pidx == cursor.pidx and fence.leader == cursor.leader and fence.leader_epoch == cursor.leader_epoch and fence.offset >= 0) break fence.offset;
+        } else {
+            std.debug.print("kite: warning: group '{s}': queued records deferred for {s} partition {d}; no idle offset fence available\n", .{ session.opts.group.?, session.opts.topic, cursor.pidx });
+            continue;
+        };
+        if (cursor.awaiting_position or cursor.leader_stale or cursor.offset < 0 or end_offset <= cursor.offset) continue;
+        const entry = try by_leader.getOrPut(alloc, cursor.leader);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(alloc, .{ .pidx = cursor.pidx, .cursor = cursor, .end_offset = end_offset });
     }
     var opts = session.opts;
     opts.fetch_wait_ms = 0;
@@ -1802,7 +1824,7 @@ pub fn listOffsets(
 ) !void {
     var retry: client.Retry = .{};
     while (true) {
-        listOffsetsOnce(c, arena.allocator(), topic, cursors, start, isolation) catch |err| {
+        listOffsetsOnce(c, arena.allocator(), topic, cursors, start, isolation, false) catch |err| {
             if (err != error.RetryFetch) return err;
             if (!retry.pause(c)) {
                 _ = try c.groupRemainingMs();
@@ -1824,10 +1846,11 @@ fn listOffsetsOnce(
     cursors: []Cursor,
     start: Options.Start,
     isolation: protocol.Isolation,
+    idle_fence: bool,
 ) !void {
     var leaders: std.AutoHashMapUnmanaged(i32, void) = .empty;
     for (cursors) |cursor| {
-        if (cursor.offset < 0) try leaders.put(alloc, cursor.leader, {});
+        if (cursor.offset < 0 and !(idle_fence and cursor.offset == failed_idle_fence_offset)) try leaders.put(alloc, cursor.leader, {});
     }
     defer leaders.deinit(alloc);
 
@@ -1836,12 +1859,17 @@ fn listOffsetsOnce(
     while (it.next()) |leader_ptr| {
         const leader = leader_ptr.*;
         var parts: std.ArrayListUnmanaged(ListPart) = .empty;
-        for (cursors) |*cursor| if (cursor.offset < 0 and cursor.leader == leader)
-            try parts.append(alloc, .{ .pidx = cursor.pidx, .cursor = cursor });
+        for (cursors) |*cursor| if (cursor.offset < 0 and !(idle_fence and cursor.offset == failed_idle_fence_offset) and cursor.leader == leader)
+            try parts.append(alloc, .{ .pidx = cursor.pidx, .cursor = cursor, .idle_fence = idle_fence });
         listOffsetsLeader(c, alloc, topic, parts.items, start, isolation) catch |err| {
-            if (err != error.RetryFetch) return err;
-            c.dropNode(leader);
-            needs_retry = true;
+            if (err == error.RetryFetch) {
+                c.dropNode(leader);
+                needs_retry = true;
+            } else if (idle_fence and err != error.OutOfMemory and err != error.WaitHookAborted) {
+                for (parts.items) |part| {
+                    if (part.cursor.offset < 0) part.cursor.offset = failed_idle_fence_offset;
+                }
+            } else return err;
         };
     }
     if (needs_retry) return error.RetryFetch;
@@ -1880,7 +1908,10 @@ fn listOffsetsLeader(
     }.f;
     const leader = parts[0].cursor.leader;
     const key = client.Client.connKey(leader, 0);
-    const conn = c.connFor(leader, key) catch return error.RetryFetch;
+    const conn = c.connFor(leader, key) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return error.RetryFetch;
+    };
     if (!conn.list_offsets_supported) {
         c.setErr("broker lacks ListOffsets v{d} (api_key {d})", .{ protocol.version.list_offsets, protocol.api_key.list_offsets });
         return error.FetchFailed;
@@ -1892,7 +1923,7 @@ fn listOffsetsLeader(
         .isolation = isolation,
     }, body) catch |err| {
         c.dropConn(key);
-        if (err == error.WaitHookAborted) return err;
+        if (err == error.WaitHookAborted or err == error.OutOfMemory) return err;
         return error.RetryFetch;
     };
     var d = Decoder.init(resp.body);
@@ -1913,6 +1944,15 @@ fn listOffsetsLeader(
             try d.tagBuffer();
             if (code != .none) {
                 if (code.retriable()) continue;
+                if (parts[0].idle_fence) {
+                    for (parts) |part| {
+                        if (part.pidx != pidx) continue;
+                        part.cursor.offset = failed_idle_fence_offset;
+                        resolved += 1;
+                        break;
+                    }
+                    continue;
+                }
                 c.setErr("list offsets partition {d}: {s}", .{ pidx, code.name() });
                 return error.FetchFailed;
             }
