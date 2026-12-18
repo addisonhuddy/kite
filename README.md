@@ -64,6 +64,13 @@ The last command prints `hello` to stdout. Diagnostics and summaries go to
 stderr. `-B` reads existing records; `-n 1` caps the record count and
 `--idle 3s` stops the read if no record arrives.
 
+`kite produce` checks for the topic before reading stdin. If it is missing,
+Kite prompts when stderr is a terminal and `/dev/tty` is available, even with
+piped input or `-q`. Otherwise, including when stderr is redirected, Kite
+creates the topic without prompting. This can happen even if stdin is empty
+or the input is invalid. Use `kite produce --require-existing TOPIC` in scripts
+that should fail if a topic is missing instead of prompting or creating it.
+
 Producers use the partition count at startup for the entire stream, including
 retries. After growing a topic, drain and restart all producers together.
 Changing the partition count can move a key and affect ordering.
@@ -72,10 +79,13 @@ Changing the partition count can move a key and affect ordering.
 
 ### Consumer limits and recovery
 
-`--max` stops decoding at the last requested record. Independent consumers
-bound each Fetch by the remaining idle time. During leader recovery, metadata
-and a zero-wait Fetch can take up to one extra idle interval, capped at one
-second. A standalone `--follow` exits with an error if the topic ID changes.
+`--max` stops decoding at the last requested record and disables the default
+5 s idle timeout for piped or redirected output. It can wait indefinitely for
+the requested count; pair it with `--idle 3s` to stop early if no record arrives
+for 3 seconds. Independent consumers bound each Fetch by the remaining idle
+time. During leader recovery, metadata and a zero-wait Fetch can take up to
+one extra idle interval, capped at one second. A standalone `--follow` exits
+with an error if the topic ID changes.
 Run again with `-B` to read the replacement topic from the beginning.
 
 Group consumers commit the leader epoch of the last consumed batch. On

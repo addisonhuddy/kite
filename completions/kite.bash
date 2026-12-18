@@ -78,7 +78,7 @@ _kite() {
             ;;
         produce | p)
             opts="-b --bootstrap --config --format --json -H --csv --key --txn \
-                -q --quiet -v --verbose -h --help"
+                --require-existing -q --quiet -v --verbose -h --help"
             ;;
         update)
             opts="-h --help"
