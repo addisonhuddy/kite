@@ -1349,9 +1349,16 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
             }
         }
     }
-    if (!as_json) writeGroupTable(8, outw, .{ "GROUP", "TOPIC", "PARTITION", "COMMITTED", "END", "LAG", "MEMBER_ID", "CLIENT_ID" }, human_rows.items, tty) catch stdoutFailed();
+    const state_text = if (tty or !opts.common.quiet) groupText(alloc, described.state) else "";
+    const terminal_columns = if (tty) term.columns(.stdout()) orelse 80 else null;
+    const compact = if (!as_json)
+        writeGroupDescription(outw, human_rows.items, group_text, state_text, terminal_columns) catch stdoutFailed()
+    else
+        false;
     outw.flush() catch stdoutFailed();
-    if (!opts.common.quiet) note("{s}: {s}, {d} partition(s)", .{ group_text, groupText(alloc, described.state), reported });
+    if (!opts.common.quiet) {
+        if (compact) note("{d} partition(s)", .{reported}) else note("{s}: {s}, {d} partition(s)", .{ group_text, state_text, reported });
+    }
     std.process.exit(0);
 }
 
@@ -1413,23 +1420,45 @@ test "group text escapes row separators and terminal controls but preserves UTF-
 }
 
 fn writeGroupTable(comptime columns: usize, writer: *std.Io.Writer, headers: [columns][]const u8, rows: []const [columns][]const u8, tty: bool) !void {
+    try writeGroupTableRows(columns, writer, headers, rows, if (tty) groupTableWidths(columns, headers, rows) else null, 0);
+}
+
+fn groupTableWidths(comptime columns: usize, headers: [columns][]const u8, rows: []const [columns][]const u8) [columns]usize {
     var widths: [columns]usize = undefined;
     for (headers, 0..) |header, i| widths[i] = header.len;
-    if (tty) {
-        for (rows) |row| for (row, 0..) |cell, i| {
-            widths[i] = @max(widths[i], cell.len);
-        };
-    }
-    const header_rows: []const [columns][]const u8 = if (tty) &.{headers} else &.{};
+    for (rows) |row| for (row, 0..) |cell, i| {
+        widths[i] = @max(widths[i], cell.len);
+    };
+    return widths;
+}
+
+fn writeGroupTableRows(comptime columns: usize, writer: *std.Io.Writer, headers: [columns][]const u8, rows: []const [columns][]const u8, widths: ?[columns]usize, first_column: usize) !void {
+    const header_rows: []const [columns][]const u8 = if (widths != null) &.{headers} else &.{};
     for ([_][]const [columns][]const u8{ header_rows, rows }) |section| for (section) |row| {
-        for (row, 0..) |cell, i| {
+        for (row[first_column..], first_column..) |cell, i| {
             try writer.writeAll(cell);
             if (i + 1 < columns) {
-                if (tty) try writer.splatByteAll(' ', widths[i] - cell.len + 2) else try writer.writeByte('\t');
+                if (widths) |w| try writer.splatByteAll(' ', w[i] - cell.len + 2) else try writer.writeByte('\t');
             }
         }
         try writer.writeByte('\n');
     };
+}
+
+const group_description_headers: [8][]const u8 = .{ "GROUP", "TOPIC", "PARTITION", "COMMITTED", "END", "LAG", "MEMBER_ID", "CLIENT_ID" };
+
+fn writeGroupDescription(writer: *std.Io.Writer, rows: []const [8][]const u8, group: []const u8, state: []const u8, terminal_columns: ?u16) !bool {
+    const headers = group_description_headers;
+    const widths = if (terminal_columns != null) groupTableWidths(headers.len, headers, rows) else null;
+    const compact = if (widths) |w| blk: {
+        const lag_column = 5;
+        var lag_end = w[lag_column];
+        for (w[0..lag_column]) |width| lag_end += width + 2;
+        break :blk lag_end > terminal_columns.?;
+    } else false;
+    if (compact) try writer.print("Group: {s} ({s})\n", .{ group, state });
+    try writeGroupTableRows(headers.len, writer, headers, rows, widths, @intFromBool(compact));
+    return compact;
 }
 
 test "group tables align terminal headers and rows and preserve piped TSV" {
@@ -1468,6 +1497,37 @@ test "group tables align terminal headers and rows and preserve piped TSV" {
     try std.testing.expectEqualStrings("", output.written());
     var full = std.Io.Writer.fixed(&.{});
     try std.testing.expectError(error.WriteFailed, writeGroupTable(2, &full, .{ "GROUP", "STATE" }, &.{}, true));
+}
+
+test "group description moves the group above the table only when lag would not fit" {
+    const group = "orders-inventory-reconciliation-service-production-west";
+    const rows: []const [8][]const u8 = &.{
+        .{ group, "events", "0", "10", "13", "3", "-", "-" },
+        .{ group, "events", "1", "2", "1234567890", "1234567888", "member", "client" },
+    };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    try std.testing.expect(try writeGroupDescription(&output.writer, rows, group, "Stable", 80));
+    try std.testing.expectEqualStrings(
+        "Group: " ++ group ++ " (Stable)\n" ++
+            "TOPIC   PARTITION  COMMITTED  END         LAG         MEMBER_ID  CLIENT_ID\n" ++
+            "events  0          10         13          3           -          -\n" ++
+            "events  1          2          1234567890  1234567888  member     client\n",
+        output.written(),
+    );
+    output.clearRetainingCapacity();
+    try std.testing.expect(!try writeGroupDescription(&output.writer, rows, group, "Stable", 160));
+    var wide: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer wide.deinit();
+    try writeGroupTable(8, &wide.writer, group_description_headers, rows, true);
+    try std.testing.expectEqualStrings(wide.written(), output.written());
+    output.clearRetainingCapacity();
+    try std.testing.expect(!try writeGroupDescription(&output.writer, rows, group, "Stable", null));
+    try std.testing.expectEqualStrings(
+        group ++ "\tevents\t0\t10\t13\t3\t-\t-\n" ++
+            group ++ "\tevents\t1\t2\t1234567890\t1234567888\tmember\tclient\n",
+        output.written(),
+    );
 }
 
 fn groupLag(committed: i64, end: ?i64) ?i64 {

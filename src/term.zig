@@ -140,6 +140,13 @@ pub fn detect(io: std.Io, file: std.Io.File, env: *const std.process.Environ.Map
     return file.isTty(io) catch false;
 }
 
+pub fn columns(file: std.Io.File) ?u16 {
+    const linux = std.os.linux;
+    var size: std.posix.winsize = undefined;
+    if (linux.errno(linux.ioctl(file.handle, linux.T.IOCGWINSZ, @intFromPtr(&size))) != .SUCCESS) return null;
+    return if (size.col == 0) null else size.col;
+}
+
 fn appendStyled(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, enabled: bool, code: []const u8, text: []const u8) !void {
     if (enabled) try out.appendSlice(alloc, code);
     try out.appendSlice(alloc, text);
