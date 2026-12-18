@@ -2417,8 +2417,8 @@ pub const Client = struct {
         return c.produceDrainUntil(topic, 0);
     }
 
-    /// Collect complete replies while waiting for input. Leave transport
-    /// failures for normal delivery or transaction abort handling.
+    /// Collect complete replies while waiting for input. Leave retries and
+    /// transport failures for normal delivery or transaction abort handling.
     pub fn produceDrainReady(c: *Client, topic: []const u8) !void {
         const queued = c.outstanding.items.len;
         try c.produceDrainStop(topic, .complete_response);
@@ -2459,8 +2459,12 @@ pub const Client = struct {
     // Move only the oldest response on a given socket ahead of other sockets.
     fn selectReadyResponse(c: *Client, queue: []Outstanding, include_failure: bool) bool {
         for (queue, 0..) |o, i| {
-            const conn = c.conns.get(o.ckey) orelse continue;
-            if (!conn.responseReady(include_failure)) continue;
+            if (o.corr < 0) {
+                if (!include_failure) continue;
+            } else {
+                const conn = c.conns.get(o.ckey) orelse continue;
+                if (!conn.responseReady(include_failure)) continue;
+            }
             const first = for (queue[0..i], 0..) |prev, j| {
                 if (prev.ckey == o.ckey) break j;
             } else i;
@@ -2489,11 +2493,15 @@ pub const Client = struct {
             c.outstanding.items.len = rest;
         }
 
+        const idle = stop == .complete_response;
         while (done < c.outstanding.items.len and (retry.items.len > 0 or c.drainStopActive(stop, done))) {
             const o = &c.outstanding.items[done];
-            done += 1;
-            c.outstanding_bytes -= o.bytes;
-            c.releaseConn(o.pidx[0]);
+            var defer_retry = false;
+            defer if (!defer_retry) {
+                done += 1;
+                c.outstanding_bytes -= o.bytes;
+                c.releaseConn(o.pidx[0]);
+            };
             if (o.corr >= 0 and c.conns.contains(o.ckey)) {
                 var results: std.AutoHashMapUnmanaged(i32, ProduceResult) = .empty;
                 defer results.deinit(c.alloc);
@@ -2514,7 +2522,10 @@ pub const Client = struct {
                             .none, .duplicate_sequence_number => {},
                             else => if (code.retriable()) {
                                 c.dropConn(o.ckey);
-                                try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count });
+                                if (idle)
+                                    defer_retry = true
+                                else
+                                    try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count });
                             } else {
                                 c.produceErr(topic, pi, result, b.len);
                                 return error.ProduceFailed;
@@ -2523,8 +2534,12 @@ pub const Client = struct {
                     }
                 } else |_| {
                     c.dropConn(o.ckey);
-                    for (o.pidx, o.batches, o.counts) |pi, b, count|
-                        try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count });
+                    if (idle) {
+                        defer_retry = true;
+                    } else {
+                        for (o.pidx, o.batches, o.counts) |pi, b, count|
+                            try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count });
+                    }
                 }
             } else {
                 for (o.pidx, o.batches, o.counts) |pi, b, count|
@@ -3018,6 +3033,61 @@ test "idempotent produce waits for the first ack before pipelining a partition" 
     try c.produceEnqueue("topic", &.{0}, records);
     try std.testing.expectEqual(2, c.outstanding.items.len);
     try std.testing.expectEqual(3, c.seqs.get(0).?.next);
+}
+
+test "idle produce drain defers retries without waiting for other broker replies" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+    var c = Client.init(alloc, io, &env, &cfg);
+    defer c.deinit();
+    c.txn_id = "txn";
+    c.producer_inited = true;
+    c.producer_id = 1;
+    c.producer_epoch = 0;
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    var peers: [2]std.Io.net.Stream = undefined;
+    var n_peers: usize = 0;
+    defer for (peers[0..n_peers]) |peer| peer.close(io);
+    for (0..2) |i| {
+        const pidx: i32 = @intCast(i);
+        try c.partitions.append(alloc, .{ .index = pidx, .leader = pidx });
+        try c.txn_added_parts.put(alloc, pidx, {});
+        const conn = try transport.connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), null, null);
+        try c.conns.put(alloc, Client.connKey(pidx, @intCast(i * Client.conns_per_partition)), conn);
+        peers[i] = try server.accept(io);
+        n_peers += 1;
+    }
+
+    const records: []const protocol.Record = &.{.{ .value = "value" }};
+    try c.produceEnqueue("topic", &.{ 0, 1 }, &.{ records, records });
+    for ([_]protocol.ErrorCode{ .not_leader_or_follower, .none }, 0..) |code, i| {
+        var frame = Encoder.init(alloc);
+        defer frame.deinit();
+        try frame.i32v(c.outstanding.items[i].corr);
+        try frame.tagBuffer();
+        try encodeProduceResponse(&frame, @intCast(i), code, 0);
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(frame.written().len), .big);
+        var wbuf: [256]u8 = undefined;
+        var writer = peers[i].writer(io, &wbuf);
+        try writer.interface.writeAll(&len);
+        try writer.interface.writeAll(frame.written());
+        try writer.interface.flush();
+        try c.produceDrainReady("topic");
+        try std.testing.expectEqual(0, c.produce_retries);
+        try std.testing.expectEqual(2 - i, c.outstanding.items.len);
+        try std.testing.expectEqual(-1, c.outstanding.items[0].corr);
+        try std.testing.expectEqual(i, c.acked_records);
+    }
+    try std.testing.expectEqual(2, c.produce_acked);
+    try std.testing.expect(c.drainStopActive(.ready, 0));
+    try std.testing.expect(!c.settleProduceBeforeAbort());
 }
 
 test "SASL renewal respects the broker minimum even when sessions are short" {
