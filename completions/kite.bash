@@ -112,7 +112,9 @@ _kite() {
         --config)
             local config_var_pattern='^\$([a-zA-Z_][a-zA-Z_0-9]*)(/.*)$'
             local config_braced_pattern='^\$\{([a-zA-Z_][a-zA-Z_0-9]*)\}(/.*)$'
-            if [[ $cur =~ $config_var_pattern || $cur =~ $config_braced_pattern ]]; then
+            if [[ $cur == '~/'* && -n ${HOME-} ]]; then
+                cur=$HOME/${cur:2}
+            elif [[ $cur =~ $config_var_pattern || $cur =~ $config_braced_pattern ]]; then
                 if [[ ${!BASH_REMATCH[1]+set} ]]; then
                     cur=${!BASH_REMATCH[1]}${BASH_REMATCH[2]}
                 fi

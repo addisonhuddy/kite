@@ -237,6 +237,8 @@ if command -v bash >/dev/null; then
             printf '%s\t\n' 'kite topic list --config $PWD/team' 'kite topic list --config=${PWD}/team'
             printf '%s\n' 'name=$PWD'
             printf '%s\t\n' 'kite topic update --config $name/team' 'kite topic update --config=${name}/team'
+            printf '%s\n' 'HOME=$PWD'
+            printf '%s\t\n' 'kite topic create --config ~/team' 'kite topic create --config=~/team'
             printf 'exit\n'
         } | HOME=$H INPUTRC=/dev/null TERM=dumb bash --noprofile --norc -i 2>"$TMP/bash-transcript"
     ) || fail "bash: could not run Readline cases"
@@ -247,6 +249,8 @@ if command -v bash >/dev/null; then
         "kite topic list --config $TMP/team\\ blue.yaml" "kite topic list --config=$TMP/team\\ blue.yaml"
     expect 'bash: Readline expands lowercase config directory variables' "$(sed -n 's/^INSERTED //p' <<<"$raw")" \
         "kite topic update --config $TMP/team\\ blue.yaml" "kite topic update --config=$TMP/team\\ blue.yaml"
+    expect 'bash: Readline resolves home-relative config filenames' "$(sed -n 's/^INSERTED //p' <<<"$raw")" \
+        "kite topic create --config $TMP/team\\ blue.yaml" "kite topic create --config=$TMP/team\\ blue.yaml"
     check_cases bash "$out" "${bash_cases[@]}" "$insertion_line @lo|@local-alt"
 else
     echo "SKIP bash"
