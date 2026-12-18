@@ -256,6 +256,12 @@ EOF
     zsh_cases=(
         'kite group --json @lo|@local-a @local-b'
         'kite group --json d|describe'
+        'kite topic @lo|@local-a @local-b'
+        'kite topic @local-a upd|update'
+        'kite topic list @lo|@local-a @local-b'
+        'kite topic create @lo|@local-a @local-b'
+        'kite topic delete @lo|@local-a @local-b'
+        'kite topic update example @lo|@local-a @local-b'
         'kite topic create example --set cleanup.policy=compact --se|--set'
         'kite topic update example --set cleanup.policy=compact -s|-s'
         'kite topic update example -s cleanup.policy=compact --se|--set'

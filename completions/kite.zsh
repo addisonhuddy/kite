@@ -18,11 +18,11 @@ _kite_at_targets() {
     compadd -a names
 }
 
-_kite_group_action_or_target() {
+_kite_action_or_target() {
     if [[ $PREFIX == @* ]]; then
         _kite_at_targets
     else
-        compadd list describe
+        compadd -- "$@"
     fi
 }
 
@@ -112,7 +112,7 @@ _kite() {
                 "" | list) group_args+=('(-a --all)'{-a,--all}'[include classic groups]') ;;
             esac
             case "$action" in
-                "") _arguments -s $group_args '*:arg:_kite_group_action_or_target' ;;
+                "") _arguments -s $group_args '*:arg:_kite_action_or_target list describe' ;;
                 *) _arguments -s $group_args '*:arg:_kite_at_targets' ;;
             esac
             ;;
@@ -120,9 +120,13 @@ _kite() {
             shared+=($broker)
             case "$action" in
                 "" | list)
+                    local topic_positionals='*:arg:_kite_at_targets'
+                    if [[ -z $action ]]; then
+                        topic_positionals='*:arg:_kite_action_or_target list create delete update'
+                    fi
                     _arguments -s $shared $list_format \
                         '(-a --all)'{-a,--all}'[include internal topics]' \
-                        '1:action:(list create delete update)'
+                        "$topic_positionals"
                     ;;
                 create)
                     _arguments -s $shared \
@@ -130,20 +134,20 @@ _kite() {
                         '(-r --replication-factor)'{-r,--replication-factor}'[replication factor]:factor:' \
                         '*'{-s,--set}'[set a topic config]:KEY=VALUE:' \
                         '--if-not-exists[not an error when the topic exists]' \
-                        '1:action:' '2:topic:'
+                        '*:arg:_kite_at_targets'
                     ;;
                 delete)
                     _arguments -s $shared \
                         '(-y --yes)'{-y,--yes}'[delete without confirming]' \
                         '--if-exists[a missing topic is not an error]' \
-                        '1:action:' '*:topic:'
+                        '*:arg:_kite_at_targets'
                     ;;
                 update)
                     _arguments -s $shared \
                         '(-p --partitions)'{-p,--partitions}'[grow partition count]:partitions:' \
                         '*'{-s,--set}'[set a topic config]:KEY=VALUE:' \
                         '*--unset[remove a topic config]:config:' \
-                        '1:action:' '2:topic:'
+                        '*:arg:_kite_at_targets'
                     ;;
             esac
             ;;
