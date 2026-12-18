@@ -2419,11 +2419,14 @@ pub const Client = struct {
 
     /// Collect complete replies while waiting for input. Leave retries and
     /// transport failures for normal delivery or transaction abort handling.
-    pub fn produceDrainReady(c: *Client, topic: []const u8) !void {
+    /// Returns true if a reply can still be collected in a later idle probe.
+    pub fn produceDrainReady(c: *Client, topic: []const u8) !bool {
         const queued = c.outstanding.items.len;
-        try c.produceDrainStop(topic, .complete_response);
+        var waiting = false;
+        try c.produceDrainStop(topic, .{ .complete_response = &waiting });
         if (c.outstanding.items.len < queued)
             c.vlog("drained {d} produce response(s) while waiting for stdin", .{queued - c.outstanding.items.len});
+        return waiting;
     }
 
     /// Receive responses for the oldest outstanding requests while
@@ -2440,7 +2443,7 @@ pub const Client = struct {
 
     const DrainStop = union(enum) {
         ready,
-        complete_response,
+        complete_response: *bool,
         /// Drain while outstanding_bytes exceeds the floor.
         bytes_floor: usize,
         /// Drain while partition pidx has more than `max` un-acked requests.
@@ -2449,7 +2452,8 @@ pub const Client = struct {
 
     fn drainStopActive(c: *Client, stop: DrainStop, done: usize) bool {
         return switch (stop) {
-            .ready, .complete_response => c.selectReadyResponse(c.outstanding.items[done..], stop == .ready),
+            .ready => c.selectReadyResponse(c.outstanding.items[done..], null),
+            .complete_response => |waiting| c.selectReadyResponse(c.outstanding.items[done..], waiting),
             .bytes_floor => |f| c.outstanding_bytes > f,
             .partition_inflight => |s| if (c.inflight.get(s.pidx)) |inf| inf.n > s.max else false,
         };
@@ -2457,13 +2461,22 @@ pub const Client = struct {
 
     // Process already-arrived quotas before filling a free pipeline slot.
     // Move only the oldest response on a given socket ahead of other sockets.
-    fn selectReadyResponse(c: *Client, queue: []Outstanding, include_failure: bool) bool {
+    fn selectReadyResponse(c: *Client, queue: []Outstanding, waiting: ?*bool) bool {
+        var pending = false;
         for (queue, 0..) |o, i| {
             if (o.corr < 0) {
-                if (!include_failure) continue;
+                if (waiting != null) continue;
             } else {
                 const conn = c.conns.get(o.ckey) orelse continue;
-                if (!conn.responseReady(include_failure)) continue;
+                switch (conn.responseStatus()) {
+                    .complete => {},
+                    .failed => if (waiting != null) continue,
+                    .oversized => continue,
+                    .pending => {
+                        pending = true;
+                        continue;
+                    },
+                }
             }
             const first = for (queue[0..i], 0..) |prev, j| {
                 if (prev.ckey == o.ckey) break j;
@@ -2471,6 +2484,7 @@ pub const Client = struct {
             std.mem.rotate(Outstanding, queue[0 .. first + 1], first);
             return true;
         }
+        if (waiting) |out| out.* = pending;
         return false;
     }
 
@@ -3021,7 +3035,7 @@ test "idempotent produce waits for the first ack before pipelining a partition" 
     var writer = peer.writer(io, &wbuf);
     try writer.interface.writeAll(&len);
     try writer.interface.flush();
-    try c.produceDrainReady("topic");
+    try std.testing.expect(try c.produceDrainReady("topic"));
     try std.testing.expectEqual(0, c.acked_records);
     try std.testing.expectEqual(1, c.outstanding.items.len);
     try writer.interface.writeAll(body.written());
@@ -3033,6 +3047,10 @@ test "idempotent produce waits for the first ack before pipelining a partition" 
     try c.produceEnqueue("topic", &.{0}, records);
     try std.testing.expectEqual(2, c.outstanding.items.len);
     try std.testing.expectEqual(3, c.seqs.get(0).?.next);
+
+    try next_peer.shutdown(io, .send);
+    try std.testing.expect(!try c.produceDrainReady("topic"));
+    try std.testing.expectEqual(2, c.outstanding.items.len);
 }
 
 test "idle produce drain defers retries without waiting for other broker replies" {
@@ -3079,7 +3097,7 @@ test "idle produce drain defers retries without waiting for other broker replies
         try writer.interface.writeAll(&len);
         try writer.interface.writeAll(frame.written());
         try writer.interface.flush();
-        try c.produceDrainReady("topic");
+        try std.testing.expectEqual(i == 0, try c.produceDrainReady("topic"));
         try std.testing.expectEqual(0, c.produce_retries);
         try std.testing.expectEqual(2 - i, c.outstanding.items.len);
         try std.testing.expectEqual(-1, c.outstanding.items[0].corr);

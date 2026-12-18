@@ -258,10 +258,12 @@ pub const Conn = struct {
         c.setReadCancellation(null, deadline);
     }
 
+    pub const ResponseStatus = enum { complete, pending, failed, oversized };
+
     /// Opportunistic drains must leave partial frames buffered. Oversized
     /// replies that cannot fit here are handled by the normal blocking drain.
-    pub fn responseReady(c: *Conn, include_failure: bool) bool {
-        if (c.closed) return include_failure;
+    pub fn responseStatus(c: *Conn) ResponseStatus {
+        if (c.closed) return .failed;
         const prev = c.net_reader.poll_nonblock;
         c.net_reader.poll_nonblock = true;
         c.net_reader.poll_would_block = false;
@@ -269,11 +271,11 @@ pub const Conn = struct {
             c.net_reader.poll_nonblock = prev;
             c.net_reader.poll_would_block = false;
         }
-        const header = c.input.peek(4) catch return include_failure and !c.net_reader.poll_would_block;
+        const header = c.input.peek(4) catch return if (c.net_reader.poll_would_block) .pending else .failed;
         const len = std.mem.readInt(u32, header[0..4], .big);
-        if (len > c.input.buffer.len - 4) return false;
-        c.input.fill(@as(usize, len) + 4) catch return include_failure and !c.net_reader.poll_would_block;
-        return true;
+        if (len > c.input.buffer.len - 4) return .oversized;
+        c.input.fill(@as(usize, len) + 4) catch return if (c.net_reader.poll_would_block) .pending else .failed;
+        return .complete;
     }
 
     fn ioError(c: *Conn) TransportError {

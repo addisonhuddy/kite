@@ -2232,14 +2232,17 @@ const ProduceStdin = struct {
         const c = self.client;
         while (true) {
             if (c.produce_stop) |stop| if (stop.load(.acquire)) return error.ReadFailed;
-            if (c.outstanding_bytes != 0) c.produceDrainReady(self.topic) catch |err| produceFatal(c, err);
+            const waiting = if (c.outstanding_bytes != 0)
+                c.produceDrainReady(self.topic) catch |err| produceFatal(c, err)
+            else
+                false;
             var timeout: i32 = if (deadline) |end| blk: {
                 const left = std.Io.Timestamp.now(c.io, .awake).durationTo(end).nanoseconds;
                 if (left <= 0) return false;
                 break :blk @intCast(std.math.divCeil(i96, left, std.time.ns_per_ms) catch unreachable);
             } else std.math.maxInt(i32);
             // Probe without blocking on incomplete broker frames or idle stdin.
-            if (c.outstanding_bytes != 0) timeout = @min(timeout, 5);
+            if (waiting) timeout = @min(timeout, 5);
             if (c.produce_stop != null) timeout = @min(timeout, 100);
             var fds = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
             const nready = std.posix.poll(&fds, timeout) catch return error.ReadFailed;
