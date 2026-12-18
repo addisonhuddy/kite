@@ -812,6 +812,8 @@ def check_hints():
     for kind, flags, live, expected, forbidden, fetches in [
         ("saved", [], False, ["resumed at its saved offsets", describe, preview], [replay, transaction], {(0, 1)}),
         ("saved", ["-B"], True, ["resumed at saved group offsets", describe, preview], ["from the beginning", transaction], {(0, 1)}),
+        ("saved", ["--group=@stage"], False, ["resumed at its saved offsets", preview], ["kite group describe"], {(0, 1)}),
+        ("saved", ["--group=--help"], False, ["resumed at its saved offsets", preview], ["kite group describe"], {(0, 1)}),
         ("reset", ["-B"], True, ["out-of-range saved offsets were reset", "restarted from the beginning"], ["resumed at saved group offsets", describe, "no saved group offsets", transaction], {(0, 5), (0, 0)}),
         ("fresh", [], False, ["started at latest", preview], [replay, transaction], {(0, 0)}),
         ("fresh", ["-B"], True, ["from the beginning (no saved group offsets)"], [replay, preview, transaction], {(0, 0)}),

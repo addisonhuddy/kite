@@ -1077,11 +1077,16 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
                 note("no records arrived; this group member has no partitions assigned", .{});
             }
             if (diagnostics.saved) {
-                const describe_args = consumeHintArgs(alloc, group, consume.common) catch fatal("out of memory", .{});
-                if (diagnostics.fresh or diagnostics.saved_offsets_reset or diagnostics.pending)
-                    note("the group resumed some partitions at saved offsets; inspect them with kite group describe {s}", .{describe_args})
+                const resumed = if (diagnostics.fresh or diagnostics.saved_offsets_reset or diagnostics.pending)
+                    "the group resumed some partitions at saved offsets"
                 else
-                    note("no records arrived; the group resumed at its saved offsets; inspect them with kite group describe {s}", .{describe_args});
+                    "no records arrived; the group resumed at its saved offsets";
+                if (group[0] == '@' or group[0] == '-') {
+                    note("{s}; inspect the group's offsets", .{resumed});
+                } else {
+                    const describe_args = consumeHintArgs(alloc, group, consume.common) catch fatal("out of memory", .{});
+                    note("{s}; inspect them with kite group describe {s}", .{ resumed, describe_args });
+                }
             }
             if (diagnostics.fresh) {
                 if (consume.start == .latest)
