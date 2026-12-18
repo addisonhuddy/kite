@@ -20,13 +20,14 @@ pub const ConsumeLimits = struct {
     follow: bool,
     default_idle: bool,
 
-    fn modeText(limits: ConsumeLimits, buf: []u8) []const u8 {
+    fn modeText(limits: ConsumeLimits, buf: []u8, verbose: bool) []const u8 {
         if (limits.idle_ms) |ms| {
+            if (!verbose) return std.fmt.bufPrint(buf, "idle {d} ms", .{ms}) catch unreachable;
             return std.fmt.bufPrint(buf, "idle timeout: {d} ms{s}", .{
                 ms, if (limits.default_idle) " (default for non-terminal stdout)" else "",
             }) catch unreachable;
         }
-        if (limits.follow) return "--follow (no idle timeout)";
+        if (limits.follow) return if (verbose) "--follow (no idle timeout)" else "--follow";
         if (limits.max_records != null) return "no idle timeout";
         return "Ctrl-C to stop";
     }
@@ -36,7 +37,7 @@ pub const ConsumeLimits = struct {
             try w.print("; stop after {d} record{s}", .{ max, if (max == 1) "" else "s" });
         }
         var mode_buf: [80]u8 = undefined;
-        try w.print("; {s}", .{limits.modeText(&mode_buf)});
+        try w.print("; {s}", .{limits.modeText(&mode_buf, true)});
     }
 };
 
@@ -143,25 +144,19 @@ pub const Stats = struct {
         if (s.shown and s.last_render.durationTo(now).toNanoseconds() < 250_000_000) return;
         s.last_render = now;
         var line: [384]u8 = undefined;
-        const text = s.progressLine(&line, now) catch return;
+        const cols = if (s.consume_limits != null) term.columns(.stderr()) else 0;
+        const text = s.progressLine(&line, now, cols) catch return;
         std.debug.print("{s}", .{text});
         s.shown = true;
     }
 
-    fn progressLine(s: *Stats, line: []u8, now: std.Io.Timestamp) error{NoSpaceLeft}![]const u8 {
+    fn progressLine(s: *Stats, line: []u8, now: std.Io.Timestamp, cols: usize) error{NoSpaceLeft}![]const u8 {
         const rate = s.rates(now);
         var b1: [32]u8 = undefined;
         var b2: [32]u8 = undefined;
         var b3: [32]u8 = undefined;
         var offset_buf: [48]u8 = undefined;
-        var count_buf: [44]u8 = undefined;
-        var mode_buf: [80]u8 = undefined;
-        var waiting_buf: [48]u8 = undefined;
-        const max_records = if (s.consume_limits) |limits| limits.max_records else null;
-        const count = if (max_records) |max|
-            try std.fmt.bufPrint(&count_buf, "{d} of {d}", .{ s.records, max })
-        else
-            fmtCount(s.records, &b1);
+        const count = fmtCount(s.records, &b1);
         const msg_rate = fmtCount(@intFromFloat(@max(0, rate.records)), &b2);
         const byte_rate = fmtBytes(@intFromFloat(@max(0, rate.bytes)), &b3);
         const elapsed = s.started.durationTo(now).toNanoseconds();
@@ -172,23 +167,46 @@ pub const Stats = struct {
         const bold = if (c) term.bold else "";
         const dim = if (c) term.dim else "";
         const reset = if (c) term.reset else "";
-        const mode = if (s.consume_limits) |limits| limits.modeText(&mode_buf) else "";
-        if (s.records == 0) {
-            const waiting = if (max_records) |max|
-                try std.fmt.bufPrint(&waiting_buf, "waiting for {d} record{s}", .{ max, if (max == 1) "" else "s" })
+        if (s.consume_limits) |limits| {
+            var activity_buf: [64]u8 = undefined;
+            const activity = if (s.records == 0)
+                if (limits.max_records) |max|
+                    try std.fmt.bufPrint(&activity_buf, "waiting for {d} record{s}", .{ max, if (max == 1) "" else "s" })
+                else
+                    "waiting for records"
+            else if (limits.max_records) |max|
+                try std.fmt.bufPrint(&activity_buf, "{d} of {d} msgs", .{ s.records, max })
             else
-                "waiting for records";
-            const wait_mode = if (mode.len == 0) "Ctrl-C to stop" else mode;
-            return std.fmt.bufPrint(line, "\r\x1b[K{s}{s}{s}  {s}{s}{s}{s}{s}  {d:.1}s  {s}{s}{s}", .{
-                cyan, s.topic, reset, dim, waiting, s.waiting_hint, spinner(elapsed), reset, secs, dim, wait_mode, reset,
+                try std.fmt.bufPrint(&activity_buf, "{s} msgs", .{count});
+            var mode_buf: [80]u8 = undefined;
+            const mode = limits.modeText(&mode_buf, false);
+            var detail_buf: [128]u8 = undefined;
+            const details = if (s.records == 0)
+                try std.fmt.bufPrint(&detail_buf, "{s}  {d:.1}s", .{ spinner(elapsed), secs })
+            else
+                try std.fmt.bufPrint(&detail_buf, "  {s} msg/s  {s}/s{s}  {d:.1}s", .{ msg_rate, byte_rate, offset, secs });
+            const width = cols -| 1;
+            const shown_activity = activity[0..@min(activity.len, width)];
+            var space = width - shown_activity.len;
+            const shown_mode = if (mode.len + 2 <= space) mode else "";
+            if (shown_mode.len != 0) space -= shown_mode.len + 2;
+            const shown_topic = s.topic[0..@min(s.topic.len, space -| 2)];
+            if (shown_topic.len != 0) space -= shown_topic.len + 2;
+            const hint = if (s.records == 0 and s.waiting_hint.len <= space) s.waiting_hint else "";
+            space -= hint.len;
+            return std.fmt.bufPrint(line, "\r\x1b[K{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+                cyan,                                      shown_topic, reset,                                 if (shown_topic.len != 0) "  " else "",
+                shown_activity,                            hint,        if (shown_mode.len != 0) "  " else "", shown_mode,
+                if (details.len <= space) details else "",
             });
         }
-        const mode_sep = if (mode.len == 0) "" else "  ";
-        const mode_start = if (mode.len == 0) "" else dim;
-        const mode_end = if (mode.len == 0) "" else reset;
-        return std.fmt.bufPrint(line, "\r\x1b[K{s}{s}{s}  {s}{s:>6}{s} msgs  {s}{s:>6}{s} msg/s  {s}{s:>10}{s}/s{s}  {d:.1}s{s}{s}{s}{s}", .{
-            cyan,     s.topic,    reset, bold,     count, reset, bold, msg_rate, reset, bold, byte_rate, reset, offset, secs,
-            mode_sep, mode_start, mode,  mode_end,
+        if (s.records == 0) {
+            return std.fmt.bufPrint(line, "\r\x1b[K{s}{s}{s}  {s}waiting for records{s}{s}{s}  {d:.1}s  {s}Ctrl-C to stop{s}", .{
+                cyan, s.topic, reset, dim, s.waiting_hint, spinner(elapsed), reset, secs, dim, reset,
+            });
+        }
+        return std.fmt.bufPrint(line, "\r\x1b[K{s}{s}{s}  {s}{s:>6}{s} msgs  {s}{s:>6}{s} msg/s  {s}{s:>10}{s}/s{s}  {d:.1}s", .{
+            cyan, s.topic, reset, bold, count, reset, bold, msg_rate, reset, bold, byte_rate, reset, offset, secs,
         });
     }
 
@@ -338,19 +356,31 @@ test "consume progress shows record cap and exit condition" {
     st.waiting_hint = " (new records only; use -B for history)";
     st.consume_limits = .{ .max_records = 1, .idle_ms = null, .follow = false, .default_idle = false };
     var buf: [384]u8 = undefined;
-    var text = try st.progressLine(&buf, st.started);
-    try std.testing.expect(std.mem.indexOf(u8, text, "waiting for 1 record (new records only; use -B for history)") != null);
-    try std.testing.expect(std.mem.endsWith(u8, text, "no idle timeout"));
+    var text = try st.progressLine(&buf, st.started, 100);
+    try std.testing.expect(std.mem.indexOf(u8, text, "waiting for 1 record (new records only; use -B for history)  no idle timeout") != null);
 
     st.add(2, 10);
     st.consume_limits = .{ .max_records = 5, .idle_ms = 3000, .follow = false, .default_idle = false };
-    text = try st.progressLine(&buf, st.started);
-    try std.testing.expect(std.mem.indexOf(u8, text, "2 of 5 msgs") != null);
-    try std.testing.expect(std.mem.endsWith(u8, text, "idle timeout: 3000 ms"));
+    text = try st.progressLine(&buf, st.started, 80);
+    try std.testing.expect(std.mem.indexOf(u8, text, "2 of 5 msgs  idle 3000 ms") != null);
 
     st.consume_limits = .{ .max_records = null, .idle_ms = null, .follow = true, .default_idle = false };
-    text = try st.progressLine(&buf, st.started);
-    try std.testing.expect(std.mem.endsWith(u8, text, "--follow (no idle timeout)"));
+    text = try st.progressLine(&buf, st.started, 80);
+    try std.testing.expect(std.mem.indexOf(u8, text, "--follow") != null);
+}
+
+test "consume progress fits the terminal without wrapping" {
+    var st = Stats.init(std.testing.io, "a-topic-name-that-would-normally-cause-the-consume-progress-line-to-wrap", false);
+    defer st.deinit();
+    st.consume_limits = .{ .max_records = null, .idle_ms = 5000, .follow = false, .default_idle = true };
+    st.add(2, 10);
+    var buf: [384]u8 = undefined;
+    const text = try st.progressLine(&buf, st.started, 80);
+    try std.testing.expect(text.len - "\r\x1b[K".len < 80);
+    try std.testing.expect(std.mem.endsWith(u8, text, "2 msgs  idle 5000 ms"));
+
+    const narrow = try st.progressLine(&buf, st.started, 8);
+    try std.testing.expectEqualStrings("\r\x1b[K2 msgs", narrow);
 }
 
 test "verbose consume limits show the cap and effective idle timeout" {

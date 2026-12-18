@@ -945,7 +945,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     live_stats = &stats;
     stats.clear_before_output = stdout_tty;
     stats.consume_limits = limits;
-    stats.waiting_hint = switch (consume.start) {
+    stats.waiting_hint = if (consume.group != null) "" else switch (consume.start) {
         .latest => " (new records only; use -B for history)",
         .earliest => " from the beginning",
         .offset => " from the given offset",
@@ -957,7 +957,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         std.debug.print("kite: consuming '{s}'{s}\n", .{ topic_name, w.buffered() });
     }
     installSignalHandlers();
-    if (consume.max_records != 0) stats.maybeRender();
+    if (consume.max_records != 0 and !stdoutClosed()) stats.maybeRender();
     const consumed = consumer.run(&cli, .{
         .topic = topic_name,
         .group = consume.group,
@@ -978,7 +978,10 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         error.OffsetOutOfRange => fatalErr(&cli, "cannot start consuming"),
         error.WriteFailed => {
             const write_err = stdout.err orelse error.Unexpected;
-            if (write_err == error.BrokenPipe or stdoutClosed()) std.process.exit(0);
+            if (write_err == error.BrokenPipe or stdoutClosed()) {
+                stats.clearLine();
+                std.process.exit(0);
+            }
             fatal("cannot write stdout: {s}", .{@errorName(write_err)});
         },
         error.FetchFailed => fatalErr(&cli, "consume failed"),
@@ -986,7 +989,10 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         else => fatalErr(&cli, "consume failed"),
     };
     stdout.flush() catch |err| switch (err) {
-        error.BrokenPipe => std.process.exit(0),
+        error.BrokenPipe => {
+            stats.clearLine();
+            std.process.exit(0);
+        },
         else => fatal("cannot write stdout: {s}", .{@errorName(err)}),
     };
     const stopped_by_signal = interrupted.load(.acquire);
