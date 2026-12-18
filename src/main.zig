@@ -1097,7 +1097,8 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
             }
             if (diagnostics.saved or ((diagnostics.fresh or diagnostics.saved_offsets_reset) and consume.start == .latest)) {
                 const preview_args = consumeHintArgs(alloc, topic_name, consume.common) catch fatal("out of memory", .{});
-                note("preview history without changing group offsets: kite consume -B -n 10 --idle 3s {s}", .{preview_args});
+                const isolation_arg = if (consume.isolation == .read_uncommitted) " --read-uncommitted" else "";
+                note("preview history without changing group offsets: kite consume -B -n 10 --idle 3s {s}{s}", .{ preview_args, isolation_arg });
             }
             if (diagnostics.pending) {
                 if (diagnostics.unstable_commit)

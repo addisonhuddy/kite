@@ -818,8 +818,8 @@ def check_hints():
         ("mixed", [], True, ["saved offsets and the end of uncommitted partitions", preview], [replay, transaction], {(0, 1), (1, 0)}),
         ("empty", ["-B"], True, ["no partitions assigned"], ["from the beginning", replay, preview, transaction], set()),
         ("unstable", ["--read-uncommitted"], True, ["some group offsets are unstable", stable], [replay, preview, transaction], set()),
-        ("hidden", ["-B"], False, [transaction, preview], [replay, stable], {(0, 1)}),
-        ("hidden", ["--read-uncommitted"], False, [preview], [transaction, stable], {(0, 1)}),
+        ("hidden", ["-B"], False, [transaction, preview], [replay, stable, "--read-uncommitted"], {(0, 1)}),
+        ("hidden", ["--read-uncommitted"], False, [f"{preview} --read-uncommitted"], [transaction, stable, f"{describe} --read-uncommitted"], {(0, 1)}),
         ("saved", ["-q"], False, [], [preview, describe, "record(s) consumed"], {(0, 1)}),
     ]:
         with Broker(f"hints-{kind}") as broker:
