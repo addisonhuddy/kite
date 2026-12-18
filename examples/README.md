@@ -33,8 +33,8 @@ printf '%s\n' '{"id":1,"value":"sale","price":100}' | kite produce --format valu
 # Store "sale" as the value with a separate Kafka key and headers.
 printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --json events
 
-# Copy key, value, and headers between topics.
-kite consume -B --json events | kite produce --json events-copy
+# Copy existing records and stop after 5 seconds without a record.
+kite consume --json -B --idle 5s events | kite produce --json events-copy
 ```
 
 `--json` expects `value` or `value_b64` in the envelope. It ignores consume metadata

@@ -104,7 +104,13 @@ printf '%s\n' '{"id":1,"value":"sale","price":100}' | kite produce --format valu
 printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --json events
 ```
 
-Use `--json` for envelopes, including `kite consume --json src | kite produce --json dst`.
+Use `--json` for envelopes. To copy existing records and stop after 5 seconds
+without a record:
+
+```sh
+kite consume --json -B --idle 5s src | kite produce --json dst
+```
+
 The producer ignores consume metadata (`topic`, `partition`, `offset`, `timestamp`)
 and warns once per other unknown top-level field, up to 16 distinct fields.
 
