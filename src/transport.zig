@@ -271,11 +271,17 @@ pub const Conn = struct {
             c.net_reader.poll_nonblock = prev;
             c.net_reader.poll_would_block = false;
         }
-        const header = c.input.peek(4) catch return if (c.net_reader.poll_would_block) .pending else .failed;
+        const header = c.input.peek(4) catch return c.responseReadFailure();
         const len = std.mem.readInt(u32, header[0..4], .big);
         if (len > c.input.buffer.len - 4) return .oversized;
-        c.input.fill(@as(usize, len) + 4) catch return if (c.net_reader.poll_would_block) .pending else .failed;
+        c.input.fill(@as(usize, len) + 4) catch return c.responseReadFailure();
         return .complete;
+    }
+
+    fn responseReadFailure(c: *Conn) ResponseStatus {
+        if (c.net_reader.poll_would_block) return .pending;
+        c.close();
+        return .failed;
     }
 
     fn ioError(c: *Conn) TransportError {

@@ -3052,6 +3052,10 @@ test "idempotent produce waits for the first ack before pipelining a partition" 
     try next_peer.shutdown(io, .send);
     try std.testing.expect(!try c.produceDrainReady("topic"));
     try std.testing.expectEqual(2, c.outstanding.items.len);
+    for (c.outstanding.items) |o| {
+        try std.testing.expect(o.corr >= 0);
+        try std.testing.expect(c.conns.get(o.ckey).?.closed);
+    }
 }
 
 test "idle produce drain defers retries without waiting for other broker replies" {
