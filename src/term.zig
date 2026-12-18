@@ -40,6 +40,13 @@ pub fn escapeText(alloc: std.mem.Allocator, value: []const u8) ![]const u8 {
     return output.toOwnedSlice();
 }
 
+pub fn isUnicodeDisplayControl(cp: u21) bool {
+    return switch (cp) {
+        0x0080...0x009f, 0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069 => true,
+        else => false,
+    };
+}
+
 fn writeIfEscaped(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!bool {
     var start: usize = 0;
     var i: usize = 0;
@@ -50,10 +57,7 @@ fn writeIfEscaped(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error
             std.unicode.utf8Decode(value[i..][0..len]) catch null
         else
             null;
-        const unicode_control = switch (cp orelse 0) {
-            0x0080...0x009f, 0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069 => true,
-            else => false,
-        };
+        const unicode_control = isUnicodeDisplayControl(cp orelse 0);
         const next = i + if (cp != null) @as(usize, len) else 1;
         if (!unicode_control and cp != null and !std.ascii.isControl(byte) and byte != '\\') {
             i = next;

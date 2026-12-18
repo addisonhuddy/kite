@@ -218,10 +218,8 @@ pub fn main(init: std.process.Init) !void {
         fatal("--txn requires enable.idempotence=true", .{});
     var cli = client.Client.init(std.heap.page_allocator, io, init.environ_map, &cfg);
     cli.operation = .produce;
-    connectAndResolve(&cli, topic, "write", quiet, if (produce.require_existing)
-        .require_existing
-    else
-        .{ .create = source.target });
+    const error_target = ErrorTarget.init(&source, produce.common, init.environ_map);
+    connectAndResolve(&cli, alloc, topic, "write", error_target, if (produce.require_existing) .require_existing else .create);
     if (produce.txn) |txn_id| {
         installSignalHandlers();
         cli.initTransaction(txn_id) catch |err| produceFatal(&cli, err);
@@ -907,6 +905,93 @@ fn unknownTargetFatal(alloc: std.mem.Allocator, source: *config.Source) noreturn
     fatal("no cluster '{f}' in {f} (available: {s})", .{ target, file, names });
 }
 
+const ErrorTarget = struct {
+    name: ?[]const u8,
+    config_path: ?[]const u8,
+    bootstrap: ?[]const u8,
+    quiet: bool,
+
+    fn init(source: *const config.Source, common: cli_args.Common, env: *const std.process.Environ.Map) ErrorTarget {
+        return .{
+            .name = source.target,
+            .config_path = source.requested,
+            .bootstrap = if (source.origins.get(.bootstrap_servers) == .env) env.get("BOOTSTRAP_SERVERS") else common.bootstrap,
+            .quiet = common.quiet,
+        };
+    }
+
+    fn context(target: ErrorTarget, alloc: std.mem.Allocator) []const u8 {
+        if (target.bootstrap) |bootstrap| {
+            const address = terminalText(alloc, bootstrap);
+            if (target.name) |name| return std.fmt.allocPrint(alloc, " on bootstrap '{s}' (overriding cluster '{s}')", .{
+                address, terminalText(alloc, name),
+            }) catch oom();
+            return std.fmt.allocPrint(alloc, " on bootstrap '{s}'", .{address}) catch oom();
+        }
+        const name = target.name orelse return "";
+        return std.fmt.allocPrint(alloc, " on cluster '{s}'", .{terminalText(alloc, name)}) catch oom();
+    }
+
+    fn listHint(target: ErrorTarget, alloc: std.mem.Allocator, resource: enum { group, topic }) []const u8 {
+        for ([_]?[]const u8{ target.name, target.config_path, target.bootstrap }) |value|
+            if (value) |arg| if (!isSafeHintArg(arg)) return "";
+
+        var command: std.Io.Writer.Allocating = .init(alloc);
+        const w = &command.writer;
+        w.writeAll(switch (resource) {
+            .group => "; try: kite group list --all",
+            .topic => "; try: kite topic list",
+        }) catch oom();
+        if (target.name) |name| {
+            w.writeByte(' ') catch oom();
+            writeShellArg(w, std.fmt.allocPrint(alloc, "@{s}", .{name}) catch oom());
+        }
+        if (target.config_path) |path| {
+            w.writeAll(" --config ") catch oom();
+            writeShellArg(w, path);
+        }
+        if (target.bootstrap) |bootstrap| {
+            w.writeAll(" --bootstrap ") catch oom();
+            writeShellArg(w, bootstrap);
+        }
+        return command.toOwnedSlice() catch oom();
+    }
+};
+
+fn isSafeHintArg(value: []const u8) bool {
+    const utf8 = std.unicode.Utf8View.init(value) catch return false;
+    var it = utf8.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x20 or cp == 0x7f or term.isUnicodeDisplayControl(cp)) return false;
+    }
+    return true;
+}
+
+fn writeShellArg(w: *std.Io.Writer, value: []const u8) void {
+    for (value) |byte| {
+        if (std.ascii.isAlphanumeric(byte) or std.mem.indexOfScalar(u8, "@_./:-,", byte) != null) continue;
+        w.writeByte('\'') catch oom();
+        for (value) |ch| {
+            if (ch == '\'') w.writeAll("'\\''") catch oom() else w.writeByte(ch) catch oom();
+        }
+        w.writeByte('\'') catch oom();
+        return;
+    }
+    if (value.len == 0) w.writeAll("''") catch oom() else w.writeAll(value) catch oom();
+}
+
+fn missingTopic(alloc: std.mem.Allocator, target: ErrorTarget, topic: []const u8, code: []const u8, comptime extra: []const u8) []const u8 {
+    return std.fmt.allocPrint(alloc, "topic '{s}' does not exist" ++ extra ++ "{s}: {s}{s}", .{
+        terminalText(alloc, topic), target.context(alloc), code, target.listHint(alloc, .topic),
+    }) catch oom();
+}
+
+fn missingGroup(alloc: std.mem.Allocator, target: ErrorTarget, group: []const u8) noreturn {
+    fatal("consumer group '{s}' not found{s}: GROUP_ID_NOT_FOUND{s}", .{
+        terminalText(alloc, group), target.context(alloc), target.listHint(alloc, .group),
+    });
+}
+
 /// Read confirmations from /dev/tty rather than stdin, which may be a pipe.
 fn openConfirmTerminal(io: std.Io) ?std.Io.File {
     if (!(std.Io.File.stderr().isTty(io) catch false)) return null;
@@ -959,9 +1044,9 @@ fn shouldCreateTopic(cli: *client.Client, topic: []const u8, target: ?[]const u8
 
 /// Create the missing topic, then poll metadata until the brokers agree on
 /// its partition->leader table (a fresh topic reports no leader briefly).
-fn createAndResolve(cli: *client.Client, topic: []const u8, access: []const u8, quiet: bool, target: ?[]const u8) void {
-    if (!shouldCreateTopic(cli, topic, target))
-        fatal("topic '{s}' does not exist and was not created (answer y to create it, or create it with your admin tooling)", .{topic});
+fn createAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget) void {
+    if (!shouldCreateTopic(cli, topic, target.name))
+        fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), " and was not created")});
     // TopicAlreadyExists counts as success: someone else won the race.
     _ = cli.createTopic(topic, .{}) catch |err| switch (err) {
         error.TopicAlreadyExists => client.Client.CreateResult{ .partitions = -1, .replication_factor = -1 },
@@ -971,8 +1056,8 @@ fn createAndResolve(cli: *client.Client, topic: []const u8, access: []const u8, 
         ),
         else => fatalErr(cli, "could not create topic"),
     };
-    if (!quiet) done("created topic '{s}'", .{topic});
-    waitForTopic(cli, topic, access, quiet);
+    if (!target.quiet) done("created topic '{s}'", .{topic});
+    waitForTopic(cli, topic, access, target.quiet);
 }
 
 /// Poll metadata until the brokers agree on the topic's partition->leader
@@ -1003,14 +1088,14 @@ fn waitForTopic(cli: *client.Client, topic: []const u8, access: []const u8, quie
     }
 }
 
-const MissingTopic = union(enum) {
+const MissingTopic = enum {
     fail,
     require_existing,
-    create: ?[]const u8,
+    create,
 };
 
 /// Bootstrap and fetch topic metadata, exiting with a mode-aware message.
-fn connectAndResolve(cli: *client.Client, topic: []const u8, access: []const u8, quiet: bool, missing: MissingTopic) void {
+fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget, missing: MissingTopic) void {
     cli.bootstrap() catch fatalErr(cli, "could not reach any bootstrap server");
     var retry: client.Retry = .{};
     while (true) {
@@ -1020,9 +1105,9 @@ fn connectAndResolve(cli: *client.Client, topic: []const u8, access: []const u8,
                 fatalErr(cli, "metadata lookup failed");
             },
             error.TopicNotFound => switch (missing) {
-                .fail => fatal("topic '{s}' does not exist", .{topic}),
-                .require_existing => fatal("topic '{s}' does not exist (--require-existing prevents creation)", .{topic}),
-                .create => |target| createAndResolve(cli, topic, access, quiet, target),
+                .fail => fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), "")}),
+                .require_existing => fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), " (--require-existing prevents creation)")}),
+                .create => createAndResolve(cli, alloc, topic, access, target),
             },
             error.TopicAuthorizationFailed => fatal(
                 "not authorized to {s} topic '{s}' (check ACLs for this principal; on managed clusters this is also what a missing topic looks like)",
@@ -1104,7 +1189,8 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         alloc;
     var cli = client.Client.init(client_alloc, init.io, init.environ_map, &cfg);
     cli.operation = .consume;
-    connectAndResolve(&cli, topic_name, "read", quiet, .fail);
+    const target = ErrorTarget.init(&dummy_source, consume.common, init.environ_map);
+    connectAndResolve(&cli, alloc, topic_name, "read", target, .fail);
 
     const stdout_tty = std.Io.File.stdout().isTty(init.io) catch false;
     const stdout_color = term.detect(init.io, std.Io.File.stdout(), init.environ_map);
@@ -1164,7 +1250,10 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         .sink_closed = stdoutClosed,
         .color = stdout_color,
     }, &stdout.interface) catch |err| switch (err) {
-        error.PartitionNotFound => fatal("partition {d} not found in topic '{s}'", .{ consume.partition orelse -1, topic_name }),
+        error.PartitionNotFound => fatal("partition {d} not found in topic '{s}'{s}; valid partitions: 0..{d}", .{
+            consume.partition.?, terminalText(alloc, topic_name), target.context(alloc), cli.partitionCount() - 1,
+        }),
+        error.GroupNotFound => missingGroup(alloc, target, consume.group.?),
         error.OffsetOutOfRange => fatalErr(&cli, "cannot start consuming"),
         error.WriteFailed => {
             const write_err = stdout.err orelse error.Unexpected;
@@ -1456,9 +1545,9 @@ fn showHelpPage(init: std.process.Init, alloc: std.mem.Allocator, text: []const 
     } else writeText(init, std.Io.File.stdout(), text);
 }
 
-fn updateErr(cli: *client.Client, alloc: std.mem.Allocator, name: []const u8, err: anyerror) noreturn {
+fn updateErr(cli: *client.Client, alloc: std.mem.Allocator, target: ErrorTarget, name: []const u8, err: anyerror) noreturn {
     switch (err) {
-        error.TopicNotFound => fatal("{s}", .{cli_args.errCat(alloc, &.{ "topic '", name, "' does not exist" })}),
+        error.TopicNotFound => fatal("{s}", .{missingTopic(alloc, target, name, cli.errDetail(), "")}),
         error.TopicAuthorizationFailed => fatal("{s}", .{cli_args.errCat(alloc, &.{ "not authorized to alter topic '", name, "' (check ACLs for this principal)" })}),
         else => fatalErr(cli, "could not update topic"),
     }
@@ -1474,6 +1563,7 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
         .ok => |v| v,
     };
     var cfg = loadConfig(init, alloc, opts.common, &dummy_source);
+    const target = ErrorTarget.init(&dummy_source, opts.common, init.environ_map);
     var c = client.Client.init(alloc, init.io, init.environ_map, &cfg);
     c.operation = if (opts.action == .list) .list_groups else .describe_group;
     c.bootstrap() catch fatalErr(&c, "could not reach any bootstrap server");
@@ -1503,8 +1593,14 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
     }
     const group = opts.group.?;
     const group_text = terminalText(alloc, group);
-    const described = c.describeGroup(alloc, group) catch fatalErr(&c, "could not describe group");
-    const fetched = c.fetchGroupOffsets(alloc, .{ .group = group }) catch fatalErr(&c, "could not fetch group offsets");
+    const described = c.describeGroup(alloc, group) catch |err| switch (err) {
+        error.GroupNotFound => missingGroup(alloc, target, group),
+        else => fatalErr(&c, "could not describe group"),
+    };
+    const fetched = c.fetchGroupOffsets(alloc, .{ .group = group }) catch |err| switch (err) {
+        error.GroupNotFound => missingGroup(alloc, target, group),
+        else => fatalErr(&c, "could not fetch group offsets"),
+    };
     const Row = struct { topic: []const u8, partition: i32, committed: i64 = -1, member: []const u8 = "", client_id: []const u8 = "" };
     var rows: std.ArrayList(Row) = .empty;
     for (fetched.offsets) |p| rows.append(alloc, .{ .topic = p.topic, .partition = p.partition, .committed = p.offset }) catch oom();
@@ -1741,6 +1837,7 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
         if (!ok) fatal("topics were not deleted", .{});
     }
 
+    const target = ErrorTarget.init(&source, topic.common, init.environ_map);
     var cli = client.Client.init(alloc, init.io, init.environ_map, &cfg);
     cli.operation = switch (topic.action) {
         .list => .metadata,
@@ -1862,7 +1959,7 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
                             continue;
                         } else {
                             failed = true;
-                            errLine("{s}", .{cli_args.errCat(alloc, &.{ "topic '", name, "' does not exist" })});
+                            errLine("{s}", .{missingTopic(alloc, target, name, cli.errDetail(), "")});
                         },
                         error.TopicAuthorizationFailed => {
                             failed = true;
@@ -1885,11 +1982,11 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
             var grew = false;
             if (topic.partitions) |n| {
                 if (nconfigs > 0) {
-                    cli.alterTopicConfigs(name, topic.set, topic.unset, true) catch |err| updateErr(&cli, alloc, name, err);
+                    cli.alterTopicConfigs(name, topic.set, topic.unset, true) catch |err| updateErr(&cli, alloc, target, name, err);
                 }
                 grew = true;
                 cli.createPartitions(name, n) catch |err| {
-                    if (nconfigs == 0 or err != error.PartitionsUnchanged) updateErr(&cli, alloc, name, err);
+                    if (nconfigs == 0 or err != error.PartitionsUnchanged) updateErr(&cli, alloc, target, name, err);
                     grew = false;
                 };
                 if (!quiet) done("topic '{s}' now has {d} partition(s)", .{ name, n });
@@ -1897,7 +1994,7 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
             if (nconfigs > 0) {
                 cli.alterTopicConfigs(name, topic.set, topic.unset, false) catch |err| {
                     if (grew) errLine("partitions increased on '{s}', retry the config changes without --partitions", .{name});
-                    updateErr(&cli, alloc, name, err);
+                    updateErr(&cli, alloc, target, name, err);
                 };
                 if (!quiet) done("updated {d} config(s) on topic '{s}'", .{ nconfigs, name });
             }
