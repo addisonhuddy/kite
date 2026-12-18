@@ -173,6 +173,26 @@ got=$(zig-out/bin/kite consume -B -n 1 --idle 3s --format value "$JSON_RAW")
 [ "$got" = "$raw" ] || fail "json-raw: expected the whole line, got [$got]"
 echo "PASS JSON envelope warnings and raw JSON values"
 
+JSON_WIDE="kite-json-wide-$(date +%s)-$RANDOM"
+python3 -c '
+import sys
+padding = b"x" * (4 << 20)
+for index in [0, 1, 2, 0, *range(3, 18)]:
+    sys.stdout.buffer.write(b"{\"wide-%02d-" % index + padding + b"\":1,\"value\":\"ok\"}\n")
+' | (ulimit -v 65536; exec timeout 30s zig-out/bin/kite produce --json "$JSON_WIDE") \
+    2>"$TMP/json-wide.err" || { tail -c 2048 "$TMP/json-wide.err"; fail "json-wide: produce under 64 MiB"; }
+grep -Fq '19 record(s) produced' "$TMP/json-wide.err" || fail "json-wide: expected to produce all records"
+awk '
+    /ignoring unknown JSON envelope field/ {
+        warnings++
+        if (length($0) > 200 || $0 !~ /\.\.\."/ || $0 ~ /"wide-1[67]-/) bad = 1
+        if ($0 ~ /"wide-00-/) first++
+    }
+    /further unknown JSON envelope fields will not be reported/ { final++ }
+    END { exit !(warnings == 16 && first == 1 && final == 1 && !bad) }
+' "$TMP/json-wide.err" || fail "json-wide: expected 16 bounded warnings and one suppression notice"
+echo "PASS wide JSON envelope fields across produce batches under 64 MiB"
+
 # Invalid UTF-8 in record fields must survive a jq pass and a JSON produce.
 B64_SRC="kite-b64-src-$(date +%s)-$RANDOM"
 B64_DST="kite-b64-dst-$(date +%s)-$RANDOM"

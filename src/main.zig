@@ -345,7 +345,7 @@ pub fn main(init: std.process.Init) !void {
                 break :read_loop;
             },
         };
-        json_field_warnings.report(alloc, &stats);
+        json_field_warnings.report(&stats);
         t_read += timer.lap();
         total += 1;
         const size = recordSize(rec);
@@ -488,26 +488,49 @@ const JsonRecordField = enum { key, key_b64, value, value_b64, headers, topic, p
 
 const JsonFieldWarnings = struct {
     const limit = 16;
+    const Entry = struct {
+        fingerprint: u64,
+        preview: [96]u8 = undefined,
+        preview_len: usize = 0,
+        truncated: bool = false,
 
-    names: [limit][]const u8 = undefined,
+        fn init(fingerprint: u64, name: []const u8) Entry {
+            var entry: Entry = .{ .fingerprint = fingerprint };
+            var writer = std.Io.Writer.fixed(&entry.preview);
+            for (name) |byte| {
+                std.zig.stringEscape(&.{byte}, &writer) catch {
+                    entry.truncated = true;
+                    break;
+                };
+                entry.preview_len = writer.buffered().len;
+            }
+            return entry;
+        }
+
+        fn text(entry: *const Entry) []const u8 {
+            return entry.preview[0..entry.preview_len];
+        }
+    };
+
+    entries: [limit]Entry = undefined,
     len: usize = 0,
     reported: usize = 0,
 
     fn add(warnings: *JsonFieldWarnings, name: []const u8) void {
         if (warnings.len == limit) return;
-        for (warnings.names[0..warnings.len]) |seen| {
-            if (std.mem.eql(u8, name, seen)) return;
+        const fingerprint = std.hash.Wyhash.hash(0, name);
+        for (warnings.entries[0..warnings.len]) |*seen| {
+            if (fingerprint == seen.fingerprint) return;
         }
-        warnings.names[warnings.len] = name;
+        warnings.entries[warnings.len] = .init(fingerprint, name);
         warnings.len += 1;
     }
 
-    fn report(warnings: *JsonFieldWarnings, alloc: std.mem.Allocator, stats: *stats_mod.Stats) void {
+    fn report(warnings: *JsonFieldWarnings, stats: *stats_mod.Stats) void {
         if (warnings.reported == warnings.len) return;
         stats.clearLine();
-        for (warnings.names[warnings.reported..warnings.len]) |*name| {
-            note("warning: ignoring unknown JSON envelope field \"{f}\"; use --format value to send the whole line", .{std.zig.fmtString(name.*)});
-            name.* = alloc.dupe(u8, name.*) catch oom();
+        for (warnings.entries[warnings.reported..warnings.len]) |*entry| {
+            note("warning: ignoring unknown JSON envelope field \"{s}{s}\"; use --format value to send the whole line", .{ entry.text(), if (entry.truncated) "..." else "" });
         }
         warnings.reported = warnings.len;
         if (warnings.reported == limit)
@@ -753,8 +776,8 @@ test "JSON produce identifies unknown top-level fields but not consume metadata"
     , &.{}, &unknown);
     try std.testing.expectEqualStrings("{\"price\":100}", result.record.value.?);
     try std.testing.expectEqual(@as(usize, 2), unknown.len);
-    try std.testing.expectEqualStrings("id", unknown.names[0]);
-    try std.testing.expectEqualStrings("price", unknown.names[1]);
+    try std.testing.expectEqualStrings("id", unknown.entries[0].text());
+    try std.testing.expectEqualStrings("price", unknown.entries[1].text());
 }
 
 test "JSON produce caps distinct unknown envelope fields across records" {
@@ -766,8 +789,18 @@ test "JSON produce caps distinct unknown envelope fields across records" {
         try std.testing.expectEqualStrings("3", result.record.value.?);
         try std.testing.expectEqual(@min(i + 2, JsonFieldWarnings.limit), warnings.len);
     }
-    try std.testing.expectEqualStrings("id", warnings.names[0]);
-    try std.testing.expectEqualStrings("field14", warnings.names[warnings.len - 1]);
+    try std.testing.expectEqualStrings("id", warnings.entries[0].text());
+    try std.testing.expectEqualStrings("field14", warnings.entries[warnings.len - 1].text());
+}
+
+test "JSON produce caps escaped field previews without splitting escape sequences" {
+    var warnings: JsonFieldWarnings = .{};
+    const prefix = "a" ** 94;
+    warnings.add(prefix ++ "\x1b" ++ "different tails");
+    warnings.add(prefix ++ "\x1b" ++ "are not duplicates");
+    try std.testing.expectEqual(@as(usize, 2), warnings.len);
+    try std.testing.expectEqualStrings(prefix, warnings.entries[0].text());
+    try std.testing.expect(warnings.entries[0].truncated);
 }
 
 test "JSON produce missing value suggests raw value format" {
