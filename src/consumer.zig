@@ -463,7 +463,6 @@ const GroupSession = struct {
     uncommitted_loss: ?anyerror = null,
     lost_commits: std.ArrayList(LostCommit) = .empty,
     lost_commits_overflow: bool = false,
-    revoke_pending: bool = false,
 
     const LostCommit = struct {
         pidx: i32,
@@ -719,7 +718,6 @@ const GroupSession = struct {
         s.position_leader = null;
         s.position_fetch_due = false;
         s.stale_retries = 0;
-        s.revoke_pending = false;
         s.c.vlog("group '{s}': fenced; rejoining", .{s.opts.group.?});
     }
 
@@ -889,7 +887,6 @@ const GroupSession = struct {
                     s.interval = @intCast(@max(1, reply.heartbeat_interval_ms));
                     s.last_heartbeat = sent;
                     s.heartbeat_due = false;
-                    s.revoke_pending = false;
                     s.heartbeatSucceeded();
                     return false;
                 }
@@ -1015,11 +1012,7 @@ const GroupSession = struct {
         s.heartbeat_due = false;
         s.beginRound();
         if (joining) s.c.vlog("joined group '{s}', member {s}, epoch {d}", .{ s.opts.group.?, s.member, s.epoch });
-        if (result.assignment) |assignment| {
-            try s.initializeAssignment(arena, assignment);
-        } else {
-            s.revoke_pending = false;
-        }
+        if (result.assignment) |assignment| try s.initializeAssignment(arena, assignment);
         s.heartbeatSucceeded();
     }
 
@@ -1040,10 +1033,7 @@ const GroupSession = struct {
             assigned = t.partitions;
         }
         const topic_changed = !std.mem.eql(u8, &prev_topic_id, &s.c.topic_id);
-        if (!topic_changed and !assignmentChanged(s.owned.items, assigned)) {
-            s.revoke_pending = false;
-            return;
-        }
+        if (!topic_changed and !assignmentChanged(s.owned.items, assigned)) return;
         var next: std.ArrayList(Cursor) = .empty;
         defer next.deinit(s.c.alloc);
         for (assigned) |p| {
@@ -1072,19 +1062,15 @@ const GroupSession = struct {
             s.c.vlog("group '{s}': topic recreated; resetting cursors", .{s.opts.group.?});
         } else {
             s.commit(alloc, true) catch |err| {
-                // Keep the prior assignment until revocation commits or the member leaves,
-                // abort any partial heartbeat so the retry sends a full assignment, and pause fetching.
+                // Match Apache Kafka's KIP-848 consumer (AbstractMembershipManager):
+                // attempt a bounded auto-commit before revocation, but proceed with
+                // releasing revoked partitions if it fails so rebalancing does not stall.
                 s.c.vlog("group '{s}': revoke commit failed ({s}); progress may replay", .{ s.opts.group.?, @errorName(err) });
-                s.abortInFlightHeartbeat();
-                s.heartbeat_due = true;
-                s.revoke_pending = true;
-                return err;
             };
             for (next.items) |*cursor| for (s.owned.items) |owned| {
                 if (cursor.pidx == owned.pidx) cursor.* = owned;
             };
         }
-        s.revoke_pending = false;
         std.mem.swap(std.ArrayList(Cursor), &s.owned, &next);
         s.positions_pending_initial = false;
         for (s.owned.items) |cursor| if (cursor.awaiting_position and !cursor.offsets_fetched) {
@@ -1819,8 +1805,8 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             session.stale_retries = 0;
             continue;
         }
-        if (session.owned.items.len == 0 or session.revoke_pending) {
-            if (session.owned.items.len == 0) session.render();
+        if (session.owned.items.len == 0) {
+            session.render();
             c.sleep(@min(50, @max(1, session.interval / 4)));
             continue;
         }
@@ -3286,7 +3272,7 @@ test "recreated topic with same or overlapping partitions resets cursors instead
     }
 }
 
-test "failed revoke commit preserves owned assignment instead of acknowledging revocation" {
+test "failed revoke commit releases revoked partitions so rebalance does not stall" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const host = "127.0.0.1";
@@ -3376,18 +3362,19 @@ test "failed revoke commit preserves owned assignment instead of acknowledging r
     };
     defer session.owned.deinit(alloc);
     try session.owned.append(alloc, .{ .pidx = 0, .leader = broker, .offset = 5, .emitted = 5, .committed = 2 });
-    try session.owned.append(alloc, .{ .pidx = 1, .leader = broker, .offset = 3, .emitted = 3, .committed = 3 });
+    try session.owned.append(alloc, .{ .pidx = 1, .leader = broker, .offset = 3, .emitted = 3, .committed = 2 });
 
     const assignment = [_]protocol.TopicAssignment{.{ .topic_id = tid, .partitions = &.{1} }};
-    try std.testing.expectError(error.StaleMemberEpoch, session.initializeAssignment(&arena, &assignment));
+    try session.initializeAssignment(&arena, &assignment);
     try srv.await(io);
 
-    // Partition 0 must NOT have been dropped from owned before its revoke commit succeeded,
-    // and fetching must be paused until revocation completes!
-    try std.testing.expectEqual(@as(usize, 2), session.owned.items.len);
-    try std.testing.expectEqual(@as(?i64, 5), pendingCommit(session.owned.items[0]));
+    // Revoked partition 0 is released on the next heartbeat even when the revoke commit fails,
+    // while retained partition 1 keeps its uncommitted offset for retry.
+    try std.testing.expectEqual(@as(usize, 1), session.owned.items.len);
+    try std.testing.expectEqual(@as(i32, 1), session.owned.items[0].pidx);
+    try std.testing.expectEqual(@as(?i64, 3), pendingCommit(session.owned.items[0]));
     try std.testing.expect(session.heartbeat_due);
-    try std.testing.expect(session.revoke_pending);
+    try std.testing.expect(session.commit_recovery_deadline != null);
 }
 
 test "exit reports FinalCommitFailed when fencing discards uncommitted progress" {
