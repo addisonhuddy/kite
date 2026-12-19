@@ -437,6 +437,7 @@ const GroupSession = struct {
     member: [32]u8,
     epoch: i32 = 0,
     interval: u64 = 5000,
+    revoke_commit_timeout_ms: u64 = group_rebalance_timeout_ms,
     owned: std.ArrayList(Cursor) = .empty,
     idle_fence: std.ArrayList(Cursor) = .empty,
     idle_fence_topic_id: ?[16]u8 = null,
@@ -1122,6 +1123,13 @@ const GroupSession = struct {
     }
 
     fn commitBeforeRevoke(s: *GroupSession, alloc: std.mem.Allocator) !void {
+        const saved_deadline = s.c.group_deadline;
+        defer s.c.group_deadline = saved_deadline;
+        // Match Apache Kafka's ConsumerMembershipManager/CommitRequestManager:
+        // bound pre-revocation commit retries by the rebalance timeout
+        // (max.poll.interval.ms in Java, group_rebalance_timeout_ms in Kite)
+        // rather than a single heartbeat-sized RPC deadline.
+        s.c.group_deadline = std.Io.Timestamp.now(s.c.io, .awake).addDuration(.fromMilliseconds(@intCast(s.revoke_commit_timeout_ms)));
         var retry: client.Retry = .{};
         while (true) {
             s.commit(alloc, true) catch |err| {
@@ -3328,14 +3336,14 @@ test "revoke commit retries STALE_MEMBER_EPOCH and REQUEST_TIMED_OUT before rele
     const tid: [16]u8 = @splat(0x33);
 
     const MockBroker = struct {
-        fn readRequest(r: *std.Io.Reader, api: i16, version: i16) !i32 {
+        fn readHeader(r: *std.Io.Reader) !struct { api: i16, version: i16, corr: i32 } {
             const len = try r.takeInt(u32, .big);
             try std.testing.expect(len >= 8);
-            try std.testing.expectEqual(api, try r.takeInt(i16, .big));
-            try std.testing.expectEqual(version, try r.takeInt(i16, .big));
+            const api = try r.takeInt(i16, .big);
+            const version = try r.takeInt(i16, .big);
             const corr = try r.takeInt(i32, .big);
             try r.discardAll(len - 8);
-            return corr;
+            return .{ .api = api, .version = version, .corr = corr };
         }
 
         fn writeCommitReply(w: *std.Io.Writer, corr: i32, code: protocol.ErrorCode) !void {
@@ -3357,22 +3365,115 @@ test "revoke commit retries STALE_MEMBER_EPOCH and REQUEST_TIMED_OUT before rele
             try w.flush();
         }
 
-        fn serveSequence(server: *std.Io.net.Server, codes: []const protocol.ErrorCode, seen: *usize) !void {
+        fn writeFindCoordinatorReply(w: *std.Io.Writer, corr: i32, port: u16) !void {
+            var e = Encoder.init(alloc);
+            defer e.deinit();
+            try e.i32v(corr);
+            try e.tagBuffer();
+            try e.i32v(0); // throttle_time_ms
+            try e.compactArrayLen(1);
+            try e.compactString("g");
+            try e.i32v(broker);
+            try e.compactString(host);
+            try e.i32v(@intCast(port));
+            try e.i16v(0); // error_code
+            try e.uvarint(0); // null error_message
+            try e.tagBuffer();
+            try e.tagBuffer();
+            try w.writeInt(u32, @intCast(e.written().len), .big);
+            try w.writeAll(e.written());
+            try w.flush();
+        }
+
+        fn serveStaleEpoch(server: *std.Io.net.Server, seen: *usize) !void {
             const peer = try server.accept(io);
             defer peer.close(io);
             var rbuf: [256]u8 = undefined;
             var wbuf: [256]u8 = undefined;
             var r = peer.reader(io, &rbuf);
             var w = peer.writer(io, &wbuf);
-            for (codes) |code| {
-                const corr = try readRequest(&r.interface, protocol.api_key.offset_commit, protocol.version.offset_commit);
+            for ([_]protocol.ErrorCode{ .stale_member_epoch, .none }) |code| {
+                const hdr = try readHeader(&r.interface);
+                try std.testing.expectEqual(protocol.api_key.offset_commit, hdr.api);
+                try std.testing.expectEqual(protocol.version.offset_commit, hdr.version);
                 seen.* += 1;
-                try writeCommitReply(&w.interface, corr, code);
+                try writeCommitReply(&w.interface, hdr.corr, code);
+            }
+        }
+
+        fn serveRequestTimeout(server: *std.Io.net.Server, port: u16, commits_seen: *usize, find_coord_seen: *usize) !void {
+            // Connection 1: control connection for FindCoordinator after coordinator invalidation.
+            const ctrl = try server.accept(io);
+            defer ctrl.close(io);
+            // Connection 2: initial coordinator connection that returns REQUEST_TIMED_OUT.
+            const coord1 = try server.accept(io);
+            defer coord1.close(io);
+            {
+                var rbuf: [256]u8 = undefined;
+                var wbuf: [256]u8 = undefined;
+                var r = coord1.reader(io, &rbuf);
+                var w = coord1.writer(io, &wbuf);
+                const hdr = try readHeader(&r.interface);
+                try std.testing.expectEqual(protocol.api_key.offset_commit, hdr.api);
+                commits_seen.* += 1;
+                try writeCommitReply(&w.interface, hdr.corr, .request_timed_out);
+            }
+            // After REQUEST_TIMED_OUT invalidates the coordinator, client must rediscover via FindCoordinator.
+            {
+                var rbuf: [256]u8 = undefined;
+                var wbuf: [256]u8 = undefined;
+                var r = ctrl.reader(io, &rbuf);
+                var w = ctrl.writer(io, &wbuf);
+                const hdr = try readHeader(&r.interface);
+                try std.testing.expectEqual(protocol.api_key.find_coordinator, hdr.api);
+                find_coord_seen.* += 1;
+                try writeFindCoordinatorReply(&w.interface, hdr.corr, port);
+            }
+            // Connection 3: fresh coordinator connection for the retried OffsetCommit
+            // (client sends ApiVersions on the new connection before retrying OffsetCommit).
+            const coord2 = try server.accept(io);
+            defer coord2.close(io);
+            {
+                var rbuf: [256]u8 = undefined;
+                var wbuf: [256]u8 = undefined;
+                var r = coord2.reader(io, &rbuf);
+                var w = coord2.writer(io, &wbuf);
+                var hdr = try readHeader(&r.interface);
+                if (hdr.api == protocol.api_key.api_versions) {
+                    var e = Encoder.init(alloc);
+                    defer e.deinit();
+                    try e.i32v(hdr.corr);
+                    try e.i16v(0); // error_code
+                    try e.compactArrayLen(3);
+                    try e.i16v(protocol.api_key.metadata);
+                    try e.i16v(protocol.version.metadata);
+                    try e.i16v(protocol.version.metadata);
+                    try e.tagBuffer();
+                    try e.i16v(protocol.api_key.offset_commit);
+                    try e.i16v(protocol.version.offset_commit);
+                    try e.i16v(protocol.version.offset_commit);
+                    try e.tagBuffer();
+                    try e.i16v(protocol.api_key.find_coordinator);
+                    try e.i16v(protocol.version.find_coordinator);
+                    try e.i16v(protocol.version.find_coordinator);
+                    try e.tagBuffer();
+                    try e.i32v(0); // throttle_time_ms
+                    try e.tagBuffer();
+                    try w.interface.writeInt(u32, @intCast(e.written().len), .big);
+                    try w.interface.writeAll(e.written());
+                    try w.interface.flush();
+                    hdr = try readHeader(&r.interface);
+                }
+                try std.testing.expectEqual(protocol.api_key.offset_commit, hdr.api);
+                commits_seen.* += 1;
+                try writeCommitReply(&w.interface, hdr.corr, .none);
             }
         }
     };
 
-    for ([_]protocol.ErrorCode{ .stale_member_epoch, .request_timed_out }) |retriable| {
+    // Case 1: STALE_MEMBER_EPOCH retries past a shorter heartbeat-sized c.group_deadline
+    // using the rebalance-sized revoke_commit_timeout_ms budget, then restores c.group_deadline.
+    {
         const addr = try std.Io.net.IpAddress.parseIp4(host, 0);
         var server = try addr.listen(io, .{});
         defer server.deinit(io);
@@ -3386,7 +3487,8 @@ test "revoke commit retries STALE_MEMBER_EPOCH and REQUEST_TIMED_OUT before rele
         c.topic_id = tid;
         c.coordinator_group = try alloc.dupe(u8, "g");
         c.coordinator_node = broker;
-        c.group_deadline = std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(2000));
+        const short_hb_deadline = std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(20));
+        c.group_deadline = short_hb_deadline;
         try c.api_ranges.put(alloc, protocol.api_key.offset_commit, .{
             .min = protocol.version.offset_commit,
             .max = protocol.version.offset_commit,
@@ -3394,9 +3496,8 @@ test "revoke commit retries STALE_MEMBER_EPOCH and REQUEST_TIMED_OUT before rele
         try c.brokers.ensureUnusedCapacity(alloc, 1);
         c.brokers.putAssumeCapacity(broker, .{ .host = try alloc.dupe(u8, host), .port = port });
         const ckey = (@as(u64, @as(u32, @bitCast(broker))) << 32) | 0xFFFF_FFFE;
-        const codes = [_]protocol.ErrorCode{ retriable, .none };
         var seen: usize = 0;
-        var srv = try io.concurrent(MockBroker.serveSequence, .{ &server, &codes, &seen });
+        var srv = try io.concurrent(MockBroker.serveStaleEpoch, .{ &server, &seen });
         defer srv.cancel(io) catch {};
         const conn = try transport.connect(io, alloc, &env, host, port, null, null);
         try c.conns.ensureUnusedCapacity(alloc, 1);
@@ -3410,6 +3511,7 @@ test "revoke commit retries STALE_MEMBER_EPOCH and REQUEST_TIMED_OUT before rele
             .opts = .{ .topic = "t", .group = "g" },
             .member = @splat('m'),
             .epoch = 2,
+            .revoke_commit_timeout_ms = 2000,
             .last_heartbeat = now,
             .last_record = now,
             .assignment_seen = true,
@@ -3423,13 +3525,80 @@ test "revoke commit retries STALE_MEMBER_EPOCH and REQUEST_TIMED_OUT before rele
         try session.initializeAssignment(&arena, &assignment);
         try srv.await(io);
 
-        // Retry succeeded before releasing: 2 OffsetCommit calls, clean release, no recorded loss.
         try std.testing.expectEqual(@as(usize, 2), seen);
+        try std.testing.expectEqual(short_hb_deadline.nanoseconds, c.group_deadline.?.nanoseconds);
         try std.testing.expectEqual(@as(usize, 1), session.owned.items.len);
         try std.testing.expectEqual(@as(i32, 1), session.owned.items[0].pidx);
         try std.testing.expectEqual(@as(i64, 3), session.owned.items[0].committed);
         try std.testing.expectEqual(@as(?anyerror, null), session.uncommitted_loss);
         try std.testing.expectEqual(@as(usize, 0), session.lost_commits.items.len);
+        try std.testing.expect(session.heartbeat_due);
+    }
+
+    // Case 2: REQUEST_TIMED_OUT invalidates the coordinator, rediscovers via FindCoordinator,
+    // and retries OffsetCommit on a fresh coordinator connection before releasing.
+    {
+        const addr = try std.Io.net.IpAddress.parseIp4(host, 0);
+        var server = try addr.listen(io, .{});
+        defer server.deinit(io);
+        const port = server.socket.address.getPort();
+
+        var env: std.process.Environ.Map = .init(alloc);
+        defer env.deinit();
+        const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+        var c = client.Client.init(alloc, io, &env, &cfg);
+        defer c.deinit();
+        c.topic_id = tid;
+        c.coordinator_group = try alloc.dupe(u8, "g");
+        c.coordinator_node = broker;
+        c.group_deadline = std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(20));
+        try c.api_ranges.put(alloc, protocol.api_key.offset_commit, .{
+            .min = protocol.version.offset_commit,
+            .max = protocol.version.offset_commit,
+        });
+        try c.api_ranges.put(alloc, protocol.api_key.find_coordinator, .{
+            .min = protocol.version.find_coordinator,
+            .max = protocol.version.find_coordinator,
+        });
+        try c.brokers.ensureUnusedCapacity(alloc, 1);
+        c.brokers.putAssumeCapacity(broker, .{ .host = try alloc.dupe(u8, host), .port = port });
+        const ckey = (@as(u64, @as(u32, @bitCast(broker))) << 32) | 0xFFFF_FFFE;
+        var commits_seen: usize = 0;
+        var find_coord_seen: usize = 0;
+        var srv = try io.concurrent(MockBroker.serveRequestTimeout, .{ &server, port, &commits_seen, &find_coord_seen });
+        defer srv.cancel(io) catch {};
+        c.control = try transport.connect(io, alloc, &env, host, port, null, null);
+        const conn = try transport.connect(io, alloc, &env, host, port, null, null);
+        try c.conns.ensureUnusedCapacity(alloc, 1);
+        c.conns.putAssumeCapacity(ckey, conn);
+
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const now = std.Io.Timestamp.now(io, .awake);
+        var session: GroupSession = .{
+            .c = &c,
+            .opts = .{ .topic = "t", .group = "g" },
+            .member = @splat('m'),
+            .epoch = 2,
+            .revoke_commit_timeout_ms = 2000,
+            .last_heartbeat = now,
+            .last_record = now,
+            .assignment_seen = true,
+        };
+        defer session.owned.deinit(alloc);
+        defer session.lost_commits.deinit(alloc);
+        try session.owned.append(alloc, .{ .pidx = 0, .leader = broker, .offset = 5, .emitted = 5, .committed = 2 });
+        try session.owned.append(alloc, .{ .pidx = 1, .leader = broker, .offset = 3, .emitted = 3, .committed = 2 });
+
+        const assignment = [_]protocol.TopicAssignment{.{ .topic_id = tid, .partitions = &.{1} }};
+        try session.initializeAssignment(&arena, &assignment);
+        try srv.await(io);
+
+        try std.testing.expectEqual(@as(usize, 2), commits_seen);
+        try std.testing.expectEqual(@as(usize, 1), find_coord_seen);
+        try std.testing.expectEqual(@as(usize, 1), session.owned.items.len);
+        try std.testing.expectEqual(@as(i64, 3), session.owned.items[0].committed);
+        try std.testing.expectEqual(@as(?anyerror, null), session.uncommitted_loss);
         try std.testing.expect(session.heartbeat_due);
     }
 }
@@ -3524,6 +3693,7 @@ test "terminal revoke commit failure releases partition and fails clean idle exi
             .opts = .{ .topic = "t", .group = "g" },
             .member = @splat('m'),
             .epoch = 2,
+            .revoke_commit_timeout_ms = 250,
             .last_heartbeat = now,
             .last_record = now,
             .assignment_seen = true,
