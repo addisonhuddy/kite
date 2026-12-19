@@ -2726,8 +2726,8 @@ fn decodeFetch(
             if (opts.group != null) {
                 // A successful Fetch also completes the offset-only fallback
                 // for brokers without OffsetForLeaderEpoch support.
-                const had_dirty_records = pendingCommit(part.cursor.*) != null and !part.cursor.empty_fetch_only;
                 part.cursor.validate_position = false;
+                const had_dirty_records = pendingCommit(part.cursor.*) != null and !part.cursor.empty_fetch_only;
                 part.cursor.emitted = part.cursor.offset;
                 part.cursor.emitted_epoch = part.cursor.position_epoch;
                 part.cursor.empty_fetch_only = !had_dirty_records and range.first == null and !limited;
