@@ -460,6 +460,7 @@ const GroupSession = struct {
     recovery_deadline: ?std.Io.Timestamp = null,
     commit_recovery_deadline: ?std.Io.Timestamp = null,
     last_recovery_warning: ?std.Io.Timestamp = null,
+    uncommitted_loss: ?anyerror = null,
 
     fn render(s: *const GroupSession) void {
         const display = s.opts.stats orelse return;
@@ -629,7 +630,10 @@ const GroupSession = struct {
             else => err,
         };
         switch (failure) {
-            error.FencedMemberEpoch, error.UnknownMemberId => s.rejoin(),
+            error.FencedMemberEpoch, error.UnknownMemberId => {
+                s.recordUncommittedLoss(failure);
+                s.rejoin();
+            },
             error.GroupDeadlineExceeded => {
                 s.heartbeat_due = true;
             },
@@ -650,7 +654,17 @@ const GroupSession = struct {
         }
     }
 
+    fn hasPendingCommits(s: *const GroupSession) bool {
+        for (s.owned.items) |cursor| if (pendingCommit(cursor) != null) return true;
+        return false;
+    }
+
+    fn recordUncommittedLoss(s: *GroupSession, err: anyerror) void {
+        if (s.uncommitted_loss == null and s.hasPendingCommits()) s.uncommitted_loss = err;
+    }
+
     fn rejoin(s: *GroupSession) void {
+        s.recordUncommittedLoss(error.FencedMemberEpoch);
         s.abortInFlightHeartbeat();
         if (s.recovery_deadline == null) s.recovery_deadline = std.Io.Timestamp.now(s.c.io, .awake).addDuration(.fromMilliseconds(group_session_assumed_ms));
         s.owned.clearRetainingCapacity();
@@ -946,6 +960,7 @@ const GroupSession = struct {
     fn applyHeartbeat(s: *GroupSession, arena: *std.heap.ArenaAllocator, result: protocol.HeartbeatResult) !void {
         const joining = s.epoch == 0;
         if (result.code == .fenced_member_epoch or result.code == .unknown_member_id) {
+            s.recordUncommittedLoss(if (result.code == .unknown_member_id) error.UnknownMemberId else error.FencedMemberEpoch);
             s.rejoin();
             return;
         }
@@ -968,6 +983,7 @@ const GroupSession = struct {
         s.assignment_seen = true;
         var assigned: []const i32 = &.{};
         var refreshed = false;
+        const prev_topic_id = s.c.topic_id;
         for (assignment) |t| {
             if (!std.mem.eql(u8, &t.topic_id, &s.c.topic_id)) {
                 if (!refreshed) try s.c.refreshMetadata(s.opts.topic);
@@ -976,14 +992,17 @@ const GroupSession = struct {
             }
             assigned = t.partitions;
         }
-        if (!assignmentChanged(s.owned.items, assigned)) return;
+        const topic_changed = !std.mem.eql(u8, &prev_topic_id, &s.c.topic_id);
+        if (!topic_changed and !assignmentChanged(s.owned.items, assigned)) return;
         var next: std.ArrayList(Cursor) = .empty;
         defer next.deinit(s.c.alloc);
         for (assigned) |p| {
             var retained: ?Cursor = null;
-            for (s.owned.items) |cursor| if (cursor.pidx == p) {
-                retained = cursor;
-            };
+            if (!topic_changed) {
+                for (s.owned.items) |cursor| if (cursor.pidx == p) {
+                    retained = cursor;
+                };
+            }
             try next.append(s.c.alloc, retained orelse .{
                 .pidx = p,
                 .leader = -1,
@@ -994,15 +1013,21 @@ const GroupSession = struct {
             });
             if (retained == null) next.items[next.items.len - 1].updateLeader(s.c);
         }
-        var commit_error: ?anyerror = null;
-        s.commit(alloc, true) catch |err| {
-            // Leaving after a failed revoke commit lets the next owner replay progress.
-            s.c.vlog("group '{s}': revoke commit failed ({s}); progress may replay", .{ s.opts.group.?, @errorName(err) });
-            commit_error = err;
-        };
-        for (next.items) |*cursor| for (s.owned.items) |owned| {
-            if (cursor.pidx == owned.pidx) cursor.* = owned;
-        };
+        if (topic_changed) {
+            s.idle_fence.clearRetainingCapacity();
+            s.idle_fence_topic_id = null;
+            s.c.vlog("group '{s}': topic recreated; resetting cursors", .{s.opts.group.?});
+        } else {
+            s.commit(alloc, true) catch |err| {
+                // Keep the prior assignment until revocation commits or the member leaves.
+                s.c.vlog("group '{s}': revoke commit failed ({s}); progress may replay", .{ s.opts.group.?, @errorName(err) });
+                s.heartbeat_due = true;
+                return err;
+            };
+            for (next.items) |*cursor| for (s.owned.items) |owned| {
+                if (cursor.pidx == owned.pidx) cursor.* = owned;
+            };
+        }
         std.mem.swap(std.ArrayList(Cursor), &s.owned, &next);
         s.positions_pending_initial = false;
         for (s.owned.items) |cursor| if (cursor.awaiting_position and !cursor.offsets_fetched) {
@@ -1017,8 +1042,28 @@ const GroupSession = struct {
         if (!pending_offsets) s.commit_recovery_deadline = null;
         s.heartbeat_due = true;
         s.c.vlog("group '{s}': assignment {d} partition(s), epoch {d}", .{ s.opts.group.?, s.owned.items.len, s.epoch });
-        if (commit_error) |err| return err;
         s.resolvePositions(arena) catch |err| if (!positionRetry(err)) return err;
+    }
+
+    fn finishExit(s: *GroupSession, arena: *std.heap.ArenaAllocator) !void {
+        s.abortInFlightHeartbeat();
+        const had_pending = s.hasPendingCommits();
+        var drain_err: ?anyerror = null;
+        s.drainPending(arena) catch |err| {
+            drain_err = err;
+        };
+        if (had_pending) {
+            if (drain_err) |err| return s.finalCommitFailed(err);
+        }
+        s.beginAttempt();
+        s.commit(arena.allocator(), true) catch |err| {
+            if (err != error.StaleMemberEpoch) return s.finalCommitFailed(err);
+            s.heartbeat_due = true;
+            s.beat(arena) catch |beat_err| return s.finalCommitFailed(beat_err);
+            if (s.epoch <= 0) return s.finalCommitFailed(s.uncommitted_loss orelse error.FencedMemberEpoch);
+            s.commit(arena.allocator(), true) catch |commit_err| return s.finalCommitFailed(commit_err);
+        };
+        if (s.uncommitted_loss) |err| return s.finalCommitFailed(err);
     }
 
     fn resolvePositions(s: *GroupSession, arena: *std.heap.ArenaAllocator) !void {
@@ -1826,18 +1871,9 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         };
     }
     c.wait_hook = null;
-    session.abortInFlightHeartbeat();
-    session.drainPending(&arena) catch {};
     try out.flush();
     if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;
-    session.beginAttempt();
-    session.commit(arena.allocator(), true) catch |err| {
-        if (err != error.StaleMemberEpoch) return session.finalCommitFailed(err);
-        session.heartbeat_due = true;
-        session.beat(&arena) catch |beat_err| return session.finalCommitFailed(beat_err);
-        if (session.epoch <= 0) return session.finalCommitFailed(error.FencedMemberEpoch);
-        session.commit(arena.allocator(), true) catch |commit_err| return session.finalCommitFailed(commit_err);
-    };
+    try session.finishExit(&arena);
     if (!opts.follow and !session.joined_once) {
         c.setErr("consumer group: recovery ended before joining group '{s}'", .{opts.group.?});
         return error.GroupJoinFailed;
@@ -3052,4 +3088,314 @@ test "group leave preserves prior err_ctx when leave heartbeat fails" {
         "fetch from broker 1: response exceeds 134217728 byte frame limit",
         c.errDetail(),
     );
+}
+
+test "recreated topic with same or overlapping partitions resets cursors instead of retaining stale offsets" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const host = "127.0.0.1";
+    const broker: i32 = 1;
+    const old_id: [16]u8 = @splat(0x11);
+    const new_id: [16]u8 = @splat(0x22);
+
+    const MockBroker = struct {
+        fn readRequest(r: *std.Io.Reader, api: i16, version: i16) !i32 {
+            const len = try r.takeInt(u32, .big);
+            try std.testing.expect(len >= 8);
+            try std.testing.expectEqual(api, try r.takeInt(i16, .big));
+            try std.testing.expectEqual(version, try r.takeInt(i16, .big));
+            const corr = try r.takeInt(i32, .big);
+            try r.discardAll(len - 8);
+            return corr;
+        }
+
+        fn writeResponse(w: *std.Io.Writer, e: *Encoder) !void {
+            try w.writeInt(u32, @intCast(e.written().len), .big);
+            try w.writeAll(e.written());
+            try w.flush();
+        }
+
+        fn serveMetadata(server: *std.Io.net.Server, port: u16) !void {
+            const peer = try server.accept(io);
+            defer peer.close(io);
+            var rbuf: [256]u8 = undefined;
+            var wbuf: [256]u8 = undefined;
+            var r = peer.reader(io, &rbuf);
+            var w = peer.writer(io, &wbuf);
+            var e = Encoder.init(alloc);
+            defer e.deinit();
+
+            // ApiVersions response
+            try e.i32v(try readRequest(&r.interface, protocol.api_key.api_versions, protocol.version.api_versions));
+            try e.i16v(0);
+            try e.compactArrayLen(1);
+            try e.i16v(protocol.api_key.metadata);
+            try e.i16v(protocol.version.metadata);
+            try e.i16v(protocol.version.metadata);
+            try e.tagBuffer();
+            try e.i32v(0);
+            try e.tagBuffer();
+            try writeResponse(&w.interface, &e);
+
+            // Metadata v12 response with new topic_id and partitions 0, 1
+            e.reset();
+            try e.i32v(try readRequest(&r.interface, protocol.api_key.metadata, protocol.version.metadata));
+            try e.tagBuffer();
+            try e.i32v(0); // throttle_time_ms
+            try e.compactArrayLen(1); // brokers
+            try e.i32v(broker);
+            try e.compactString(host);
+            try e.i32v(@intCast(port));
+            try e.compactString(null);
+            try e.tagBuffer();
+            try e.compactString(null); // cluster_id
+            try e.i32v(broker); // controller_id
+            try e.compactArrayLen(1); // topics
+            try e.i16v(0); // error_code
+            try e.compactString("t"); // name
+            try e.raw(&new_id); // topic_id
+            try e.i8v(0); // is_internal
+            try e.compactArrayLen(2); // partitions
+            for ([_]i32{ 0, 1 }) |pidx| {
+                try e.i16v(0); // error_code
+                try e.i32v(pidx); // partition_index
+                try e.i32v(broker); // leader_id
+                try e.i32v(1); // leader_epoch
+                try e.compactArrayLen(1); // replica_nodes
+                try e.i32v(broker);
+                try e.compactArrayLen(1); // isr_nodes
+                try e.i32v(broker);
+                try e.compactArrayLen(0); // offline_replicas
+                try e.tagBuffer();
+            }
+            try e.i32v(0); // topic_authorized_operations
+            try e.tagBuffer();
+            try e.tagBuffer();
+            try writeResponse(&w.interface, &e);
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parseIp4(host, 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    var boot_buf: [32]u8 = undefined;
+    const boot = try std.fmt.bufPrint(&boot_buf, "{s}:{d}", .{ host, port });
+    var boots = [_][]const u8{boot};
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &boots };
+    var c = client.Client.init(alloc, io, &env, &cfg);
+    defer c.deinit();
+    c.topic_id = old_id;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+
+    const now = std.Io.Timestamp.now(io, .awake);
+    var session: GroupSession = .{
+        .c = &c,
+        .opts = .{ .topic = "t", .group = "g" },
+        .member = @splat('m'),
+        .epoch = 2,
+        .last_heartbeat = now,
+        .last_record = now,
+        .assignment_seen = true,
+    };
+    defer session.owned.deinit(alloc);
+    try session.owned.append(alloc, .{ .pidx = 0, .leader = broker, .offset = 42, .emitted = 42, .committed = 42 });
+    try session.owned.append(alloc, .{ .pidx = 1, .leader = broker, .offset = 99, .emitted = 99, .committed = 99 });
+
+    var srv = try io.concurrent(MockBroker.serveMetadata, .{ &server, port });
+    defer srv.cancel(io) catch {};
+
+    // Same partition IDs {0, 1}, but under a recreated topic_id!
+    const assignment = [_]protocol.TopicAssignment{.{ .topic_id = new_id, .partitions = &.{ 0, 1 } }};
+    session.initializeAssignment(&arena, &assignment) catch {};
+    try srv.await(io);
+
+    try std.testing.expectEqualSlices(u8, &new_id, &c.topic_id);
+    try std.testing.expectEqual(@as(usize, 2), session.owned.items.len);
+    // Cursors MUST be reset for the recreated topic, NOT left at stale offsets 42 / 99!
+    for (session.owned.items) |cursor| {
+        try std.testing.expect(cursor.awaiting_position);
+        try std.testing.expectEqual(@as(i64, -1), cursor.offset);
+        try std.testing.expectEqual(@as(i64, -1), cursor.emitted);
+        try std.testing.expectEqual(@as(i64, -1), cursor.committed);
+    }
+}
+
+test "failed revoke commit preserves owned assignment instead of acknowledging revocation" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const host = "127.0.0.1";
+    const broker: i32 = 1;
+    const tid: [16]u8 = @splat(0x33);
+
+    const MockBroker = struct {
+        fn readRequest(r: *std.Io.Reader, api: i16, version: i16) !i32 {
+            const len = try r.takeInt(u32, .big);
+            try std.testing.expect(len >= 8);
+            try std.testing.expectEqual(api, try r.takeInt(i16, .big));
+            try std.testing.expectEqual(version, try r.takeInt(i16, .big));
+            const corr = try r.takeInt(i32, .big);
+            try r.discardAll(len - 8);
+            return corr;
+        }
+
+        fn writeResponse(w: *std.Io.Writer, e: *Encoder) !void {
+            try w.writeInt(u32, @intCast(e.written().len), .big);
+            try w.writeAll(e.written());
+            try w.flush();
+        }
+
+        fn serveCommitError(server: *std.Io.net.Server) !void {
+            const peer = try server.accept(io);
+            defer peer.close(io);
+            var rbuf: [256]u8 = undefined;
+            var wbuf: [256]u8 = undefined;
+            var r = peer.reader(io, &rbuf);
+            var w = peer.writer(io, &wbuf);
+            var e = Encoder.init(alloc);
+            defer e.deinit();
+
+            // OffsetCommit v9 response returning STALE_MEMBER_EPOCH (113)
+            try e.i32v(try readRequest(&r.interface, protocol.api_key.offset_commit, protocol.version.offset_commit));
+            try e.tagBuffer();
+            try e.i32v(0); // throttle_time_ms
+            try e.compactArrayLen(1); // topics
+            try e.compactString("t");
+            try e.compactArrayLen(1); // partitions
+            try e.i32v(0); // partition_index
+            try e.i16v(@intFromEnum(protocol.ErrorCode.stale_member_epoch));
+            try e.tagBuffer();
+            try e.tagBuffer();
+            try e.tagBuffer();
+            try writeResponse(&w.interface, &e);
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parseIp4(host, 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+    var c = client.Client.init(alloc, io, &env, &cfg);
+    defer c.deinit();
+    c.topic_id = tid;
+    c.coordinator_group = try alloc.dupe(u8, "g");
+    c.coordinator_node = broker;
+    try c.api_ranges.put(alloc, protocol.api_key.offset_commit, .{
+        .min = protocol.version.offset_commit,
+        .max = protocol.version.offset_commit,
+    });
+    try c.brokers.ensureUnusedCapacity(alloc, 1);
+    c.brokers.putAssumeCapacity(broker, .{ .host = try alloc.dupe(u8, host), .port = port });
+    const ckey = (@as(u64, @as(u32, @bitCast(broker))) << 32) | 0xFFFF_FFFE;
+    var srv = try io.concurrent(MockBroker.serveCommitError, .{&server});
+    defer srv.cancel(io) catch {};
+    const conn = try transport.connect(io, alloc, &env, host, port, null, null);
+    try c.conns.ensureUnusedCapacity(alloc, 1);
+    c.conns.putAssumeCapacity(ckey, conn);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const now = std.Io.Timestamp.now(io, .awake);
+    var session: GroupSession = .{
+        .c = &c,
+        .opts = .{ .topic = "t", .group = "g" },
+        .member = @splat('m'),
+        .epoch = 2,
+        .last_heartbeat = now,
+        .last_record = now,
+        .assignment_seen = true,
+    };
+    defer session.owned.deinit(alloc);
+    try session.owned.append(alloc, .{ .pidx = 0, .leader = broker, .offset = 5, .emitted = 5, .committed = 2 });
+    try session.owned.append(alloc, .{ .pidx = 1, .leader = broker, .offset = 3, .emitted = 3, .committed = 3 });
+
+    const assignment = [_]protocol.TopicAssignment{.{ .topic_id = tid, .partitions = &.{1} }};
+    try std.testing.expectError(error.StaleMemberEpoch, session.initializeAssignment(&arena, &assignment));
+    try srv.await(io);
+
+    // Partition 0 must NOT have been dropped from owned before its revoke commit succeeded!
+    try std.testing.expectEqual(@as(usize, 2), session.owned.items.len);
+    try std.testing.expectEqual(@as(?i64, 5), pendingCommit(session.owned.items[0]));
+    try std.testing.expect(session.heartbeat_due);
+}
+
+test "exit reports FinalCommitFailed when fencing discards uncommitted progress" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+    var c = client.Client.init(alloc, io, &env, &cfg);
+    defer c.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const now = std.Io.Timestamp.now(io, .awake);
+
+    // Case 1: pending fenced heartbeat drained on exit after records were emitted.
+    var s1: GroupSession = .{
+        .c = &c,
+        .opts = .{ .topic = "t", .group = "g" },
+        .member = @splat('m'),
+        .epoch = 3,
+        .joined_once = true,
+        .last_heartbeat = now,
+        .last_record = now,
+        .assignment_seen = true,
+        .pending_beat = .{
+            .sent = now,
+            .code = .fenced_member_epoch,
+            .member_epoch = 0,
+            .heartbeat_interval_ms = 5000,
+            .has_assignment = false,
+            .assignment = &.{},
+        },
+    };
+    defer s1.owned.deinit(alloc);
+    defer s1.deinitPending();
+    try s1.owned.append(alloc, .{ .pidx = 0, .leader = 1, .offset = 4, .emitted = 4, .committed = 2 });
+    try std.testing.expectError(error.FinalCommitFailed, s1.finishExit(&arena));
+    try std.testing.expect(std.mem.indexOf(u8, c.errDetail(), "FencedMemberEpoch") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c.errDetail(), "next run may replay records") != null);
+
+    // Case 2: in-loop rejoin discards uncommitted cursors right before stop/max_records exit.
+    var s2: GroupSession = .{
+        .c = &c,
+        .opts = .{ .topic = "t", .group = "g" },
+        .member = @splat('m'),
+        .epoch = 3,
+        .joined_once = true,
+        .last_heartbeat = now,
+        .last_record = now,
+        .assignment_seen = true,
+    };
+    defer s2.owned.deinit(alloc);
+    try s2.owned.append(alloc, .{ .pidx = 0, .leader = 1, .offset = 7, .emitted = 7, .committed = 5 });
+    s2.rejoin();
+    try std.testing.expectEqual(@as(usize, 0), s2.owned.items.len);
+    try std.testing.expectError(error.FinalCommitFailed, s2.finishExit(&arena));
+    try std.testing.expect(std.mem.indexOf(u8, c.errDetail(), "next run may replay records") != null);
+
+    // Case 3: fencing with NO uncommitted progress still exits cleanly.
+    var s3: GroupSession = .{
+        .c = &c,
+        .opts = .{ .topic = "t", .group = "g" },
+        .member = @splat('m'),
+        .epoch = 3,
+        .joined_once = true,
+        .last_heartbeat = now,
+        .last_record = now,
+        .assignment_seen = true,
+    };
+    defer s3.owned.deinit(alloc);
+    try s3.owned.append(alloc, .{ .pidx = 0, .leader = 1, .offset = 7, .emitted = 7, .committed = 7 });
+    s3.rejoin();
+    try s3.finishExit(&arena);
 }
