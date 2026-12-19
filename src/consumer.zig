@@ -1083,6 +1083,7 @@ const GroupSession = struct {
             break;
         };
         if (!pending_offsets) s.commit_recovery_deadline = null;
+        s.abortInFlightHeartbeat();
         s.heartbeat_due = true;
         s.c.vlog("group '{s}': assignment {d} partition(s), epoch {d}", .{ s.opts.group.?, s.owned.items.len, s.epoch });
         s.resolvePositions(arena) catch |err| if (!positionRetry(err)) return err;
