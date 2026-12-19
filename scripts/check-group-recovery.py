@@ -227,7 +227,7 @@ def assignment_response(broker, api, req):
     if api == 8:
         broker.commits.append(time.monotonic())
         broker.revoked_commit = bool(broker.assignment_changed)
-        code = 14 if not broker.revoked_released else 0
+        code = 3 if broker.revoked_commit and not broker.revoked_released else (14 if not broker.revoked_released else 0)
         parts = b"".join(pack("ih", p, code) + b"\x00" for p in range(4))
         return b"\x00" * 4 + b"\x02" + text(b"example") + b"\x05" + parts + b"\x00\x00"
 

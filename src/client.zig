@@ -1133,7 +1133,7 @@ pub const Client = struct {
             for (result) |p| {
                 if (p.code != .none) code = p.code;
             }
-            if (isCoordinatorError(code)) {
+            if (isCoordinatorError(code) or code == .request_timed_out) {
                 c.invalidateCoordinatorEndpoint(res.node, 0xFFFF_FFFE);
                 if (try retry.pauseOrAbort(c)) continue;
                 _ = try c.groupRemainingMs();
