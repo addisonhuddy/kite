@@ -202,10 +202,13 @@ supports OffsetForLeaderEpoch v4. If the epoch ends before the saved position,
 Kite stops so you can investigate log truncation before resetting the group.
 If a topic is deleted and recreated while a group consumer is running, Kite
 resets cursors for the new topic ID instead of reusing or committing offsets
-from the replaced topic. During partition revocation, Kite pauses fetches and
-holds revocation acknowledgment until the revoke commit succeeds (or the
-member rejoins). If fencing or an exit-time drain leaves uncommitted offsets
-unrecovered, Kite reports a commit failure instead of exiting 0.
+from the replaced topic. Before releasing revoked partitions, Kite retries
+retriable revoke-commit errors (such as `STALE_MEMBER_EPOCH` or
+`REQUEST_TIMED_OUT`, rediscovering the coordinator on request timeout) up to
+the 30 s rebalance timeout, then releases the partitions so rebalancing does
+not stall. If fencing, a failed revoke commit, or an exit-time drain leaves
+uncommitted offsets unrecovered, Kite reports a commit failure instead of
+exiting 0.
 
 With `--group` and `--idle`, Kite snapshots end offsets before the first
 assignment starts the idle clock. If assignment setup uses up the window before
