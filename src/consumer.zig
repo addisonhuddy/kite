@@ -889,6 +889,7 @@ const GroupSession = struct {
                     s.interval = @intCast(@max(1, reply.heartbeat_interval_ms));
                     s.last_heartbeat = sent;
                     s.heartbeat_due = false;
+                    s.revoke_pending = false;
                     s.heartbeatSucceeded();
                     return false;
                 }
@@ -1014,7 +1015,11 @@ const GroupSession = struct {
         s.heartbeat_due = false;
         s.beginRound();
         if (joining) s.c.vlog("joined group '{s}', member {s}, epoch {d}", .{ s.opts.group.?, s.member, s.epoch });
-        if (result.assignment) |assignment| try s.initializeAssignment(arena, assignment);
+        if (result.assignment) |assignment| {
+            try s.initializeAssignment(arena, assignment);
+        } else {
+            s.revoke_pending = false;
+        }
         s.heartbeatSucceeded();
     }
 
@@ -1035,7 +1040,10 @@ const GroupSession = struct {
             assigned = t.partitions;
         }
         const topic_changed = !std.mem.eql(u8, &prev_topic_id, &s.c.topic_id);
-        if (!topic_changed and !assignmentChanged(s.owned.items, assigned)) return;
+        if (!topic_changed and !assignmentChanged(s.owned.items, assigned)) {
+            s.revoke_pending = false;
+            return;
+        }
         var next: std.ArrayList(Cursor) = .empty;
         defer next.deinit(s.c.alloc);
         for (assigned) |p| {
@@ -1065,8 +1073,9 @@ const GroupSession = struct {
         } else {
             s.commit(alloc, true) catch |err| {
                 // Keep the prior assignment until revocation commits or the member leaves,
-                // and pause fetching so revoked partitions are not read further.
+                // abort any partial heartbeat so the retry sends a full assignment, and pause fetching.
                 s.c.vlog("group '{s}': revoke commit failed ({s}); progress may replay", .{ s.opts.group.?, @errorName(err) });
+                s.abortInFlightHeartbeat();
                 s.heartbeat_due = true;
                 s.revoke_pending = true;
                 return err;
