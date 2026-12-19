@@ -1138,6 +1138,10 @@ pub const Client = struct {
                 if (try retry.pauseOrAbort(c)) continue;
                 _ = try c.groupRemainingMs();
             }
+            if (code == .request_timed_out) {
+                if (try retry.pauseOrAbort(c)) continue;
+                _ = try c.groupRemainingMs();
+            }
             try c.groupResult(code);
             return;
         }
