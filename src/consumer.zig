@@ -461,7 +461,14 @@ const GroupSession = struct {
     commit_recovery_deadline: ?std.Io.Timestamp = null,
     last_recovery_warning: ?std.Io.Timestamp = null,
     uncommitted_loss: ?anyerror = null,
+    lost_commits: std.ArrayList(LostCommit) = .empty,
+    lost_commits_overflow: bool = false,
     revoke_pending: bool = false,
+
+    const LostCommit = struct {
+        pidx: i32,
+        offset: i64,
+    };
 
     fn render(s: *const GroupSession) void {
         const display = s.opts.stats orelse return;
@@ -661,7 +668,39 @@ const GroupSession = struct {
     }
 
     fn recordUncommittedLoss(s: *GroupSession, err: anyerror) void {
-        if (s.uncommitted_loss == null and s.hasPendingCommits()) s.uncommitted_loss = err;
+        var recorded = false;
+        for (s.owned.items) |cursor| {
+            const offset = pendingCommit(cursor) orelse continue;
+            recorded = true;
+            var found = false;
+            for (s.lost_commits.items) |*item| if (item.pidx == cursor.pidx) {
+                if (offset > item.offset) item.offset = offset;
+                found = true;
+                break;
+            };
+            if (!found) {
+                s.lost_commits.append(s.c.alloc, .{ .pidx = cursor.pidx, .offset = offset }) catch {
+                    s.lost_commits_overflow = true;
+                };
+            }
+        }
+        if (recorded and s.uncommitted_loss == null) s.uncommitted_loss = err;
+    }
+
+    fn clearCaughtUpLoss(s: *GroupSession, pidx: i32, committed: i64) void {
+        if (s.uncommitted_loss == null or committed < 0) return;
+        var i: usize = 0;
+        while (i < s.lost_commits.items.len) {
+            const item = s.lost_commits.items[i];
+            if (item.pidx == pidx and committed >= item.offset) {
+                _ = s.lost_commits.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if (s.lost_commits.items.len == 0 and !s.lost_commits_overflow) {
+            s.uncommitted_loss = null;
+        }
     }
 
     fn rejoin(s: *GroupSession) void {
@@ -715,6 +754,7 @@ const GroupSession = struct {
         s.last_commit = std.Io.Timestamp.now(s.c.io, .awake);
         for (s.owned.items) |*cursor| if (pendingCommit(cursor.*)) |offset| {
             cursor.committed = offset;
+            s.clearCaughtUpLoss(cursor.pidx, offset);
         };
         s.c.vlog("committed {d} offsets for group {s}", .{ parts.items.len, s.opts.group.? });
     }
@@ -1018,6 +1058,9 @@ const GroupSession = struct {
         if (topic_changed) {
             s.idle_fence.clearRetainingCapacity();
             s.idle_fence_topic_id = null;
+            s.lost_commits.clearRetainingCapacity();
+            s.lost_commits_overflow = false;
+            s.uncommitted_loss = null;
             s.c.vlog("group '{s}': topic recreated; resetting cursors", .{s.opts.group.?});
         } else {
             s.commit(alloc, true) catch |err| {
@@ -1116,6 +1159,7 @@ const GroupSession = struct {
                     cursor.position_source = if (offset.offset >= 0) .saved else .fresh;
                     cursor.offset = offset.offset;
                     cursor.committed = offset.offset;
+                    s.clearCaughtUpLoss(cursor.pidx, offset.offset);
                     cursor.position_epoch = if (offset.offset >= 0) offset.leader_epoch else -1;
                     cursor.validate_position = cursor.position_epoch >= 0;
                     cursor.offsets_fetched = true;
@@ -1244,9 +1288,11 @@ test "fenced group discards cursors without committing" {
     const cfg = @import("config.zig").Config{ .bootstrap_servers = &.{} };
     c.cfg = &cfg;
     c.io = std.testing.io;
+    c.alloc = std.testing.allocator;
     const now = std.Io.Timestamp.now(c.io, .awake);
     var session: GroupSession = .{ .c = &c, .opts = .{ .topic = "t", .group = "g" }, .member = @splat('m'), .last_heartbeat = now, .last_record = now };
     defer session.owned.deinit(std.testing.allocator);
+    defer session.lost_commits.deinit(std.testing.allocator);
     try session.owned.append(std.testing.allocator, .{ .pidx = 0, .leader = 1, .offset = 3, .emitted = 3 });
     session.epoch = 5;
     session.assignment_seen = true;
@@ -1670,6 +1716,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     const now = std.Io.Timestamp.now(c.io, .awake);
     var session: GroupSession = .{ .c = c, .opts = opts, .member = std.fmt.bytesToHex(random, .lower), .last_heartbeat = now, .last_record = now };
     defer session.owned.deinit(c.alloc);
+    defer session.lost_commits.deinit(c.alloc);
     defer session.idle_fence.deinit(c.alloc);
     defer if (opts.diagnostics) |d| {
         d.* = Diagnostics.summarize(session.assignment_seen, session.owned.items);
@@ -3366,6 +3413,7 @@ test "exit reports FinalCommitFailed when fencing discards uncommitted progress"
         },
     };
     defer s1.owned.deinit(alloc);
+    defer s1.lost_commits.deinit(alloc);
     defer s1.deinitPending();
     try s1.owned.append(alloc, .{ .pidx = 0, .leader = 1, .offset = 4, .emitted = 4, .committed = 2 });
     try std.testing.expectError(error.FinalCommitFailed, s1.finishExit(&arena));
@@ -3384,11 +3432,19 @@ test "exit reports FinalCommitFailed when fencing discards uncommitted progress"
         .assignment_seen = true,
     };
     defer s2.owned.deinit(alloc);
+    defer s2.lost_commits.deinit(alloc);
     try s2.owned.append(alloc, .{ .pidx = 0, .leader = 1, .offset = 7, .emitted = 7, .committed = 5 });
     s2.rejoin();
     try std.testing.expectEqual(@as(usize, 0), s2.owned.items.len);
     try std.testing.expectError(error.FinalCommitFailed, s2.finishExit(&arena));
     try std.testing.expect(std.mem.indexOf(u8, c.errDetail(), "next run may replay records") != null);
+
+    // Case 2b: once the group catches up and commits through every discarded offset, exit succeeds.
+    s2.clearCaughtUpLoss(0, 6);
+    try std.testing.expect(s2.uncommitted_loss != null);
+    s2.clearCaughtUpLoss(0, 7);
+    try std.testing.expect(s2.uncommitted_loss == null);
+    try s2.finishExit(&arena);
 
     // Case 3: fencing with NO uncommitted progress still exits cleanly.
     var s3: GroupSession = .{
@@ -3402,6 +3458,7 @@ test "exit reports FinalCommitFailed when fencing discards uncommitted progress"
         .assignment_seen = true,
     };
     defer s3.owned.deinit(alloc);
+    defer s3.lost_commits.deinit(alloc);
     try s3.owned.append(alloc, .{ .pidx = 0, .leader = 1, .offset = 7, .emitted = 7, .committed = 7 });
     s3.rejoin();
     try s3.finishExit(&arena);
