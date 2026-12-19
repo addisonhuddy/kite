@@ -461,6 +461,7 @@ const GroupSession = struct {
     commit_recovery_deadline: ?std.Io.Timestamp = null,
     last_recovery_warning: ?std.Io.Timestamp = null,
     uncommitted_loss: ?anyerror = null,
+    revoke_pending: bool = false,
 
     fn render(s: *const GroupSession) void {
         const display = s.opts.stats orelse return;
@@ -679,6 +680,7 @@ const GroupSession = struct {
         s.position_leader = null;
         s.position_fetch_due = false;
         s.stale_retries = 0;
+        s.revoke_pending = false;
         s.c.vlog("group '{s}': fenced; rejoining", .{s.opts.group.?});
     }
 
@@ -1019,15 +1021,18 @@ const GroupSession = struct {
             s.c.vlog("group '{s}': topic recreated; resetting cursors", .{s.opts.group.?});
         } else {
             s.commit(alloc, true) catch |err| {
-                // Keep the prior assignment until revocation commits or the member leaves.
+                // Keep the prior assignment until revocation commits or the member leaves,
+                // and pause fetching so revoked partitions are not read further.
                 s.c.vlog("group '{s}': revoke commit failed ({s}); progress may replay", .{ s.opts.group.?, @errorName(err) });
                 s.heartbeat_due = true;
+                s.revoke_pending = true;
                 return err;
             };
             for (next.items) |*cursor| for (s.owned.items) |owned| {
                 if (cursor.pidx == owned.pidx) cursor.* = owned;
             };
         }
+        s.revoke_pending = false;
         std.mem.swap(std.ArrayList(Cursor), &s.owned, &next);
         s.positions_pending_initial = false;
         for (s.owned.items) |cursor| if (cursor.awaiting_position and !cursor.offsets_fetched) {
@@ -1758,8 +1763,8 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             session.stale_retries = 0;
             continue;
         }
-        if (session.owned.items.len == 0) {
-            session.render();
+        if (session.owned.items.len == 0 or session.revoke_pending) {
+            if (session.owned.items.len == 0) session.render();
             c.sleep(@min(50, @max(1, session.interval / 4)));
             continue;
         }
@@ -3321,10 +3326,12 @@ test "failed revoke commit preserves owned assignment instead of acknowledging r
     try std.testing.expectError(error.StaleMemberEpoch, session.initializeAssignment(&arena, &assignment));
     try srv.await(io);
 
-    // Partition 0 must NOT have been dropped from owned before its revoke commit succeeded!
+    // Partition 0 must NOT have been dropped from owned before its revoke commit succeeded,
+    // and fetching must be paused until revocation completes!
     try std.testing.expectEqual(@as(usize, 2), session.owned.items.len);
     try std.testing.expectEqual(@as(?i64, 5), pendingCommit(session.owned.items[0]));
     try std.testing.expect(session.heartbeat_due);
+    try std.testing.expect(session.revoke_pending);
 }
 
 test "exit reports FinalCommitFailed when fencing discards uncommitted progress" {
