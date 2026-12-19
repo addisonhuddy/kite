@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/main/install.sh |
 kite --version
 ```
 
-To pin the current release, pass `--version v0.5.2` after `sh -s --`.
+To pin the current release, pass `--version v0.5.3` after `sh -s --`.
 The installer verifies release checksums. Binaries are available for Linux
 and macOS on x86_64 and arm64. See [Releases](https://github.com/addisonhuddy/kite/releases)
 and [installation options](https://github.com/addisonhuddy/kite/wiki/Installation) for pinned installs,
@@ -200,6 +200,12 @@ Group consumers commit the leader epoch of the last consumed batch. On
 resume and after leader changes, Kite checks known epochs when the broker
 supports OffsetForLeaderEpoch v4. If the epoch ends before the saved position,
 Kite stops so you can investigate log truncation before resetting the group.
+If a topic is deleted and recreated while a group consumer is running, Kite
+resets cursors for the new topic ID instead of reusing or committing offsets
+from the replaced topic. During partition revocation, Kite pauses fetches and
+holds revocation acknowledgment until the revoke commit succeeds (or the
+member rejoins). If fencing or an exit-time drain leaves uncommitted offsets
+unrecovered, Kite reports a commit failure instead of exiting 0.
 
 With `--group` and `--idle`, Kite snapshots end offsets before the first
 assignment starts the idle clock. If assignment setup uses up the window before
