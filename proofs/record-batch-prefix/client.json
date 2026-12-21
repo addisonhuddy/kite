@@ -1,0 +1,11 @@
+{
+  "schema": "zean.client.v1",
+  "source": "record_batch_prefix.zig",
+  "sources": [],
+  "roots": ["record_batch_prefix.recordBatchPrefixByte"],
+  "profile": "scalar",
+  "generatedModule": "KiteRecordBatchPrefix.Generated",
+  "libraries": ["Compiler.ZigAir.CapturedScalar", "Compiler.ZigAir.Scalar"],
+  "proofs": [{"module": "KiteRecordBatchPrefix.Proofs", "path": "Proofs.lean"}],
+  "theorems": ["KiteRecordBatchPrefix.layout"]
+}

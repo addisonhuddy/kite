@@ -1117,8 +1117,31 @@ pub fn lastCorrelationId() i32 {
     return correlation_id;
 }
 
+inline fn crc32cBit(crc: u32) u32 {
+    return (crc >> 1) ^ ((crc & 1) * 0x82f63b78);
+}
+
+fn crc32cTableEntry(index: u8) u32 {
+    const half = crc32cBit(crc32cBit(crc32cBit(crc32cBit(index))));
+    return crc32cBit(crc32cBit(crc32cBit(crc32cBit(half))));
+}
+
+fn crc32cSoftware(data: []const u8) u32 {
+    const table = comptime blk: {
+        @setEvalBranchQuota(4096);
+        var entries: [256]u32 = undefined;
+        for (&entries, 0..) |*entry, index| entry.* = crc32cTableEntry(@intCast(index));
+        break :blk entries;
+    };
+    var crc: u32 = 0xffffffff;
+    for (data) |byte| {
+        crc = table[@as(u8, @truncate(crc)) ^ byte] ^ (crc >> 8);
+    }
+    return ~crc;
+}
+
 /// CRC-32C (Castagnoli) over `data`: hardware instructions when the target
-/// CPU has them (x86 SSE4.2 crc32, Armv8 crc32c*), else the std table impl.
+/// CPU has them (x86 SSE4.2 crc32, Armv8 crc32c*), else a software table.
 pub fn crc32c(data: []const u8) u32 {
     if (comptime builtin.cpu.arch == .x86_64 and
         std.Target.x86.featureSetHas(builtin.cpu.features, .sse4_2))
@@ -1130,7 +1153,7 @@ pub fn crc32c(data: []const u8) u32 {
     {
         return crc32cArm(data);
     }
-    return std.hash.crc.@"CRC-32/ISCSI".hash(data);
+    return crc32cSoftware(data);
 }
 
 fn crc32cX86(data: []const u8) u32 {
@@ -1377,6 +1400,17 @@ pub fn decodeBatches(
     return next_offset;
 }
 
+inline fn recordBatchPrefixByte(index: u8, batch_length: u32, crc: u32) u8 {
+    return switch (index) {
+        0...7 => 0, // base offset (broker assigns)
+        8...11 => @truncate(batch_length >> @as(u5, @intCast((11 - index) * 8))),
+        12...15 => 0xff, // partition leader epoch (-1)
+        16 => 2, // magic
+        17...20 => @truncate(crc >> @as(u5, @intCast((20 - index) * 8))),
+        else => 0,
+    };
+}
+
 /// Records share the batch base timestamp (delta 0 each). For idempotent
 /// produce pass the InitProducerId-issued `producer_id`/`producer_epoch` and
 /// the partition's next `base_sequence`; all -1 for a plain (non-idempotent)
@@ -1439,11 +1473,12 @@ pub fn encodeRecordBatch(
     const body_bytes = body.written();
     const crc = crc32c(body_bytes);
 
-    try e.i64v(0); // base offset (broker assigns)
-    try e.i32v(@intCast(4 + 1 + 4 + body_bytes.len)); // batchLength
-    try e.i32v(-1); // partition leader epoch
-    try e.u8v(2); // magic
-    try e.u32v(crc);
+    const batch_length: i32 = @intCast(4 + 1 + 4 + body_bytes.len);
+    var prefix: [21]u8 = undefined;
+    inline for (&prefix, 0..) |*byte, index| {
+        byte.* = recordBatchPrefixByte(index, @bitCast(batch_length), crc);
+    }
+    try e.raw(&prefix);
     try e.raw(body_bytes);
 }
 
@@ -1744,6 +1779,30 @@ test "heartbeat retries restore all fields after lost responses" {
         try heartbeatRequest(&actual, retry);
         try std.testing.expectEqualSlices(u8, expected.written(), actual.written());
     }
+}
+
+test "crc32c matches Castagnoli vectors and the software reference" {
+    try std.testing.expectEqual(@as(u32, 0), crc32cSoftware(""));
+    try std.testing.expectEqual(@as(u32, 0xe3069283), crc32cSoftware("123456789"));
+    const data = "123456789\x00\x80\xffabcdefghijklmnop";
+    for (0..data.len + 1) |len| {
+        const input = data[0..len];
+        const expected = std.hash.crc.@"CRC-32/ISCSI".hash(input);
+        try std.testing.expectEqual(expected, crc32cSoftware(input));
+        try std.testing.expectEqual(expected, crc32c(input));
+    }
+}
+
+test "record batch v2 prefix golden bytes" {
+    const expected = [_]u8{
+        0,    0,    0,    0,    0,    0,    0,    0,
+        0x01, 0x02, 0x03, 0x04, 0xff, 0xff, 0xff, 0xff,
+        2,    0x89, 0xab, 0xcd, 0xef,
+    };
+    for (expected, 0..) |byte, index| {
+        try std.testing.expectEqual(byte, recordBatchPrefixByte(@intCast(index), 0x01020304, 0x89abcdef));
+    }
+    try std.testing.expectEqual(@as(u8, 0), recordBatchPrefixByte(21, 0xffffffff, 0xffffffff));
 }
 
 test "record batch smoke" {

@@ -711,11 +711,23 @@ pub fn hasBuffered(c: *const Conn) bool {
     return c.net_reader.interface.seek < c.net_reader.interface.end;
 }
 
+const FrameLengthStatus = enum(u8) { valid, too_short, too_large };
+
+fn frameLengthStatus(len: u32) u8 {
+    if (len < 4) return @intFromEnum(FrameLengthStatus.too_short);
+    if (len > max_response_len) return @intFromEnum(FrameLengthStatus.too_large);
+    return @intFromEnum(FrameLengthStatus.valid);
+}
+
+fn frameRemaining(remaining: usize, received: usize) usize {
+    return remaining - received;
+}
+
 pub const FrameAccumulator = struct {
     len_buf: [4]u8 = undefined,
-    len_read: usize = 0,
+    len_remaining: usize = 4,
     frame: ?[]u8 = null,
-    frame_read: usize = 0,
+    frame_remaining: usize = 0,
 
     pub fn deinit(self: *FrameAccumulator, alloc: std.mem.Allocator) void {
         if (self.frame) |f| alloc.free(f);
@@ -751,33 +763,33 @@ pub const FrameAccumulator = struct {
             c.net_reader.poll_nonblock = prev_nonblock;
             c.net_reader.poll_would_block = false;
         }
-        while (self.len_read < 4) {
-            const n = (try readChunk(c, self.len_buf[self.len_read..])) orelse return null;
-            self.len_read += n;
+        while (self.len_remaining != 0) {
+            const n = (try readChunk(c, self.len_buf[self.len_buf.len - self.len_remaining ..])) orelse return null;
+            self.len_remaining = frameRemaining(self.len_remaining, n);
         }
         if (self.frame == null) {
             const len = std.mem.readInt(u32, &self.len_buf, .big);
-            if (len < 4) {
-                c.close();
-                return error.MalformedResponse;
-            }
-            if (len > max_response_len) {
-                c.close();
-                return error.ResponseTooLarge;
+            switch (@as(FrameLengthStatus, @enumFromInt(frameLengthStatus(len)))) {
+                .valid => {},
+                .too_short => {
+                    c.close();
+                    return error.MalformedResponse;
+                },
+                .too_large => {
+                    c.close();
+                    return error.ResponseTooLarge;
+                },
             }
             const buf = alloc.alloc(u8, len) catch return error.OutOfMemory;
             self.frame = buf;
-            self.frame_read = 0;
+            self.frame_remaining = buf.len;
         }
-        const buf = self.frame.?;
-        while (self.frame_read < buf.len) {
-            const n = (try readChunk(c, buf[self.frame_read..])) orelse return null;
-            self.frame_read += n;
+        const frame = self.frame.?;
+        while (self.frame_remaining != 0) {
+            const n = (try readChunk(c, frame[frame.len - self.frame_remaining ..])) orelse return null;
+            self.frame_remaining = frameRemaining(self.frame_remaining, n);
         }
-        const frame = buf;
-        self.frame = null;
-        self.len_read = 0;
-        self.frame_read = 0;
+        self.* = .{};
         errdefer alloc.free(frame);
         var d = protocol.Decoder.init(frame);
         const corr = d.i32v() catch {
@@ -795,3 +807,58 @@ pub const FrameAccumulator = struct {
         return .{ .frame = frame, .body = frame[d.pos..] };
     }
 };
+
+test "FrameAccumulator resumes buffered fragments and resets after completion" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const c = try connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), null, 500);
+    defer alloc.destroy(c);
+    defer c.close();
+    const peer = try server.accept(io);
+    defer peer.close(io);
+
+    var acc: FrameAccumulator = .{};
+    defer acc.deinit(alloc);
+    try std.testing.expect((try acc.step(c, alloc, 1, false)) == null);
+    try std.testing.expectEqual(@as(usize, 4), acc.len_remaining);
+
+    const chunks = [_][]const u8{ &.{ 0, 0 }, &.{ 0, 5, 0, 0 }, &.{ 0, 1, 'z' } };
+    for (chunks, 0..) |chunk, i| {
+        @memcpy(c.input.buffer[0..chunk.len], chunk);
+        c.input.seek = 0;
+        c.input.end = chunk.len;
+        const result = try acc.step(c, alloc, 1, false);
+        switch (i) {
+            0 => {
+                try std.testing.expect(result == null);
+                try std.testing.expectEqual(@as(usize, 2), acc.len_remaining);
+            },
+            1 => {
+                try std.testing.expect(result == null);
+                try std.testing.expectEqual(@as(usize, 3), acc.frame_remaining);
+            },
+            else => {
+                const response = result orelse return error.TestUnexpectedResult;
+                defer alloc.free(response.frame);
+                try std.testing.expectEqualStrings("z", response.body);
+                try std.testing.expectEqual(@as(usize, 4), acc.len_remaining);
+                try std.testing.expectEqual(@as(usize, 0), acc.frame_remaining);
+                try std.testing.expect(acc.frame == null);
+            },
+        }
+    }
+
+    try std.testing.expectEqual(FrameLengthStatus.valid, @as(FrameLengthStatus, @enumFromInt(frameLengthStatus(4))));
+    try std.testing.expectEqual(FrameLengthStatus.valid, @as(FrameLengthStatus, @enumFromInt(frameLengthStatus(max_response_len))));
+    try std.testing.expectEqual(FrameLengthStatus.too_large, @as(FrameLengthStatus, @enumFromInt(frameLengthStatus(max_response_len + 1))));
+    @memset(c.input.buffer[0..4], 0);
+    c.input.seek = 0;
+    c.input.end = 4;
+    try std.testing.expectError(error.MalformedResponse, acc.step(c, alloc, 1, false));
+    try std.testing.expect(c.closed);
+}
