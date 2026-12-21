@@ -230,7 +230,7 @@ pub const Client = struct {
     }
 
     pub fn setErr(c: *Client, comptime fmt: []const u8, args: anytype) void {
-        _ = std.fmt.bufPrintZ(&c.err_ctx, fmt, args) catch {};
+        _ = std.mem.printSentinel(&c.err_ctx, fmt, args, 0) catch {};
     }
     pub fn errDetail(c: *const Client) []const u8 {
         return std.mem.sliceTo(&c.err_ctx, 0);
@@ -583,7 +583,7 @@ pub const Client = struct {
         var d = Decoder.init(resp.body);
         const err_code = try d.i16v();
         if (err_code != 0) {
-            c.setErr("ApiVersions: {s}", .{protocol.ErrorCode.name(@enumFromInt(err_code))});
+            c.setErr("ApiVersions: {s}", .{protocol.ErrorCode.name(@fromBackingInt(@intCast(err_code)))});
             return error.MalformedResponse;
         }
         const n = try d.compactArrayLen();
@@ -659,7 +659,7 @@ pub const Client = struct {
         var d = Decoder.init(resp.body);
         const err_code = try d.i16v();
         if (err_code != 0) {
-            const ec: protocol.ErrorCode = @enumFromInt(err_code);
+            const ec: protocol.ErrorCode = @fromBackingInt(@intCast(err_code));
             c.setErr("SaslHandshake mechanism={s}: {s}", .{ mech, ec.name() });
             return error.SaslHandshakeFailed;
         }
@@ -734,7 +734,7 @@ pub const Client = struct {
         const r = try c.saslToken(conn, auth_version, token);
         defer c.alloc.free(r.frame);
         if (r.err_code != 0) {
-            c.setErr("SASL PLAIN auth failed: {s}", .{r.err_msg orelse protocol.ErrorCode.name(@enumFromInt(r.err_code))});
+            c.setErr("SASL PLAIN auth failed: {s}", .{r.err_msg orelse protocol.ErrorCode.name(@fromBackingInt(@intCast(r.err_code)))});
             return error.SaslAuthFailed;
         }
         return r.lifetime_ms;
@@ -788,7 +788,7 @@ pub const Client = struct {
         c.controller_id = try d.i32v();
 
         if (try d.compactArrayLen() != 1) return error.MalformedResponse;
-        const terr: protocol.ErrorCode = @enumFromInt(try d.i16v());
+        const terr: protocol.ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
         const name = (try d.compactString()) orelse return error.MalformedResponse;
         if (!std.mem.eql(u8, name, topic)) return error.MalformedResponse;
         if (terr != .none) {
@@ -1354,7 +1354,7 @@ pub const Client = struct {
             }
             _ = try d.compactString(); // name (we sent exactly one topic)
             try d.skip(16); // topic_id uuid
-            const code: protocol.ErrorCode = @enumFromInt(try d.i16v());
+            const code: protocol.ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
             const msg = try d.compactString();
             const nparts = try d.i32v();
             const rf = try d.i16v();
@@ -1397,7 +1397,7 @@ pub const Client = struct {
         if (r.key == protocol.api_key.delete_topics) {
             try e.compactArrayLen(1);
             try e.compactString(r.t);
-            try e.raw(&[_]u8{0} ** 16); // topic_id: zero uuid
+            try e.raw(&@as([16]u8, @splat(0))); // topic_id: zero uuid
             try e.tagBuffer();
             try e.i32v(30000); // timeout_ms
             try e.tagBuffer();
@@ -1458,7 +1458,7 @@ pub const Client = struct {
             var code: protocol.ErrorCode = undefined;
             var msg: ?[]const u8 = null;
             if (r.key == protocol.api_key.incremental_alter_configs) {
-                code = @enumFromInt(try d.i16v());
+                code = @fromBackingInt(@intCast(try d.i16v()));
                 msg = try d.compactString();
                 _ = try d.i8v(); // resource_type
                 _ = try d.compactString(); // resource_name
@@ -1466,7 +1466,7 @@ pub const Client = struct {
                 _ = try d.compactString(); // name
                 if (r.key == protocol.api_key.delete_topics)
                     try d.skip(16); // topic_id uuid
-                code = @enumFromInt(try d.i16v());
+                code = @fromBackingInt(@intCast(try d.i16v()));
                 msg = try d.compactString();
             }
             try d.tagBuffer();
@@ -1536,7 +1536,7 @@ pub const Client = struct {
     fn metadataBody(e: *Encoder, t: ?[]const u8) protocol.ProtoError!void {
         if (t) |name| {
             try e.compactArrayLen(1);
-            try e.raw(&[_]u8{0} ** 16); // topic_id: zero uuid
+            try e.raw(&@as([16]u8, @splat(0))); // topic_id: zero uuid
             try e.compactString(name);
             try e.tagBuffer();
         } else {
@@ -1611,7 +1611,7 @@ pub const Client = struct {
         const ntopics = try d.compactArrayLen();
         var t: i64 = 0;
         while (t < ntopics) : (t += 1) {
-            const terr: protocol.ErrorCode = @enumFromInt(try d.i16v());
+            const terr: protocol.ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
             const name = (try d.compactString()) orelse "";
             try d.skip(16); // topic_id uuid
             const internal = try d.boolean();
@@ -1728,7 +1728,7 @@ pub const Client = struct {
             defer c.alloc.free(resp.frame);
             var d = Decoder.init(resp.body);
             _ = try d.i32v(); // throttle
-            const code: protocol.ErrorCode = @enumFromInt(try d.i16v());
+            const code: protocol.ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
             const pid = try d.i64v();
             const epoch = try d.i16v();
             if (code == .none) {
@@ -1868,7 +1868,7 @@ pub const Client = struct {
             defer c.alloc.free(resp.frame);
             var d = Decoder.init(resp.body);
             _ = try d.i32v(); // throttle_time_ms
-            const code: protocol.ErrorCode = @enumFromInt(try d.i16v());
+            const code: protocol.ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
             const pid = try d.i64v();
             const epoch = try d.i16v();
             try d.tagBuffer();
@@ -2929,7 +2929,7 @@ pub const Client = struct {
             var p: i64 = 0;
             while (p < nparts) : (p += 1) {
                 const pidx = try d.i32v();
-                const code: protocol.ErrorCode = @enumFromInt(try d.i16v());
+                const code: protocol.ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
                 const base_offset = try d.i64v();
                 _ = try d.i64v(); // log_append_time_ms
                 _ = try d.i64v(); // log_start_offset
@@ -2990,7 +2990,7 @@ fn encodeProduceResponse(e: *Encoder, pidx: i32, code: protocol.ErrorCode, base_
     try e.compactString("topic");
     try e.compactArrayLen(1);
     try e.i32v(pidx);
-    try e.i16v(@intFromEnum(code));
+    try e.i16v(@backingInt(code));
     try e.i64v(base_offset);
     try e.i64v(-1); // log_append_time_ms
     try e.i64v(-1); // log_start_offset
@@ -3439,8 +3439,8 @@ test "classic describe uses the cached coordinator when consumer describe is una
         try response.compactArrayLen(1);
         try response.i16v(switch (case) {
             0, 3 => 0,
-            1 => @intFromEnum(protocol.ErrorCode.group_id_not_found),
-            else => @intFromEnum(protocol.ErrorCode.group_authorization_failed),
+            1 => @backingInt(protocol.ErrorCode.group_id_not_found),
+            else => @backingInt(protocol.ErrorCode.group_authorization_failed),
         });
         try response.compactString(null);
         for ([_][]const u8{ "g", if (case == 0 or unsupported) "Empty" else "", "", "" }) |field| try response.compactString(field);
@@ -3589,7 +3589,7 @@ test "produce error sanitizes and bounds broker detail" {
     c.produceErr("topic", 0, .{ .code = .invalid_request, .message = "bad\x1b[31m\n\r\x00\x7f\xff!" }, 0);
     try std.testing.expectEqualStrings("produce to topic[0]: INVALID_REQUEST: bad?[31m?????!", c.errDetail());
 
-    const long_message = [_]u8{0x1b} ** 512;
+    const long_message: [512]u8 = @splat(0x1b);
     c.produceErr("topic", 0, .{ .code = .invalid_request, .message = &long_message }, 0);
     const detail = c.errDetail();
     try std.testing.expectEqual(c.err_ctx.len - 1, detail.len);
@@ -3614,7 +3614,7 @@ test "invalid record appends the compaction hint only for a missing key" {
         c.errDetail(),
     );
 
-    const long_message = ("x" ** 512) ++ " WITHOUT KEY";
+    const long_message = @as([512]u8, @splat('x')) ++ " WITHOUT KEY";
     c.produceErr("topic", 0, .{ .code = .invalid_record, .message = long_message }, 0);
     const detail = c.errDetail();
     try std.testing.expectEqual(c.err_ctx.len - 1, detail.len);
@@ -3642,7 +3642,8 @@ test "dropping a produce socket invalidates only its outstanding responses" {
         .{ .ckey = Client.connKey(1, 1), .corr = 2, .pidx = &.{}, .batches = &.{}, .counts = &.{}, .bytes = 0 },
         .{ .ckey = dropped, .corr = 3, .pidx = &.{}, .batches = &.{}, .counts = &.{}, .bytes = 0 },
     };
-    c.outstanding = .{ .items = &pending, .capacity = pending.len };
+    c.outstanding = .initBuffer(&pending);
+    c.outstanding.items.len = pending.len;
     c.dropConn(dropped);
     try std.testing.expect(!c.conns.contains(dropped));
     try std.testing.expectEqual(@as(i32, -1), pending[0].corr);
@@ -3679,7 +3680,7 @@ test "Metadata v12 has only two flags before the tag buffer" {
     try std.testing.expectEqualStrings("\x00\x00\x00\x00", e.written());
     e.reset();
     try Client.metadataBody(&e, "t");
-    try std.testing.expectEqualStrings("\x02" ++ "\x00" ** 16 ++ "\x02t\x00\x00\x00\x00", e.written());
+    try std.testing.expectEqualStrings("\x02" ++ @as([16]u8, @splat(0)) ++ "\x02t\x00\x00\x00\x00", e.written());
 }
 
 test "group APIs check versions lazily and coordinator cache is group scoped" {
@@ -3745,7 +3746,7 @@ test "abort treats fenced producer as already aborted by broker while commit sti
             try body.i32v(corr);
             try body.tagBuffer();
             try body.i32v(0); // throttle_time_ms
-            try body.i16v(@intFromEnum(code));
+            try body.i16v(@backingInt(code));
             try body.tagBuffer();
             var frame = Encoder.init(a);
             defer frame.deinit();
@@ -3853,7 +3854,7 @@ test "abort treats fenced producer as already aborted by broker while commit sti
     try pbody.compactString("t"); // topic name
     try pbody.compactArrayLen(1); // partition_responses (1 partition)
     try pbody.i32v(0); // partition index
-    try pbody.i16v(@intFromEnum(protocol.ErrorCode.invalid_producer_epoch));
+    try pbody.i16v(@backingInt(protocol.ErrorCode.invalid_producer_epoch));
     try pbody.i64v(-1); // base_offset
     try pbody.i64v(-1); // log_append_time_ms
     try pbody.i64v(-1); // log_start_offset

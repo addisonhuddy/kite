@@ -283,7 +283,7 @@ const ChunkedReader = struct {
             return 0;
         }
         if (self.pos == self.src.len) return error.EndOfStream;
-        const n = @min(self.chunk, @intFromEnum(limit), self.src.len - self.pos);
+        const n = @min(self.chunk, @backingInt(limit), self.src.len - self.pos);
         try w.writeAll(self.src[self.pos .. self.pos + n]);
         self.pos += n;
         return n;

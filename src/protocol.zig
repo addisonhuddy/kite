@@ -579,7 +579,7 @@ test "describe group member assignment" {
     var e = Encoder.init(std.testing.allocator);
     defer e.deinit();
     try e.raw("\x00\x00\x00\x00\x02\x00\x00\x00\x02g\x07Stable\x00\x00\x00\x01\x00\x00\x00\x01\x06range\x02\x02m\x00\x00\x00\x00\x00\x01\x02c\x02h\x02\x02t\x00\x02");
-    try e.raw(&([_]u8{0} ** 16));
+    try e.raw(&@as([16]u8, @splat(0)));
     try e.raw("\x02t\x02\x00\x00\x00\x00\x00\x00\x01\x00\x00\x80\x00\x00\x00\x00\x00");
     var d = Decoder.init(e.written());
     const result = try describeGroupResponse(&d, arena.allocator());
@@ -617,9 +617,9 @@ test "heartbeat owned assignment golden bytes and decode" {
     defer arena.deinit();
     var e = Encoder.init(std.testing.allocator);
     defer e.deinit();
-    const id = [_]u8{0} ** 16;
+    const id: [16]u8 = @splat(0);
     try heartbeatRequest(&e, .{ .group = "g", .member_id = "m", .member_epoch = 2, .assignment = &.{.{ .topic_id = id, .partitions = &.{3} }} });
-    const assignment = "\x02" ++ ([_]u8{0} ** 16) ++ "\x02\x00\x00\x00\x03\x00";
+    const assignment = "\x02" ++ id ++ "\x02\x00\x00\x00\x03\x00";
     try std.testing.expectEqualStrings("\x02g\x02m\x00\x00\x00\x02\x00\x00\xff\xff\xff\xff\x00\x00\x00" ++ assignment ++ "\x00", e.written());
     var d = Decoder.init("\x00\x00\x00\x00\x00\x00\x00\x02m\x00\x00\x00\x02\x00\x00\x13\x88\x01" ++ assignment ++ "\x00\x00");
     const result = try heartbeatResponse(&d, arena.allocator());
@@ -682,7 +682,7 @@ pub fn addPartitionsToTxnResponse(d: *Decoder, alloc: std.mem.Allocator) ProtoEr
         var p: i64 = 0;
         while (p < nparts) : (p += 1) {
             const partition = try d.i32v();
-            const code: ErrorCode = @enumFromInt(try d.i16v());
+            const code: ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
             try d.tagBuffer(); // partition tags
             try results.append(alloc, .{ .partition = partition, .code = code });
         }
@@ -709,7 +709,7 @@ pub fn endTxnRequest(e: *Encoder, req: EndTxn) ProtoError!void {
 
 pub fn endTxnResponse(d: *Decoder) ProtoError!ErrorCode {
     _ = try d.i32v(); // throttle_time_ms
-    const code: ErrorCode = @enumFromInt(try d.i16v());
+    const code: ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
     try d.tagBuffer();
     return code;
 }
@@ -731,7 +731,7 @@ pub fn coordinatorResponse(d: *Decoder) ProtoError!Coordinator {
         .node = try d.i32v(),
         .host = (try d.compactString()) orelse return error.NegativeLength,
         .port = try d.i32v(),
-        .code = @enumFromInt(try d.i16v()),
+        .code = @fromBackingInt(@intCast(try d.i16v())),
         .message = try d.compactString(),
     };
     try d.tagBuffer();
@@ -758,7 +758,7 @@ pub const ListedGroups = struct { code: ErrorCode, groups: []ListedGroup };
 
 pub fn listGroupsResponse(d: *Decoder, alloc: std.mem.Allocator) ProtoError!ListedGroups {
     _ = try d.i32v();
-    const code: ErrorCode = @enumFromInt(try d.i16v());
+    const code: ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
     const n = try groupArrayLen(d);
     const groups = try alloc.alloc(ListedGroup, n);
     for (groups) |*g| {
@@ -796,13 +796,13 @@ pub fn offsetFetchResponse(d: *Decoder, alloc: std.mem.Allocator) ProtoError!Fet
             const offset = try d.i64v();
             const leader_epoch = try d.i32v();
             _ = try d.compactString();
-            const code: ErrorCode = @enumFromInt(try d.i16v());
+            const code: ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
             try d.tagBuffer();
             try offsets.append(alloc, .{ .topic = topic, .partition = p, .offset = offset, .leader_epoch = leader_epoch, .code = code });
         }
         try d.tagBuffer();
     }
-    const code: ErrorCode = @enumFromInt(try d.i16v());
+    const code: ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
     try d.tagBuffer();
     try d.tagBuffer();
     return .{ .group = group, .code = code, .offsets = try offsets.toOwnedSlice(alloc) };
@@ -817,7 +817,7 @@ pub fn offsetCommitResponse(d: *Decoder, alloc: std.mem.Allocator) ProtoError![]
         const np = try groupArrayLen(d);
         for (0..np) |_| {
             const p = try d.i32v();
-            const code: ErrorCode = @enumFromInt(try d.i16v());
+            const code: ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
             try d.tagBuffer();
             try offsets.append(alloc, .{ .topic = topic, .partition = p, .offset = -1, .code = code });
         }
@@ -848,7 +848,7 @@ fn describeAssignment(d: *Decoder, alloc: std.mem.Allocator, rows: ?*std.ArrayLi
 pub fn describeGroupResponse(d: *Decoder, alloc: std.mem.Allocator) ProtoError!DescribedGroup {
     _ = try d.i32v();
     if (try d.compactArrayLen() != 1) return error.NegativeLength;
-    const code: ErrorCode = @enumFromInt(try d.i16v());
+    const code: ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
     const message = try d.compactString();
     const group = try groupString(d);
     const state = try groupString(d);
@@ -903,7 +903,7 @@ fn classicAssignment(bytes: []const u8, alloc: std.mem.Allocator, rows: *std.Arr
 pub fn describeClassicGroupResponse(d: *Decoder, alloc: std.mem.Allocator) ProtoError!DescribedGroup {
     _ = try d.i32v();
     if (try d.compactArrayLen() != 1) return error.NegativeLength;
-    const code: ErrorCode = @enumFromInt(try d.i16v());
+    const code: ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
     const message = try d.compactString();
     const group = try groupString(d);
     const state = try groupString(d);
@@ -941,7 +941,7 @@ pub const HeartbeatResult = struct {
 pub fn heartbeatResponse(d: *Decoder, alloc: std.mem.Allocator) ProtoError!HeartbeatResult {
     _ = try d.i32v();
     var result: HeartbeatResult = .{
-        .code = @enumFromInt(try d.i16v()),
+        .code = @fromBackingInt(@intCast(try d.i16v())),
         .message = try d.compactString(),
         .member_id = try d.compactString(),
         .member_epoch = try d.i32v(),
@@ -1130,7 +1130,7 @@ pub fn crc32c(data: []const u8) u32 {
     {
         return crc32cArm(data);
     }
-    return std.hash.crc.Crc32Iscsi.hash(data);
+    return std.hash.crc.@"CRC-32/ISCSI".hash(data);
 }
 
 fn crc32cX86(data: []const u8) u32 {
@@ -1701,11 +1701,11 @@ test "tagBuffer skip" {
 }
 
 test "Kafka controller, acknowledgement and assignment error names" {
-    const stale: ErrorCode = @enumFromInt(11);
+    const stale: ErrorCode = @fromBackingInt(@intCast(11));
     try std.testing.expectEqualStrings("STALE_CONTROLLER_EPOCH", stale.name());
     try std.testing.expect(!stale.retriable());
-    try std.testing.expectEqualStrings("INVALID_REQUIRED_ACKS", ErrorCode.name(@enumFromInt(21)));
-    try std.testing.expectEqualStrings("INVALID_REPLICA_ASSIGNMENT", ErrorCode.name(@enumFromInt(39)));
+    try std.testing.expectEqualStrings("INVALID_REQUIRED_ACKS", ErrorCode.name(@fromBackingInt(@intCast(21))));
+    try std.testing.expectEqualStrings("INVALID_REPLICA_ASSIGNMENT", ErrorCode.name(@fromBackingInt(@intCast(39))));
 }
 
 test "election and coordinator errors are retriable" {
@@ -1718,7 +1718,7 @@ test "election and coordinator errors are retriable" {
 }
 
 test "Kafka OFFSET_NOT_AVAILABLE is retriable" {
-    const code: ErrorCode = @enumFromInt(78);
+    const code: ErrorCode = @fromBackingInt(@intCast(78));
     try std.testing.expectEqualStrings("OFFSET_NOT_AVAILABLE", code.name());
     try std.testing.expect(code.retriable());
 }
@@ -1760,7 +1760,7 @@ test "record batch smoke" {
     try std.testing.expectEqual(@as(u8, 2), try d.u8v());
     const crc = try d.i32v();
     const crc_pos = d.pos;
-    const computed = std.hash.crc.Crc32Iscsi.hash(batch[crc_pos..]);
+    const computed = std.hash.crc.@"CRC-32/ISCSI".hash(batch[crc_pos..]);
     try std.testing.expectEqual(@as(u32, @bitCast(crc)), computed);
 }
 
@@ -1825,7 +1825,7 @@ test "transactional wire requests and responses" {
     try apr.i16v(0);
     try apr.tagBuffer();
     try apr.i32v(3);
-    try apr.i16v(@intFromEnum(ErrorCode.concurrent_transactions));
+    try apr.i16v(@backingInt(ErrorCode.concurrent_transactions));
     try apr.tagBuffer();
     try apr.tagBuffer();
     try apr.tagBuffer();
@@ -1854,7 +1854,7 @@ test "transactional wire requests and responses" {
     var etr = Encoder.init(a);
     defer etr.deinit();
     try etr.i32v(5);
-    try etr.i16v(@intFromEnum(ErrorCode.producer_fenced));
+    try etr.i16v(@backingInt(ErrorCode.producer_fenced));
     try etr.tagBuffer();
     var etrd = Decoder.init(etr.written());
     try std.testing.expectEqual(ErrorCode.producer_fenced, try endTxnResponse(&etrd));

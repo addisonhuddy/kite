@@ -161,11 +161,11 @@ pub const Scanner = struct {
     }
 
     fn skipNested(s: *Scanner, initial_close: u8) Error!void {
-        var scratch = std.heap.stackFallback(64, s.alloc);
-        const alloc = scratch.get();
-        var closes: std.ArrayList(u8) = .empty;
-        defer closes.deinit(alloc);
-        try closes.append(alloc, initial_close);
+        var scratch: [64]u8 = undefined;
+        var closes: std.ArrayList(u8) = .initBuffer(&scratch);
+        var heap_backed = false;
+        defer if (heap_backed) closes.deinit(s.alloc);
+        closes.appendAssumeCapacity(initial_close);
         s.pos += 1;
         var first = true;
         while (closes.items.len != 0) {
@@ -182,7 +182,15 @@ pub const Scanner = struct {
             first = false;
             switch (s.peek() orelse return error.Malformed) {
                 '{', '[' => |open| {
-                    try closes.append(alloc, if (open == '{') '}' else ']');
+                    if (heap_backed) {
+                        try closes.ensureUnusedCapacity(s.alloc, 1);
+                    } else if (closes.items.len == closes.capacity) {
+                        var spill: std.ArrayList(u8) = try .initCapacity(s.alloc, closes.capacity * 2);
+                        spill.appendSliceAssumeCapacity(closes.items);
+                        closes = spill;
+                        heap_backed = true;
+                    }
+                    closes.appendAssumeCapacity(if (open == '{') '}' else ']');
                     s.pos += 1;
                     first = true;
                 },
@@ -375,6 +383,15 @@ test "scanner: deeply nested JSON uses a growable stack" {
     @memset(raw[0..1024], '[');
     @memset(raw[1024..], ']');
     var s = Scanner{ .src = &raw, .alloc = std.testing.allocator };
+    try std.testing.expectEqualStrings(&raw, (try s.value()).array);
+    try std.testing.expect(s.atEnd());
+}
+
+test "scanner: up to 64 levels of nesting need no allocator" {
+    var raw: [128]u8 = undefined;
+    @memset(raw[0..64], '[');
+    @memset(raw[64..], ']');
+    var s = Scanner{ .src = &raw, .alloc = std.testing.failing_allocator };
     try std.testing.expectEqualStrings(&raw, (try s.value()).array);
     try std.testing.expect(s.atEnd());
 }

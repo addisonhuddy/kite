@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Zig 0.16.0
+- Zig 0.17.1
 - Python 3 with POSIX PTY support for the CLI regression checks
 - Docker for end-to-end tests
 

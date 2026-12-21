@@ -2111,7 +2111,7 @@ fn listOffsetsLeader(
     const body = struct {
         fn f(e: *Encoder, ctx: Ctx) protocol.ProtoError!void {
             try e.i32v(-1);
-            try e.i8v(@intFromEnum(ctx.isolation));
+            try e.i8v(@backingInt(ctx.isolation));
             try e.compactArrayLen(1);
             try e.compactString(ctx.topic);
             try e.compactArrayLen(ctx.parts.len);
@@ -2156,7 +2156,7 @@ fn listOffsetsLeader(
         var pi: i64 = 0;
         while (pi < nparts) : (pi += 1) {
             const pidx = try d.i32v();
-            const code: protocol.ErrorCode = @enumFromInt(try d.i16v());
+            const code: protocol.ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
             _ = try d.i64v();
             const offset = try d.i64v();
             _ = try d.i32v();
@@ -2385,7 +2385,7 @@ fn encodeFetchBody(e: *Encoder, ctx: FetchRequestCtx) protocol.ProtoError!void {
     try e.i32v(@intCast(ctx.max_wait_ms));
     try e.i32v(1);
     try e.i32v(max_bytes);
-    try e.i8v(@intFromEnum(ctx.isolation));
+    try e.i8v(@backingInt(ctx.isolation));
     try e.i32v(0);
     try e.i32v(-1);
     try e.compactArrayLen(1);
@@ -2434,7 +2434,7 @@ fn validateEpochs(c: *client.Client, req: EpochRequest, body: []const u8) !void 
         return error.MalformedResponse;
     if (try d.compactArrayLen() != req.parts.len) return error.MalformedResponse;
     for (req.parts) |_| {
-        const code: protocol.ErrorCode = @enumFromInt(try d.i16v());
+        const code: protocol.ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
         const pidx = try d.i32v();
         const epoch = try d.i32v();
         const end = try d.i64v();
@@ -2612,7 +2612,7 @@ fn decodeFetch(
     const leader = parts[0].cursor.leader;
     var d = Decoder.init(response);
     const throttle_ms: u64 = @intCast(@max(0, try d.i32v()));
-    const top_code: protocol.ErrorCode = @enumFromInt(try d.i16v());
+    const top_code: protocol.ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
     _ = try d.i32v();
     if (top_code != .none) {
         if (top_code.retriable()) {
@@ -2635,7 +2635,7 @@ fn decodeFetch(
         var pi: i64 = 0;
         while (pi < nparts) : (pi += 1) {
             const pidx = try d.i32v();
-            const code: protocol.ErrorCode = @enumFromInt(try d.i16v());
+            const code: protocol.ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
             const high_watermark = try d.i64v();
             const last_stable_offset = try d.i64v();
             const end_offset = if (opts.isolation == .read_committed) last_stable_offset else high_watermark;
@@ -3356,7 +3356,7 @@ test "revoke commit retries STALE_MEMBER_EPOCH and REQUEST_TIMED_OUT before rele
             try e.compactString("t");
             try e.compactArrayLen(1); // partitions
             try e.i32v(0); // partition_index
-            try e.i16v(@intFromEnum(code));
+            try e.i16v(@backingInt(code));
             try e.tagBuffer();
             try e.tagBuffer();
             try e.tagBuffer();
@@ -3631,7 +3631,7 @@ test "terminal revoke commit failure releases partition and fails clean idle exi
             try e.compactString("t");
             try e.compactArrayLen(1); // partitions
             try e.i32v(0); // partition_index
-            try e.i16v(@intFromEnum(code));
+            try e.i16v(@backingInt(code));
             try e.tagBuffer();
             try e.tagBuffer();
             try e.tagBuffer();
