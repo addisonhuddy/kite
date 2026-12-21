@@ -1,0 +1,5 @@
+{
+  "schema": "zean.project.v1",
+  "clients": ["client.json"],
+  "captureTarget": {"triple": "aarch64-macos.15.0...15.0", "cpu": "baseline"}
+}

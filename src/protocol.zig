@@ -364,7 +364,7 @@ pub const Decoder = struct {
     }
 
     fn need(d: *Decoder, n: usize) ProtoError!void {
-        if (d.pos + n > d.data.len) return error.Truncated;
+        if (d.pos > d.data.len or n > d.data.len - d.pos) return error.Truncated;
     }
 
     pub fn u8v(d: *Decoder) ProtoError!u8 {
@@ -407,36 +407,47 @@ pub const Decoder = struct {
 
     pub fn uvarint(d: *Decoder) ProtoError!u64 {
         var result: u64 = 0;
-        var shift: u6 = 0;
+        var shift: u8 = 0;
         while (true) {
             const b = try d.u8v();
-            result |= @as(u64, b & 0x7f) << shift;
+            if (shift == 63) {
+                if (b > 1) return error.Overflow;
+                return result | (@as(u64, b) << 63);
+            }
+            result |= @as(u64, b & 0x7f) << @intCast(shift);
             if (b & 0x80 == 0) return result;
             shift += 7;
-            if (shift > 63) return error.Overflow;
         }
     }
 
     pub fn varint(d: *Decoder) ProtoError!i32 {
         const v = try d.uvarint();
         const u: u32 = @truncate(v);
-        return @bitCast((u >> 1) ^ (~(u & 1) +% 1));
+        return @bitCast((u >> 1) ^ (0 -% (u & 1)));
     }
 
     pub fn varlong(d: *Decoder) ProtoError!i64 {
         const v = try d.uvarint();
-        return @bitCast((v >> 1) ^ (~(v & 1) +% 1));
+        return @bitCast((v >> 1) ^ (0 -% (v & 1)));
     }
 
-    pub fn compactBytes(d: *Decoder) ProtoError!?[]const u8 {
+    fn compactSpan(d: *Decoder, out_slice: *[]const u8) ProtoError!u8 {
         const n = try d.uvarint();
-        if (n == 0) return null;
+        if (n == 0) return 0;
         const len = n - 1;
         if (len > std.math.maxInt(usize)) return error.Overflow;
         const l: usize = @intCast(len);
         try d.need(l);
-        defer d.pos += l;
-        return d.data[d.pos..][0..l];
+        const start = d.pos;
+        d.pos += l;
+        out_slice.* = d.data[start..][0..l];
+        return 1;
+    }
+
+    pub fn compactBytes(d: *Decoder) ProtoError!?[]const u8 {
+        var s: []const u8 = undefined;
+        if ((try d.compactSpan(&s)) == 0) return null;
+        return s;
     }
 
     pub fn compactString(d: *Decoder) ProtoError!?[]const u8 {
@@ -1733,6 +1744,32 @@ test "tagBuffer skip" {
     var d = Decoder.init(e.written());
     try d.tagBuffer();
     try std.testing.expectEqual(@as(i16, 42), try d.i16v());
+}
+
+test "decoder overflow and bounds edges" {
+    // need / skip addition overflow when pos > 0 and n = maxInt(usize)
+    var d_skip = Decoder.init("abc");
+    try d_skip.skip(1);
+    try std.testing.expectError(error.Truncated, d_skip.skip(std.math.maxInt(usize)));
+    try std.testing.expectEqual(@as(usize, 1), d_skip.pos);
+
+    // uvarint 10th byte with continuation bit set or value > 1 overflows instead of shifting out of u6
+    var d_cont = Decoder.init(&.{ 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00 });
+    try std.testing.expectError(error.Overflow, d_cont.uvarint());
+    try std.testing.expectEqual(@as(usize, 10), d_cont.pos);
+
+    var d_hi = Decoder.init(&.{ 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02 });
+    try std.testing.expectError(error.Overflow, d_hi.uvarint());
+    try std.testing.expectEqual(@as(usize, 10), d_hi.pos);
+
+    // compactBytes / tagBuffer with max u64 length returns Truncated rather than overflowing pos + len
+    var d_cb = Decoder.init(&.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01 });
+    try std.testing.expectError(error.Truncated, d_cb.compactBytes());
+    try std.testing.expectEqual(@as(usize, 10), d_cb.pos);
+
+    var d_tb = Decoder.init(&.{ 0x01, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01 });
+    try std.testing.expectError(error.Truncated, d_tb.tagBuffer());
+    try std.testing.expectEqual(@as(usize, 12), d_tb.pos);
 }
 
 test "Kafka controller, acknowledgement and assignment error names" {
