@@ -7,10 +7,11 @@ every `usize` count on the 64-bit capture target.
 The proof build extracts the current function body from
 [`src/client.zig`](../../src/client.zig) into a standalone exported function.
 There is no separate implementation to keep in sync. Zean captures the
-extracted function with Zig 0.17.1, compares ordinary and instrumented object
-bytes, checks the AIR correspondence certificate in Lean, and replays the
-proof. This does not establish compiler equivalence with Kite's Zig 0.16.0
-build or prove properties of the surrounding Kafka code.
+extracted function with a separate instrumented build of Zig 0.17.1, the
+same compiler version Kite uses. It compares object bytes produced with and
+without capture enabled, checks the AIR correspondence certificate in Lean,
+and replays the proof. This checks the extracted function's AIR model,
+not Kite's full binary or the surrounding Kafka code.
 
 ## Run the proof
 
