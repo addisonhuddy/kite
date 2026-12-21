@@ -714,9 +714,9 @@ pub fn hasBuffered(c: *const Conn) bool {
 const FrameLengthStatus = enum(u8) { valid, too_short, too_large };
 
 fn frameLengthStatus(len: u32) u8 {
-    if (len < 4) return @intFromEnum(FrameLengthStatus.too_short);
-    if (len > max_response_len) return @intFromEnum(FrameLengthStatus.too_large);
-    return @intFromEnum(FrameLengthStatus.valid);
+    if (len < 4) return @backingInt(FrameLengthStatus.too_short);
+    if (len > max_response_len) return @backingInt(FrameLengthStatus.too_large);
+    return @backingInt(FrameLengthStatus.valid);
 }
 
 fn frameRemaining(remaining: usize, received: usize) usize {
@@ -769,7 +769,7 @@ pub const FrameAccumulator = struct {
         }
         if (self.frame == null) {
             const len = std.mem.readInt(u32, &self.len_buf, .big);
-            switch (@as(FrameLengthStatus, @enumFromInt(frameLengthStatus(len)))) {
+            switch (@as(FrameLengthStatus, @fromBackingInt(@intCast(frameLengthStatus(len))))) {
                 .valid => {},
                 .too_short => {
                     c.close();
@@ -853,9 +853,9 @@ test "FrameAccumulator resumes buffered fragments and resets after completion" {
         }
     }
 
-    try std.testing.expectEqual(FrameLengthStatus.valid, @as(FrameLengthStatus, @enumFromInt(frameLengthStatus(4))));
-    try std.testing.expectEqual(FrameLengthStatus.valid, @as(FrameLengthStatus, @enumFromInt(frameLengthStatus(max_response_len))));
-    try std.testing.expectEqual(FrameLengthStatus.too_large, @as(FrameLengthStatus, @enumFromInt(frameLengthStatus(max_response_len + 1))));
+    try std.testing.expectEqual(FrameLengthStatus.valid, @as(FrameLengthStatus, @fromBackingInt(@intCast(frameLengthStatus(4)))));
+    try std.testing.expectEqual(FrameLengthStatus.valid, @as(FrameLengthStatus, @fromBackingInt(@intCast(frameLengthStatus(max_response_len)))));
+    try std.testing.expectEqual(FrameLengthStatus.too_large, @as(FrameLengthStatus, @fromBackingInt(@intCast(frameLengthStatus(max_response_len + 1)))));
     @memset(c.input.buffer[0..4], 0);
     c.input.seek = 0;
     c.input.end = 4;
