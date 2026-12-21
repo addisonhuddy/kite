@@ -178,7 +178,7 @@ fn protoName(p: SecurityProtocol) []const u8 {
 }
 
 fn warn(comptime fmt: []const u8, args: anytype) void {
-    if (@import("builtin").is_test) return; // stderr writes corrupt the 0.16 test-runner IPC
+    if (@import("builtin").is_test) return; // Keep test output quiet.
     std.debug.print("kite: warning: " ++ fmt ++ "\n", args);
 }
 

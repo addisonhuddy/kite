@@ -2,15 +2,14 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    // ReleaseSmall by default (the tool's whole point is a tiny binary);
-    // -Doptimize=Debug etc. still available.
+    // Optimize for size by default; -Doptimize=debug etc. still available.
     const optimize = b.option(
-        std.builtin.OptimizeMode,
+        std.lang.Optimize,
         "optimize",
         "Prioritize performance, safety, or binary size",
-    ) orelse .ReleaseSmall;
+    ) orelse .small;
 
-    const strip = optimize != .Debug;
+    const strip = optimize != .debug;
 
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),

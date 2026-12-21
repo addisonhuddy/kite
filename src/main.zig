@@ -549,7 +549,7 @@ fn jsonRecord(
     var sc = json.Scanner{ .src = line, .alloc = alloc };
     var key: ?[]const u8 = null;
     var value: ?[]const u8 = null;
-    var seen = std.EnumSet(JsonRecordField).initEmpty();
+    var seen: std.EnumSet(JsonRecordField) = .empty;
     var headers: std.ArrayListUnmanaged(protocol.Header) = .empty;
     headers.appendSlice(alloc, static_headers) catch oom();
 
@@ -795,11 +795,11 @@ test "JSON produce caps distinct unknown envelope fields across records" {
 
 test "JSON produce caps escaped field previews without splitting escape sequences" {
     var warnings: JsonFieldWarnings = .{};
-    const prefix = "a" ** 94;
+    const prefix: [94]u8 = @splat('a');
     warnings.add(prefix ++ "\x1b" ++ "different tails");
     warnings.add(prefix ++ "\x1b" ++ "are not duplicates");
     try std.testing.expectEqual(@as(usize, 2), warnings.len);
-    try std.testing.expectEqualStrings(prefix, warnings.entries[0].text());
+    try std.testing.expectEqualStrings(&prefix, warnings.entries[0].text());
     try std.testing.expect(warnings.entries[0].truncated);
 }
 
@@ -1872,7 +1872,7 @@ test "group description moves the group above the table only when lag would not 
 }
 
 test "group descriptions measure multibyte names in terminal cells" {
-    const group = "é" ** 18 ++ "猫";
+    const group = repeatBytes("é", 18) ++ "猫";
     const rows: []const [8][]const u8 = &.{.{ group, "events", "0", "10", "13", "3", "-", "-" }};
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
@@ -1886,15 +1886,21 @@ test "group descriptions measure multibyte names in terminal cells" {
     try std.testing.expect(try writeGroupDescription(&output.writer, rows, group, "Empty", 59));
 }
 
+fn repeatBytes(comptime bytes: []const u8, comptime count: usize) [bytes.len * count]u8 {
+    var result: [bytes.len * count]u8 = undefined;
+    for (0..count) |i| @memcpy(result[i * bytes.len ..][0..bytes.len], bytes);
+    return result;
+}
+
 test "emoji and combining marks keep lag values aligned with the header" {
-    const emoji = "😀" ** 20;
-    const combining = "e\u{0301}" ** 20;
-    const heart = "❤\u{fe0f}" ** 20;
-    const text_heart = "❤\u{fe0e}" ** 20;
-    const family = "👨\u{200d}👩\u{200d}👧" ** 10;
-    const joined_text = "a\u{200d}b" ** 20;
-    const joined_heart = "❤\u{fe0f}\u{200d}🔥" ** 10;
-    const joined_emoji_and_text = "😀\u{200d}b" ** 14;
+    const emoji = &comptime repeatBytes("😀", 20);
+    const combining = &comptime repeatBytes("e\u{0301}", 20);
+    const heart = &comptime repeatBytes("❤\u{fe0f}", 20);
+    const text_heart = &comptime repeatBytes("❤\u{fe0e}", 20);
+    const family = &comptime repeatBytes("👨\u{200d}👩\u{200d}👧", 10);
+    const joined_text = &comptime repeatBytes("a\u{200d}b", 20);
+    const joined_heart = &comptime repeatBytes("❤\u{fe0f}\u{200d}🔥", 10);
+    const joined_emoji_and_text = &comptime repeatBytes("😀\u{200d}b", 14);
     const cases = [_]struct { group: []const u8, group_width: usize, columns: u16, compact: bool, lag_index: usize }{
         .{ .group = emoji, .group_width = 40, .columns = 80, .compact = true, .lag_index = 46 },
         .{ .group = emoji, .group_width = 40, .columns = 160, .compact = false, .lag_index = 88 },
@@ -2327,8 +2333,8 @@ fn askSecret(r: *std.Io.Reader, alloc: std.mem.Allocator, comptime fmt: []const 
     var raw = saved;
     raw.lflag.ECHO = false;
     raw.lflag.ICANON = false;
-    raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
-    raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+    raw.cc[@backingInt(std.posix.V.MIN)] = 1;
+    raw.cc[@backingInt(std.posix.V.TIME)] = 0;
     std.posix.tcsetattr(fd, .NOW, raw) catch {};
     defer std.posix.tcsetattr(fd, .NOW, saved) catch {};
 

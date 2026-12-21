@@ -380,7 +380,7 @@ fn connectAddress(io: std.Io, address: std.Io.net.IpAddress, deadline: std.Io.Ti
             var socket_error: u32 = 0;
             var size: p.socklen_t = @sizeOf(u32);
             if (p.errno(p.system.getsockopt(fd, p.SOL.SOCKET, p.SO.ERROR, std.mem.asBytes(&socket_error), &size)) != .SUCCESS) return error.ConnectFailed;
-            if (socket_error == @intFromEnum(p.E.CONNREFUSED)) return error.ConnectionRefused;
+            if (socket_error == @backingInt(p.E.CONNREFUSED)) return error.ConnectionRefused;
             if (socket_error != 0) return error.ConnectFailed;
         },
         else => return error.ConnectFailed,

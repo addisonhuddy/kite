@@ -533,14 +533,14 @@ test "waiting status fits terminal widths without counting color escapes" {
 
 test "waiting status drops optional hints before truncating the topic" {
     var buf: [256]u8 = undefined;
-    const wide_topic = "a" ** 249;
+    const wide_topic: [249]u8 = @splat('a');
     const full = try Stats.waitingLine(&buf, 120, true, "orders", .offset, 6_000_000_000, 6.0);
     try std.testing.expect(std.mem.indexOf(u8, full, "from offset") != null);
     const topic = "stream-with-a-long-name";
     const plain = try Stats.waitingLine(&buf, 55, false, topic, .latest, 6_000_000_000, 6.0);
     try std.testing.expectEqualStrings("\r\x1b[K" ++ topic ++ "  waiting for new records  6.0s", plain);
-    const long = try Stats.waitingLine(&buf, 60, false, wide_topic, .latest, 6_000_000_000, 6.0);
-    try std.testing.expectEqualStrings("\r\x1b[K" ++ "a" ** 25 ++ "...  waiting for new records  6.0s", long);
+    const long = try Stats.waitingLine(&buf, 60, false, &wide_topic, .latest, 6_000_000_000, 6.0);
+    try std.testing.expectEqualStrings("\r\x1b[K" ++ @as([25]u8, @splat('a')) ++ "...  waiting for new records  6.0s", long);
     const tiny = try Stats.waitingLine(&buf, 8, false, topic, .earliest, 0, 0);
     try std.testing.expectEqualStrings("\r\x1b[Kwaiting", tiny);
 }
