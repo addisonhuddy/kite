@@ -25,11 +25,12 @@ for bounds safety, cursor advancement, and overflow behavior:
 The proof build extracts `ProtoError` and the `Decoder` methods directly from
 [`src/protocol.zig`](../../src/protocol.zig) into a standalone capture harness.
 There is no separate implementation to keep in sync. Zean captures the
-extracted functions with Zig 0.17.1 on the 64-bit `aarch64-macos` memory
-profile, compares ordinary and instrumented object bytes, checks the AIR
-correspondence certificate in Lean, and replays the proofs. This does not
-establish compiler equivalence with Kite's Zig 0.16.0 build or model Kafka
-protocol semantics, which remain covered by Specular and the e2e tests.
+extracted functions with a separate instrumented build of Zig 0.17.1, the
+same compiler version Kite uses, on the 64-bit `aarch64-macos` memory profile.
+It compares object bytes produced with and without capture enabled, checks the
+AIR correspondence certificate in Lean, and replays the proofs. This checks
+the extracted decoders' AIR model, not Kite's full binary or Kafka protocol
+semantics, which remain covered by Specular and the e2e tests.
 
 ## Run the proof
 

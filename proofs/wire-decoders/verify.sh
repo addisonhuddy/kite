@@ -128,6 +128,9 @@ awk '
 
 lake_args=()
 if [[ -n ${LAKE:-} ]]; then
+    if [[ $LAKE == */* && $LAKE != /* ]]; then
+        LAKE=$PWD/$LAKE
+    fi
     lake_args=(--lake "$LAKE")
 fi
 exec "${ZEAN:-zean}" verify-client --project "$output/project" --manifest client.json \
