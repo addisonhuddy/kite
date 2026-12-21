@@ -1,0 +1,11 @@
+{
+  "schema": "zean.client.v1",
+  "source": "advance_sequence.zig",
+  "sources": [],
+  "roots": ["advance_sequence.advanceSequence"],
+  "profile": "scalar",
+  "generatedModule": "KiteAdvanceSequence.Generated",
+  "libraries": ["Compiler.ZigAir.CapturedScalar", "Compiler.ZigAir.Scalar"],
+  "proofs": [{"module": "KiteAdvanceSequence.Proofs", "path": "Proofs.lean"}],
+  "theorems": ["KiteAdvanceSequence.wraps"]
+}
