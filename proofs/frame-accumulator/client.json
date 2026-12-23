@@ -1,0 +1,11 @@
+{
+  "schema": "zean.client.v1",
+  "source": "frame_accumulator.zig",
+  "sources": [],
+  "roots": ["frame_accumulator.frameLengthStatus", "frame_accumulator.frameRemaining"],
+  "profile": "scalar",
+  "generatedModule": "KiteFrameAccumulator.Generated",
+  "libraries": ["Compiler.ZigAir.CapturedScalar", "Compiler.ZigAir.Scalar"],
+  "proofs": [{"module": "KiteFrameAccumulator.Proofs", "path": "Proofs.lean"}],
+  "theorems": ["KiteFrameAccumulator.lengthBounds", "KiteFrameAccumulator.progress"]
+}

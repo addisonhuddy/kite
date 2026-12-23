@@ -1,0 +1,11 @@
+{
+  "schema": "zean.client.v1",
+  "source": "crc32c.zig",
+  "sources": [],
+  "roots": ["crc32c.crc32cTableEntry"],
+  "profile": "scalar",
+  "generatedModule": "KiteCrc32c.Generated",
+  "libraries": ["Compiler.ZigAir.CapturedScalar", "Compiler.ZigAir.Scalar"],
+  "proofs": [{"module": "KiteCrc32c.Proofs", "path": "Proofs.lean"}],
+  "theorems": ["KiteCrc32c.tableEntries"]
+}
