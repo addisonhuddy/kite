@@ -1,0 +1,5 @@
+{
+  "schema": "zean.project.v1",
+  "clients": ["client.json"],
+  "captureTarget": {"triple": "x86_64-linux.5.10...5.10-gnu", "cpu": "baseline"}
+}
