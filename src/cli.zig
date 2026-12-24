@@ -52,7 +52,7 @@ pub fn Result(comptime T: type) type {
     };
 }
 
-pub const version = "0.5.3";
+pub const version = "0.5.4";
 
 pub const Command = enum {
     produce,
