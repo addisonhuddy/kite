@@ -70,7 +70,7 @@ Each run creates a fresh topic. The last command prints `hello` to stdout.
 Diagnostics and summaries go to stderr. `-o start` reads existing records;
 `-n 1` caps the record count and `--idle 3s` stops the read if no record arrives.
 
-![Demo: create a topic, produce, consume, list, and delete](examples/demo.gif)
+![Kite v0.6.0 demo: peek at recent events, replay history as TSV, and tail a live stream with a sticky sparkline, partition heatstrip, and keyboard controls](examples/demo.gif)
 
 ## Commands
 
