@@ -14,7 +14,7 @@ const round_arena_retain_limit: usize = 16 << 20;
 const default_follow_metadata_ms = 30_000;
 
 pub const Options = struct {
-    pub const Start = enum { earliest, latest, offset };
+    pub const Start = enum { earliest, latest, offset, relative, time };
     topic: []const u8,
     group: ?[]const u8 = null,
     isolation: protocol.Isolation = .read_committed,
@@ -127,7 +127,11 @@ pub const Cursor = struct {
 
     fn offsetResetStart(cursor: *const Cursor, start: Options.Start) ?Options.Start {
         if (cursor.discovery_fetch_pending) return .earliest;
-        return if (start == .offset) null else start;
+        return switch (start) {
+            .offset => null,
+            .relative, .time => .earliest,
+            .earliest, .latest => start,
+        };
     }
 };
 
@@ -195,7 +199,7 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     var round_alloc = round_arena.allocator();
 
     if (opts.start != .offset) {
-        try listOffsets(c, &round_arena, opts.topic, cursors.items, opts.start, opts.isolation);
+        try resolveStart(c, &round_arena, cursors.items, opts);
         if (discover and c.partitions.items.len > cursors.items.len)
             try reconcileFollowCursors(c.alloc, round_alloc, &cursors, c.partitions.items);
     }
@@ -580,7 +584,7 @@ const GroupSession = struct {
         defer arena.deinit();
         var retry: client.Retry = .{};
         while (true) {
-            listOffsetsOnce(s.c, arena.allocator(), s.opts.topic, s.idle_fence.items, .latest, s.opts.isolation, true) catch |err| {
+            listOffsetsOnce(s.c, arena.allocator(), s.opts.topic, s.idle_fence.items, listOffsetTimestamp(.latest), s.opts.isolation, true) catch |err| {
                 if (err != error.RetryFetch) return err;
                 if (!try retry.pauseOrAbort(s.c)) return;
                 s.c.refreshMetadata(s.opts.topic) catch |refresh_err| switch (refresh_err) {
@@ -2041,9 +2045,56 @@ pub fn listOffsets(
     start: Options.Start,
     isolation: protocol.Isolation,
 ) !void {
+    try listOffsetsAt(c, arena, topic, cursors, listOffsetTimestamp(start), isolation);
+}
+
+fn listOffsetTimestamp(start: Options.Start) i64 {
+    return switch (start) {
+        .earliest => -2,
+        .latest => -1,
+        else => unreachable,
+    };
+}
+
+fn resolveStart(c: *client.Client, arena: *std.heap.ArenaAllocator, cursors: []Cursor, opts: Options) !void {
+    switch (opts.start) {
+        .offset => unreachable,
+        .earliest, .latest => try listOffsets(c, arena, opts.topic, cursors, opts.start, opts.isolation),
+        .relative => {
+            try listOffsets(c, arena, opts.topic, cursors, .latest, opts.isolation);
+            const starts = try std.heap.page_allocator.dupe(Cursor, cursors);
+            defer std.heap.page_allocator.free(starts);
+            for (starts) |*cursor| cursor.offset = -1;
+            try listOffsets(c, arena, opts.topic, starts, .earliest, opts.isolation);
+            for (cursors, starts) |*cursor, start| {
+                cursor.offset = @max(start.offset, cursor.offset + opts.offset);
+                cursor.updateLeader(c);
+            }
+        },
+        .time => {
+            const cutoff = @max(0, std.Io.Timestamp.now(c.io, .real).toMilliseconds() -| opts.offset);
+            try listOffsetsAt(c, arena, opts.topic, cursors, cutoff, opts.isolation);
+            for (cursors) |*cursor| {
+                if (cursor.offset == no_timestamp_offset) cursor.offset = -1;
+            }
+            try listOffsets(c, arena, opts.topic, cursors, .latest, opts.isolation);
+        },
+    }
+}
+
+const no_timestamp_offset = -3;
+
+fn listOffsetsAt(
+    c: *client.Client,
+    arena: *std.heap.ArenaAllocator,
+    topic: []const u8,
+    cursors: []Cursor,
+    timestamp: i64,
+    isolation: protocol.Isolation,
+) !void {
     var retry: client.Retry = .{};
     while (true) {
-        listOffsetsOnce(c, arena.allocator(), topic, cursors, start, isolation, false) catch |err| {
+        listOffsetsOnce(c, arena.allocator(), topic, cursors, timestamp, isolation, false) catch |err| {
             if (err != error.RetryFetch) return err;
             if (!retry.pause(c)) {
                 _ = try c.groupRemainingMs();
@@ -2063,13 +2114,13 @@ fn listOffsetsOnce(
     alloc: std.mem.Allocator,
     topic: []const u8,
     cursors: []Cursor,
-    start: Options.Start,
+    timestamp: i64,
     isolation: protocol.Isolation,
     idle_fence: bool,
 ) !void {
     var leaders: std.AutoHashMapUnmanaged(i32, void) = .empty;
     for (cursors) |cursor| {
-        if (cursor.offset < 0 and !(idle_fence and cursor.offset == failed_idle_fence_offset)) try leaders.put(alloc, cursor.leader, {});
+        if (cursor.offset == -1) try leaders.put(alloc, cursor.leader, {});
     }
     defer leaders.deinit(alloc);
 
@@ -2078,9 +2129,9 @@ fn listOffsetsOnce(
     while (it.next()) |leader_ptr| {
         const leader = leader_ptr.*;
         var parts: std.ArrayListUnmanaged(ListPart) = .empty;
-        for (cursors) |*cursor| if (cursor.offset < 0 and !(idle_fence and cursor.offset == failed_idle_fence_offset) and cursor.leader == leader)
+        for (cursors) |*cursor| if (cursor.offset == -1 and cursor.leader == leader)
             try parts.append(alloc, .{ .pidx = cursor.pidx, .cursor = cursor, .idle_fence = idle_fence });
-        listOffsetsLeader(c, alloc, topic, parts.items, start, isolation) catch |err| {
+        listOffsetsLeaderAt(c, alloc, topic, parts.items, timestamp, isolation) catch |err| {
             if (err == error.RetryFetch) {
                 c.dropNode(leader);
                 needs_retry = true;
@@ -2102,10 +2153,21 @@ fn listOffsetsLeader(
     start: Options.Start,
     isolation: protocol.Isolation,
 ) !void {
+    try listOffsetsLeaderAt(c, alloc, topic, parts, listOffsetTimestamp(start), isolation);
+}
+
+fn listOffsetsLeaderAt(
+    c: *client.Client,
+    alloc: std.mem.Allocator,
+    topic: []const u8,
+    parts: []const ListPart,
+    timestamp: i64,
+    isolation: protocol.Isolation,
+) !void {
     const Ctx = struct {
         topic: []const u8,
         parts: []const ListPart,
-        start: Options.Start,
+        timestamp: i64,
         isolation: protocol.Isolation,
     };
     const body = struct {
@@ -2118,7 +2180,7 @@ fn listOffsetsLeader(
             for (ctx.parts) |part| {
                 try e.i32v(part.pidx);
                 try e.i32v(-1);
-                try e.i64v(if (ctx.start == .earliest) -2 else -1);
+                try e.i64v(ctx.timestamp);
                 try e.tagBuffer();
             }
             try e.tagBuffer();
@@ -2138,7 +2200,7 @@ fn listOffsetsLeader(
     const resp = c.sendRequestAlloc(alloc, conn, protocol.api_key.list_offsets, protocol.version.list_offsets, Ctx{
         .topic = topic,
         .parts = parts,
-        .start = start,
+        .timestamp = timestamp,
         .isolation = isolation,
     }, body) catch |err| {
         c.dropConn(key);
@@ -2176,8 +2238,8 @@ fn listOffsetsLeader(
                 return error.FetchFailed;
             }
             for (parts) |part| {
-                if (part.pidx == pidx and offset >= 0) {
-                    part.cursor.offset = offset;
+                if (part.pidx == pidx and (offset >= 0 or (timestamp >= 0 and offset == -1))) {
+                    part.cursor.offset = if (offset < 0) no_timestamp_offset else offset;
                     part.cursor.position_epoch = -1;
                     part.cursor.validate_position = false;
                     resolved += 1;

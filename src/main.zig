@@ -1209,7 +1209,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     stats.waiting = if (consume.group != null) .group_assignment else switch (consume.start) {
         .latest => .latest,
         .earliest => .earliest,
-        .offset => .offset,
+        .offset, .relative, .time => .offset,
     };
     if (verbose) {
         var line: [128]u8 = undefined;

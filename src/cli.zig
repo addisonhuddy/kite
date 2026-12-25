@@ -683,10 +683,22 @@ fn parseDuration(alloc: std.mem.Allocator, option: []const u8, value: []const u8
         return errorResult(u64, alloc, "{s}: '{s}' is not a duration (want e.g. 3000, 3s, 500ms, 1m)", .{ option, value }) };
 }
 
-fn parseOffset(alloc: std.mem.Allocator, value: []const u8) Result(i64) {
-    const parsed = std.fmt.parseInt(u64, value, 10) catch return badNumber(i64, alloc, "--offset", value);
-    if (parsed > std.math.maxInt(i64)) return badNumber(i64, alloc, "--offset", value);
-    return .{ .ok = @intCast(parsed) };
+const Offset = struct {
+    start: consumer.Options.Start,
+    value: i64 = 0,
+};
+
+fn parseOffset(value: []const u8) ?Offset {
+    if (std.mem.eql(u8, value, "start")) return .{ .start = .earliest };
+    if (std.mem.eql(u8, value, "end")) return .{ .start = .latest };
+    if (std.fmt.parseInt(i64, value, 10)) |n| {
+        if (n < 0) return .{ .start = .relative, .value = n };
+        return .{ .start = .offset, .value = n };
+    } else |_| {}
+    if (value.len == 0 or std.ascii.isDigit(value[value.len - 1])) return null;
+    const ms = parseDurationMs(value) orelse return null;
+    if (ms > std.math.maxInt(i64)) return null;
+    return .{ .start = .time, .value = @intCast(ms) };
 }
 
 fn parsePartition(alloc: std.mem.Allocator, value: []const u8) Result(i32) {
@@ -703,7 +715,7 @@ pub fn parseHeaderArg(s: []const u8) !protocol.Header {
 }
 
 const produce_only = [_][]const u8{ "-H", "--csv", "--key", "--txn", "--require-existing" };
-const consume_only = [_][]const u8{ "-g", "--group", "-B", "--from-beginning", "--offset", "--partition", "-n", "--max", "-t", "--idle", "-f", "--follow", "--read-uncommitted" };
+const consume_only = [_][]const u8{ "-g", "--group", "-B", "--from-beginning", "-o", "--offset", "--partition", "-n", "--max", "-t", "--idle", "-f", "--follow", "--read-uncommitted" };
 
 const produce_options = [_][]const u8{ "--bootstrap", "--config", "--format", "--json", "--csv", "--key", "--txn", "--require-existing", "--quiet", "--verbose", "--help" };
 const consume_options = [_][]const u8{ "--bootstrap", "--config", "--group", "--from-beginning", "--offset", "--partition", "--max", "--idle", "--follow", "--read-uncommitted", "--format", "--json", "--quiet", "--verbose", "--help" };
@@ -989,6 +1001,8 @@ pub fn parseProduce(alloc: std.mem.Allocator, args: []const []const u8) Result(P
 pub fn parseConsume(alloc: std.mem.Allocator, args: []const []const u8) Result(ConsumeArgs) {
     var topic: ?[]const u8 = null;
     var parsed: ConsumeArgs = .{ .topic = "" };
+    var from_beginning = false;
+    var offset_seen = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -1000,40 +1014,25 @@ pub fn parseConsume(alloc: std.mem.Allocator, args: []const []const u8) Result(C
             }
         }
         var group_value: ?[]const u8 = null;
+        var offset_value: ?[]const u8 = null;
         if (optionValue(args, &i, &group_value, arg, "-g", "--group")) {
             const value = group_value orelse return .{ .err = "--group requires a value" };
             if (value.len == 0) return .{ .err = "--group must not be empty" };
             parsed.group = value;
         } else if (std.mem.eql(u8, arg, "-B") or std.mem.eql(u8, arg, "--from-beginning")) {
-            if (parsed.start == .offset)
+            if (offset_seen)
                 return errorResult(ConsumeArgs, alloc, "--offset cannot be combined with --from-beginning", .{});
+            from_beginning = true;
             parsed.start = .earliest;
-        } else if (std.mem.eql(u8, arg, "--offset")) {
-            i += 1;
-            if (i >= args.len) return errorResult(ConsumeArgs, alloc, "--offset requires a value", .{});
-            if (parsed.start == .earliest)
+        } else if (optionValue(args, &i, &offset_value, arg, "-o", "--offset")) {
+            const value = offset_value orelse return .{ .err = "--offset requires a value" };
+            if (from_beginning)
                 return errorResult(ConsumeArgs, alloc, "--offset cannot be combined with --from-beginning", .{});
-            const value = parseOffset(alloc, args[i]);
-            switch (value) {
-                .ok => |n| {
-                    parsed.offset = n;
-                    parsed.start = .offset;
-                },
-                .err => |message| return .{ .err = message },
-                .help => unreachable,
-            }
-        } else if (std.mem.startsWith(u8, arg, "--offset=")) {
-            if (parsed.start == .earliest)
-                return errorResult(ConsumeArgs, alloc, "--offset cannot be combined with --from-beginning", .{});
-            const value = parseOffset(alloc, arg["--offset=".len..]);
-            switch (value) {
-                .ok => |n| {
-                    parsed.offset = n;
-                    parsed.start = .offset;
-                },
-                .err => |message| return .{ .err = message },
-                .help => unreachable,
-            }
+            const offset = parseOffset(value) orelse
+                return errorResult(ConsumeArgs, alloc, "--offset: invalid position '{s}' (want start, end, N, -N, or a duration such as 5m)", .{value});
+            offset_seen = true;
+            parsed.offset = offset.value;
+            parsed.start = offset.start;
         } else if (std.mem.eql(u8, arg, "--partition")) {
             i += 1;
             if (i >= args.len) return errorResult(ConsumeArgs, alloc, "--partition requires a value", .{});
@@ -1111,7 +1110,8 @@ pub fn parseConsume(alloc: std.mem.Allocator, args: []const []const u8) Result(C
 
     const topic_name = topic orelse return errorResult(ConsumeArgs, alloc, "missing TOPIC", .{});
     if (topic_name.len == 0) return errorResult(ConsumeArgs, alloc, "TOPIC must not be empty", .{});
-    if (parsed.group != null and parsed.start == .offset) return .{ .err = "--group cannot be combined with --offset" };
+    if (parsed.group != null and parsed.start != .earliest and parsed.start != .latest)
+        return .{ .err = "--group cannot be combined with --offset other than start or end" };
     if (parsed.group != null and parsed.partition != null) return .{ .err = "--group cannot be combined with --partition" };
     if (parsed.follow and parsed.idle_ms != null)
         return errorResult(ConsumeArgs, alloc, "--follow cannot be combined with --idle", .{});
@@ -1807,7 +1807,7 @@ test "parser reports exact argument errors" {
     try expectErr(ProduceArgs, parseProduce(alloc, &.{ "-n5", "demo" }), "'-n' is a consume option; use 'kite consume [OPTIONS] TOPIC'");
     try expectErr(ConsumeArgs, parseConsume(alloc, &.{}), "missing TOPIC");
     try expectErr(ConsumeArgs, parseConsume(alloc, &.{"--offset"}), "--offset requires a value");
-    try expectErr(ConsumeArgs, parseConsume(alloc, &.{ "--offset", "abc", "demo" }), "--offset: 'abc' is not a non-negative integer");
+    try expectErr(ConsumeArgs, parseConsume(alloc, &.{ "--offset", "abc", "demo" }), "--offset: invalid position 'abc' (want start, end, N, -N, or a duration such as 5m)");
     try expectErr(ConsumeArgs, parseConsume(alloc, &.{ "--partition", "x", "demo" }), "--partition: 'x' is not a non-negative integer");
     try expectErr(ConsumeArgs, parseConsume(alloc, &.{ "-n", "x", "demo" }), "-n: 'x' is not a non-negative integer");
     try expectErr(ConsumeArgs, parseConsume(alloc, &.{ "--max", "x", "demo" }), "--max: 'x' is not a non-negative integer");
@@ -1819,6 +1819,23 @@ test "parser reports exact argument errors" {
     try expectErr(ConsumeArgs, parseConsume(alloc, &.{ "-H", "a: b", "demo" }), "'-H' is a produce option; use 'kite produce [OPTIONS] TOPIC'");
     try expectErr(ConsumeArgs, parseConsume(alloc, &.{ "--csv", "demo" }), "'--csv' is a produce option; use 'kite produce [OPTIONS] TOPIC'");
     try expectErr(ProduceArgs, parseProduce(alloc, &.{ "-q", "-v", "demo" }), "--quiet cannot be combined with --verbose");
+}
+
+test "consume offset forms" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqual(.earliest, parseConsume(a, &.{ "-o", "start", "t" }).ok.start);
+    try std.testing.expectEqual(.latest, parseConsume(a, &.{ "--offset=end", "t" }).ok.start);
+    try std.testing.expectEqual(.offset, parseConsume(a, &.{ "-o42", "t" }).ok.start);
+    const relative = parseConsume(a, &.{ "-o", "-42", "t" }).ok;
+    try std.testing.expectEqual(.relative, relative.start);
+    try std.testing.expectEqual(@as(i64, -42), relative.offset);
+    const age = parseConsume(a, &.{ "--offset=5m", "t" }).ok;
+    try std.testing.expectEqual(.time, age.start);
+    try std.testing.expectEqual(@as(i64, 300_000), age.offset);
+    try std.testing.expect(parseConsume(a, &.{ "-g", "g", "-o", "start", "t" }) == .ok);
+    try std.testing.expect(parseConsume(a, &.{ "-g", "g", "-o", "-5", "t" }) == .err);
 }
 
 test "help is detected in argument order" {
