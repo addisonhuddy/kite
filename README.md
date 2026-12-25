@@ -207,11 +207,18 @@ reads from five minutes ago until idle. No verb joins a group unless you pass
 `-g`.
 
 With a foreground terminal on stderr (unless `--quiet`), press `p` to
-pause/resume after the current fetch; group heartbeats continue while paused.
+pause/resume after the current fetch; group heartbeats and commits continue.
 Press `f` to cycle value, TSV, and JSON on terminal stdout. It never changes
-piped output. `h` toggles the heatstrip preference but does not render a
-heatstrip yet. Status and key feedback go only to stderr, and piped stdout
-never gets ANSI styling.
+piped output. Press `h` to show or hide the partition heatstrip. Status and
+key feedback go only to stderr, and piped stdout never gets ANSI styling.
+
+Pass `--heatstrip` to `kite produce`, `kite consume`, or a consume shortcut
+such as `kite tail` to show the panel from startup. On produce it shows
+activity and flags skew; on consume it shows lag from the current position
+to the broker high watermark (which can include records not yet visible in
+read-committed mode), flags stalled partitions with lag, and shows group
+rebalance state. The panel is off by default and suppressed by `--quiet`
+or `--verbose`.
 
 Existing scripts can still use `-B`/`--from-beginning`, `--json`, `--csv`,
 and `-t`; prefer `-o start`, `--format json`, `--format csv`, and `--idle`.

@@ -24,6 +24,7 @@ pub const ProduceArgs = struct {
     key_col: ?[]const u8 = null,
     txn: ?[]const u8 = null,
     require_existing: bool = false,
+    heatstrip: bool = false,
     headers: []const protocol.Header,
 
     pub fn isCsv(a: ProduceArgs) bool {
@@ -42,6 +43,7 @@ pub const ConsumeArgs = struct {
     max_records: ?u64 = null,
     idle_ms: ?u64 = null,
     follow: bool = false,
+    heatstrip: bool = false,
 };
 
 pub fn Result(comptime T: type) type {
@@ -456,6 +458,7 @@ pub const produce_help =
     "  --format FMT          Input shape: value, tsv, json, csv (default: auto).\n" ++
     "  --key COL             Use CSV column COL as the record key (--format csv).\n" ++
     "  -H HEADER             Add a 'name: value' header (repeatable).\n" ++
+    "  --heatstrip           Show live per-partition activity on stderr (TTY).\n" ++
     "  -q, --quiet           Suppress the summary and progress lines on stderr.\n" ++
     "  -h, --help            Show this help and exit.\n\n" ++
     "Advanced/Protocol:\n" ++
@@ -524,6 +527,7 @@ const consume_options_help =
     "  -f, --follow          Follow new records without an idle timeout.\n" ++
     "                        Still stops at --max if set.\n" ++
     "  --format FMT          Output shape: value, tsv, json (default: auto).\n" ++
+    "  --heatstrip           Start with live partition activity and lag (TTY).\n" ++
     "  -q, --quiet           Suppress the summary and progress lines on stderr.\n" ++
     "  -v, --verbose         Write fetch diagnostics to stderr.\n" ++
     "  -h, --help            Show this help and exit.\n" ++
@@ -560,7 +564,7 @@ const consume_options_help =
     "\nTerminal keys (foreground terminal on stderr, unless quiet):\n" ++
     "  p  Pause/resume after the current fetch.\n" ++
     "  f  Cycle value, tsv and json on terminal stdout only.\n" ++
-    "  h  Toggle heatstrip preference (no-op until heatstrip lands).\n\n";
+    "  h  Show or hide the partition heatstrip (disabled with --verbose).\n\n";
 
 pub const topic_usage =
     "Usage: kite topic [list|create|delete|update] [OPTIONS] [@CLUSTER] [TOPIC...]\n" ++
@@ -782,8 +786,8 @@ pub fn parseHeaderArg(s: []const u8) !protocol.Header {
 const produce_only = [_][]const u8{ "-H", "--csv", "--key", "--txn", "--require-existing" };
 const consume_only = [_][]const u8{ "-g", "--group", "-B", "--from-beginning", "-o", "--offset", "--partition", "-n", "--max", "-t", "--idle", "-f", "--follow", "--read-uncommitted" };
 
-const produce_options = [_][]const u8{ "--bootstrap", "--config", "--format", "--json", "--csv", "--key", "--txn", "--require-existing", "--quiet", "--verbose", "--help" };
-const consume_options = [_][]const u8{ "--bootstrap", "--config", "--group", "--from-beginning", "--offset", "--partition", "--max", "--idle", "--follow", "--read-uncommitted", "--format", "--json", "--quiet", "--verbose", "--help" };
+const produce_options = [_][]const u8{ "--bootstrap", "--config", "--format", "--json", "--csv", "--key", "--txn", "--require-existing", "--heatstrip", "--quiet", "--verbose", "--help" };
+const consume_options = [_][]const u8{ "--bootstrap", "--config", "--group", "--from-beginning", "--offset", "--partition", "--max", "--idle", "--follow", "--read-uncommitted", "--format", "--json", "--heatstrip", "--quiet", "--verbose", "--help" };
 const cluster_options = [_][]const u8{ "--config", "--json", "--format", "--quiet", "--verbose", "--help" };
 const update_options = [_][]const u8{"--help"};
 const topic_options = [_][]const u8{ "--bootstrap", "--config", "--format", "--json", "--all", "--partitions", "--replication-factor", "--set", "--unset", "--yes", "--if-exists", "--if-not-exists", "--quiet", "--verbose", "--help" };
@@ -1003,6 +1007,7 @@ pub fn parseProduce(alloc: std.mem.Allocator, args: []const []const u8) Result(P
     var key_col: ?[]const u8 = null;
     var txn: ?[]const u8 = null;
     var require_existing = false;
+    var heatstrip = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -1039,6 +1044,8 @@ pub fn parseProduce(alloc: std.mem.Allocator, args: []const []const u8) Result(P
             txn = arg["--txn=".len..];
         } else if (std.mem.eql(u8, arg, "--require-existing")) {
             require_existing = true;
+        } else if (std.mem.eql(u8, arg, "--heatstrip")) {
+            heatstrip = true;
         } else if (arg.len > 0 and arg[0] == '-') {
             return .{ .err = unknownOption(alloc, .produce, arg) };
         } else if (topic == null) {
@@ -1059,6 +1066,7 @@ pub fn parseProduce(alloc: std.mem.Allocator, args: []const []const u8) Result(P
         .key_col = key_col,
         .txn = txn,
         .require_existing = require_existing,
+        .heatstrip = heatstrip,
         .headers = headers.items,
     } };
 }
@@ -1166,6 +1174,8 @@ pub fn parseConsumeCommand(alloc: std.mem.Allocator, command: Command, args: []c
             }
         } else if (std.mem.eql(u8, arg, "-f") or std.mem.eql(u8, arg, "--follow")) {
             parsed.follow = true;
+        } else if (std.mem.eql(u8, arg, "--heatstrip")) {
+            parsed.heatstrip = true;
         } else if (std.mem.eql(u8, arg, "--read-uncommitted")) {
             parsed.isolation = .read_uncommitted;
         } else if (arg.len > 0 and arg[0] == '-') {
@@ -1839,6 +1849,17 @@ test "@NAME parses into common.target" {
         .ok => |args| try std.testing.expectEqualStrings("prod", args.common.target.?),
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "heatstrip is opt-in on produce and consume" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(parseProduce(alloc, &.{ "--heatstrip", "events" }).ok.heatstrip);
+    try std.testing.expect(parseConsume(alloc, &.{ "events", "--heatstrip" }).ok.heatstrip);
+    try std.testing.expect(!parseProduce(alloc, &.{"events"}).ok.heatstrip);
+    try std.testing.expect(!parseConsume(alloc, &.{"events"}).ok.heatstrip);
+    const missing_topic = parseConsume(alloc, &.{"--heatstrip"});
+    defer if (missing_topic == .err) alloc.free(missing_topic.err);
+    try expectErr(ConsumeArgs, missing_topic, "missing TOPIC");
 }
 
 test "consume parser accepts long spellings, durations, -B and --follow" {

@@ -592,24 +592,37 @@ def wait_for(fd, token):
 for piped in [False, True]:
     master, slave = pty.openpty()
     out_master, out_slave = pty.openpty()
+    termios.tcsetwinsize(slave, (24, 80))
     before = termios.tcgetattr(slave)
     proc = subprocess.Popen(
-        [kite[0], "tail", "--format", "json" if piped else "value", "-n", "1", topic],
+        [kite[0], "tail", "--format", "json" if piped else "value", "-n", "1",
+         *(["--heatstrip"] if piped else []), topic],
         stdin=slave, stdout=subprocess.PIPE if piped else out_slave, stderr=slave,
         env=dict(env, KITE_COLOR="always" if piped else "never"),
     )
     try:
+        if piped:
+            initial = wait_for(master, b"lag ")
+            assert re.search(rb"(?m)^p0 +.*lag ", initial), initial
+            os.write(master, b"h")
         wait_for(master, b"waiting for 1 record")
         os.write(master, b"p")
         wait_for(master, b"kite: paused")
-        os.write(master, b"fhh")
-        feedback = wait_for(master, b"heatstrip off")
+        os.write(master, b"fh")
+        feedback = wait_for(master, b"lag ")
         assert b"heatstrip on" in feedback, feedback
+        assert b"[paused]" in feedback, feedback
+        assert re.search(rb"(?m)^p0 +.*lag ", feedback), feedback
         assert (b"format tsv" in feedback) == (not piped), feedback
         value = b"pipe-record" if piped else b"tty-record"
         command("produce", "-q", topic, input=value + b"\n")
         output_fd = proc.stdout.fileno() if piped else out_master
         assert not select.select([output_fd], [], [], 0.6)[0], "received output while paused"
+        os.write(master, b"h")
+        hidden = wait_for(master, b"paused (p to resume)")
+        erase = b"\x1b[2A\x1b[2K\x1b[1B\x1b[2K\x1b[1A"
+        assert erase in hidden and b"heatstrip off" in hidden, hidden
+        assert b"lag " not in hidden.split(b"heatstrip off", 1)[1], hidden
         os.write(master, b"p")
         wait_for(master, b"kite: resumed")
         output = wait_for(output_fd, b"\n")
@@ -625,7 +638,7 @@ for piped in [False, True]:
             proc.wait()
         for fd in [master, slave, out_master, out_slave]:
             os.close(fd)
-print("PASS consume PTY pause, format, heatstrip hook, clean pipe and terminal restore")
+print("PASS consume PTY pause, format, heatstrip render and erase, clean pipe and terminal restore")
 PY
 
 FOLLOW_TOPIC="kite-follow-$(date +%s)-$RANDOM"

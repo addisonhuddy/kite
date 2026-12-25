@@ -156,7 +156,7 @@ _kite() {
         consume | c | tail | peek | replay)
             opts="-b --bootstrap --config --format \
                 -g --group -o --offset --partition -n --max --idle \
-                -f --follow --read-uncommitted -q --quiet -v --verbose -h --help"
+                -f --follow --read-uncommitted --heatstrip -q --quiet -v --verbose -h --help"
             ;;
         cluster)
             opts="--config -q --quiet -v --verbose -h --help"
@@ -173,7 +173,7 @@ _kite() {
             ;;
         produce | p)
             opts="-b --bootstrap --config --format -H --key --txn \
-                --require-existing -q --quiet -v --verbose -h --help"
+                --require-existing --heatstrip -q --quiet -v --verbose -h --help"
             ;;
         update)
             opts="-h --help"

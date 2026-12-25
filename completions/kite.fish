@@ -101,6 +101,7 @@ complete -c kite -n '__kite_context "produce p"' -s H -d 'Add a name: value head
 complete -c kite -n '__kite_context "produce p"' -l key -d 'Use CSV column as record key' -x
 complete -c kite -n '__kite_context "produce p"' -l txn -d 'Produce stdin atomically under transactional ID' -x
 complete -c kite -n '__kite_context "produce p"' -l require-existing -d 'Fail if the topic does not exist'
+complete -c kite -n '__kite_context "produce p"' -l heatstrip -d 'Show live per-partition activity'
 
 # consume only.
 complete -c kite -n '__kite_context "consume c tail peek replay"' -s g -l group -d 'Join consumer group' -x
@@ -109,6 +110,7 @@ complete -c kite -n '__kite_context "consume c tail peek replay"' -l partition -
 complete -c kite -n '__kite_context "consume c tail peek replay"' -s n -l max -d 'Stop after MAX records' -x
 complete -c kite -n '__kite_context "consume c tail peek replay"' -l idle -d 'Stop after idle duration' -x
 complete -c kite -n '__kite_context "consume c tail peek replay"' -s f -l follow -d 'Never stop on idle'
+complete -c kite -n '__kite_context "consume c tail peek replay"' -l heatstrip -d 'Show live per-partition activity and lag'
 complete -c kite -n '__kite_context "consume c tail peek replay"' -l read-uncommitted -d 'Include open and aborted transactions'
 
 # cluster.
