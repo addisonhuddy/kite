@@ -30,6 +30,7 @@ pub const Options = struct {
     idle_fence: bool = false,
     /// Record output shape; `auto` sniffs keys/headers like the producer.
     format: format_mod.Format = .auto,
+    controls: ?*LiveControls = null,
     stats: ?*stats.Stats = null,
     diagnostics: ?*Diagnostics = null,
     /// Set asynchronously (e.g. by a SIGINT handler) to stop after the
@@ -40,6 +41,45 @@ pub const Options = struct {
     sink_closed: ?*const fn () bool = null,
     /// Colorize record output (keys, headers, JSON syntax) for a terminal.
     color: bool = false,
+};
+
+pub const LiveControls = struct {
+    input: *const term.LiveInput,
+    format: format_mod.Format,
+    stdout_tty: bool,
+    paused: bool = false,
+
+    fn poll(controls: *LiveControls, display: ?*stats.Stats) bool {
+        var buf: [32]u8 = undefined;
+        for (controls.input.read(&buf)) |key| {
+            switch (key) {
+                'h' => if (display) |s| {
+                    s.heatstrip = !s.heatstrip;
+                    s.clearLine();
+                    std.debug.print("kite: heatstrip {s} (renderer not available yet)\n", .{if (s.heatstrip) "on" else "off"});
+                },
+                'f' => if (controls.stdout_tty) {
+                    controls.format = switch (controls.format) {
+                        .value => .tsv,
+                        .tsv => .json,
+                        .json, .auto, .csv => .value,
+                    };
+                    if (display) |s| s.clearLine();
+                    std.debug.print("kite: format {s}\n", .{@tagName(controls.format)});
+                },
+                'p' => {
+                    controls.paused = !controls.paused;
+                    if (display) |s| {
+                        s.paused = controls.paused;
+                        s.clearLine();
+                    }
+                    std.debug.print("kite: {s}\n", .{if (controls.paused) "paused" else "resumed"});
+                },
+                else => {},
+            }
+        }
+        return controls.paused;
+    }
 };
 
 pub const Diagnostics = struct {
@@ -216,6 +256,12 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         if (opts.stop) |flag| if (flag.load(.acquire)) break;
         if (opts.max_records) |max| if (count >= max) break;
         if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;
+        if (opts.controls) |controls| if (controls.poll(opts.stats)) {
+            last_record = .now(c.io, .awake);
+            if (opts.stats) |s| s.maybeRender();
+            c.sleep(50);
+            continue;
+        };
         if (opts.idle_ms) |idle| {
             if (retry.started == null and last_record.durationTo(.now(c.io, .awake)).toMilliseconds() >= idle) break;
         }
@@ -231,7 +277,7 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             last_metadata_refresh = .now(c.io, .awake);
         }
         if (opts.follow and !std.mem.eql(u8, &original_id, &c.topic_id)) {
-            c.setErr("topic '{s}' was recreated, restart with -B to read the new topic from the beginning", .{opts.topic});
+            c.setErr("topic '{s}' was recreated, restart with -o start to read the new topic from the beginning", .{opts.topic});
             return error.FetchFailed;
         }
         var progress = false;
@@ -1801,6 +1847,8 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         if (opts.stop) |flag| if (flag.load(.acquire)) break;
         if (opts.max_records) |max| if (count >= max) break;
         if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;
+        const paused = if (opts.controls) |controls| controls.poll(opts.stats) else false;
+        if (paused) session.last_record = .now(c.io, .awake);
         session.checkRecovery() catch {
             if (session.recoveryDeadline()) |deadline| {
                 if (std.Io.Timestamp.now(c.io, .awake).nanoseconds >= deadline.nanoseconds) {
@@ -1861,6 +1909,11 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             };
             commit_retry = .{};
             session.stale_retries = 0;
+            continue;
+        }
+        if (paused) {
+            session.render();
+            c.sleep(50);
             continue;
         }
         if (session.owned.items.len == 0) {
@@ -2764,7 +2817,7 @@ fn decodeFetch(
                     .min_offset = part.cursor.offset,
                     .range = &range,
                     .stats = opts.stats,
-                    .format = opts.format,
+                    .format = if (opts.controls) |controls| controls.format else opts.format,
                     .topic = opts.topic,
                     .pidx = pidx,
                     .color = opts.color,

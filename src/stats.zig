@@ -59,6 +59,8 @@ pub const Stats = struct {
     bytes: u64 = 0,
     offsets: std.ArrayListUnmanaged(PartOffset) = .empty,
     live: bool,
+    heatstrip: bool = false,
+    paused: bool = false,
     /// Aligned end-of-run block instead of the one-line summary (TTY only).
     pretty: bool = false,
     clear_before_output: bool = false,
@@ -89,7 +91,7 @@ pub const Stats = struct {
         fn hint(waiting: Waiting, limited: bool) Hint {
             return switch (waiting) {
                 .unspecified => .{ .full = "" },
-                .latest => .{ .full = if (limited) "  -B history" else "" },
+                .latest => .{ .full = if (limited) "  -o start" else "" },
                 .earliest => .{ .full = " from beginning" },
                 .offset => .{ .full = " from offset" },
                 .group_assignment => .{ .full = " (awaiting a group assignment)", .compact = " (awaiting assignment)" },
@@ -198,6 +200,7 @@ pub const Stats = struct {
     }
 
     fn progressLine(s: *Stats, line: []u8, now: std.Io.Timestamp, cols: usize) error{NoSpaceLeft}![]const u8 {
+        if (s.paused) return "\r\x1b[Kpaused (p to resume)";
         const rate = s.rates(now);
         var b1: [32]u8 = undefined;
         var b2: [32]u8 = undefined;
@@ -307,7 +310,7 @@ pub const Stats = struct {
             tail: []const u8 = "",
             enabled: bool = true,
         };
-        const controls = if (waiting == .latest) "  -B history  Ctrl-C" else "  Ctrl-C";
+        const controls = if (waiting == .latest) "  -o start  Ctrl-C" else "  Ctrl-C";
         const variants = [_]Variant{
             .{ .label = short_label, .detail = hint.full, .frame = spinner(elapsed), .tail = controls },
             .{ .label = short_label, .detail = hint.full, .tail = controls },
@@ -512,7 +515,7 @@ test "waiting status fits terminal widths without counting color escapes" {
     var buf: [256]u8 = undefined;
     const widths = [_]usize{ 60, 80, 120 };
     for (widths) |width| {
-        const expected = "orders  waiting for new records  6.0s  -B history  Ctrl-C";
+        const expected = "orders  waiting for new records  6.0s  -o start  Ctrl-C";
         const plain = try Stats.waitingLine(&buf, width, false, "orders", .latest, 6_000_000_000, 6.0);
         try std.testing.expectEqualStrings("\r\x1b[K", plain[0..4]);
         try std.testing.expectEqualStrings(expected, plain[4..]);
@@ -608,7 +611,7 @@ test "consume progress shows record cap and exit condition" {
     st.consume_limits = .{ .max_records = 1, .idle_ms = null, .follow = false, .default_idle = false };
     var buf: [384]u8 = undefined;
     var text = try st.progressLine(&buf, st.started, 100);
-    try std.testing.expect(std.mem.indexOf(u8, text, "waiting for 1 record  -B history  no idle timeout") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "waiting for 1 record  -o start  no idle timeout") != null);
 
     st.add(2, 10);
     st.consume_limits = .{ .max_records = 5, .idle_ms = 3000, .follow = false, .default_idle = false };

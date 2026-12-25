@@ -199,6 +199,51 @@ pub fn detect(io: std.Io, file: std.Io.File, env: *const std.process.Environ.Map
     return file.isTty(io) catch false;
 }
 
+pub const LiveInput = struct {
+    fd: std.posix.fd_t,
+    saved: std.posix.termios,
+    active: bool = false,
+
+    pub fn init(fd: std.posix.fd_t) ?LiveInput {
+        var input: LiveInput = .{ .fd = fd, .saved = std.posix.tcgetattr(fd) catch return null };
+        input.activate();
+        return if (input.active) input else null;
+    }
+
+    fn foreground(fd: std.posix.fd_t) bool {
+        if (comptime @hasDecl(std.posix.system, "getpgid")) {
+            const group = std.posix.tcgetpgrp(fd) catch return true;
+            return std.posix.system.getpgid(0) == group;
+        }
+        return true;
+    }
+
+    pub fn activate(input: *LiveInput) void {
+        if (input.active or !foreground(input.fd)) return;
+        var raw = input.saved;
+        raw.lflag.ICANON = false;
+        raw.lflag.ECHO = false;
+        raw.cc[@backingInt(std.posix.V.MIN)] = 0;
+        raw.cc[@backingInt(std.posix.V.TIME)] = 0;
+        std.posix.tcsetattr(input.fd, .NOW, raw) catch return;
+        input.active = true;
+    }
+
+    pub fn restore(input: *LiveInput) void {
+        if (!input.active) return;
+        std.posix.tcsetattr(input.fd, .NOW, input.saved) catch return;
+        input.active = false;
+    }
+
+    pub fn read(input: *const LiveInput, buf: []u8) []const u8 {
+        if (!input.active or !foreground(input.fd)) return "";
+        var fds = [_]std.posix.pollfd{.{ .fd = input.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((std.posix.poll(&fds, 0) catch 0) == 0 or fds[0].revents & std.posix.POLL.IN == 0) return "";
+        const n = std.posix.read(input.fd, buf) catch return "";
+        return buf[0..n];
+    }
+};
+
 pub fn columns(file: std.Io.File) ?u16 {
     const posix = std.posix;
     if (!@hasDecl(posix.system, "ioctl") or @TypeOf(posix.system.ioctl) == void) return null;

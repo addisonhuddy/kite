@@ -46,7 +46,7 @@ pub const ConsumeArgs = struct {
 
 pub fn Result(comptime T: type) type {
     return union(enum) {
-        help,
+        help: if (T == TopicArgs or T == GroupArgs) []const u8 else void,
         ok: T,
         err: []const u8,
     };
@@ -57,6 +57,9 @@ pub const version = "0.5.4";
 pub const Command = enum {
     produce,
     consume,
+    tail,
+    peek,
+    replay,
     cluster,
     topic,
     group,
@@ -66,6 +69,9 @@ pub const Command = enum {
         return switch (command) {
             .produce => produce_help,
             .consume => consume_help,
+            .tail => "Usage: kite tail [OPTIONS] [@CLUSTER] TOPIC\nFollow new records (defaults: -o end --follow).\n\n" ++ consume_options_help,
+            .peek => "Usage: kite peek [OPTIONS] [@CLUSTER] TOPIC\nPreview recent records (defaults: -o -10 -n 10 --idle 1s).\n\n" ++ consume_options_help,
+            .replay => "Usage: kite replay [OPTIONS] [@CLUSTER] TOPIC\nRead history (defaults: -o start --idle 5s).\n\n" ++ consume_options_help,
             .cluster => cluster_help,
             .topic => topic_help,
             .group => group_help,
@@ -89,23 +95,20 @@ pub const GroupArgs = struct {
     common: Common = .{},
 };
 
-pub const group_usage = "Usage: kite group [list|describe GROUP] [--json] [OPTIONS] [@CLUSTER]\n" ++
+pub const group_usage = "Usage: kite group [list|describe GROUP] [OPTIONS] [@CLUSTER]\n" ++
     "Try 'kite group --help' for examples.\n";
 
 pub const group_help =
     "kite group - List consumer groups and describe partition lag\n\n" ++
     group_usage ++ "\n" ++
+    "Core:\n" ++
     "  kite group list [--all]       List consumer groups on every broker.\n" ++
     "  kite group describe GROUP     Show committed offsets, end offsets, lag, and members.\n\n" ++
-    "  --json                        One JSON object per group or partition.\n" ++
+    "  --format json                 One JSON object per group or partition.\n" ++
     "  --format tsv                  Headerless TSV, including on terminals.\n" ++
     "  -a, --all                     Include classic groups (list only).\n" ++
-    "  -b, --bootstrap HOST:PORT     Bootstrap broker(s).\n" ++
-    "  --config PATH                 Kafka properties file.\n" ++
-    "  -q, --quiet                   Suppress summary.\n" ++
-    "  -v, --verbose                 Verbose diagnostics.\n" ++
-    "  -h, --help                    Show this help.\n\n" ++
-    "Examples:\n  kite group list @prod --json\n  kite group describe orders\n\n" ++
+    "\nExamples:\n  kite group list @prod --format json\n  kite group describe orders\n\n" ++
+    admin_protocol_help ++
     "Describe shows offsets only for classic groups (member/client IDs are empty).\n" ++
     "A missing commit is shown as '-' (JSON null), including lag.\n";
 
@@ -115,7 +118,8 @@ pub fn parseGroup(alloc: std.mem.Allocator, args: []const []const u8) Result(Gro
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return .help;
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h"))
+            return .{ .help = if (action_seen) actionHelp(.group, @tagName(parsed.action)).? else group_help };
         if (parseCommon(alloc, &parsed.common, args, &i)) |step| {
             switch (step) {
                 .ok => continue,
@@ -141,7 +145,7 @@ pub fn parseGroup(alloc: std.mem.Allocator, args: []const []const u8) Result(Gro
     if (parsed.action == .describe and parsed.group == null) return .{ .err = "missing GROUP" };
     if (parsed.action == .describe and parsed.all) return .{ .err = "--all is only valid for group list" };
     if (parsed.common.format != .auto and parsed.common.format != .json and parsed.common.format != .tsv)
-        return .{ .err = "group supports --json or --format tsv" };
+        return .{ .err = "group supports --format json or tsv" };
     if (finishCommon(parsed.common)) |m| return .{ .err = m };
     return .{ .ok = parsed };
 }
@@ -210,6 +214,7 @@ const CommandSplit = struct {
 
 const SplitResult = union(enum) {
     help: ?Command,
+    action_help: []const u8,
     version,
     ok: CommandSplit,
     err: []const u8,
@@ -219,13 +224,16 @@ fn matchCommand(arg: []const u8) ?Command {
     if (std.mem.eql(u8, arg, "group")) return .group;
     if (std.mem.eql(u8, arg, "produce") or std.mem.eql(u8, arg, "p")) return .produce;
     if (std.mem.eql(u8, arg, "consume") or std.mem.eql(u8, arg, "c")) return .consume;
+    if (std.mem.eql(u8, arg, "tail")) return .tail;
+    if (std.mem.eql(u8, arg, "peek")) return .peek;
+    if (std.mem.eql(u8, arg, "replay")) return .replay;
     if (std.mem.eql(u8, arg, "cluster")) return .cluster;
     if (std.mem.eql(u8, arg, "topic")) return .topic;
     if (std.mem.eql(u8, arg, "update")) return .update;
     return null;
 }
 
-const command_names = [_][]const u8{ "produce", "consume", "cluster", "topic", "group", "update" };
+const command_names = [_][]const u8{ "produce", "consume", "tail", "peek", "replay", "cluster", "topic", "group", "update" };
 
 /// Closest command name when exactly one is within distance 2.
 fn suggestCommand(name: []const u8) ?[]const u8 {
@@ -252,11 +260,20 @@ pub fn splitCommand(alloc: std.mem.Allocator, args: []const []const u8) SplitRes
     if (args.len == 0) return .{ .help = null };
     const arg = args[0];
     if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-        return .{ .help = if (args.len > 1) matchCommand(args[1]) else null };
+        const command = if (args.len > 1) matchCommand(args[1]) else null;
+        if (args.len > 2) {
+            if (command) |cmd| {
+                if (actionHelp(cmd, args[2])) |page| return .{ .action_help = page };
+            }
+        }
+        return .{ .help = command };
     }
     if (std.mem.eql(u8, arg, "help")) {
         if (args.len == 1) return .{ .help = null };
         const command = matchCommand(args[1]) orelse return .{ .err = helpTargetError(alloc, args[1]) };
+        if (args.len > 2) {
+            if (actionHelp(command, args[2])) |page| return .{ .action_help = page };
+        }
         return .{ .help = command };
     }
     if (std.mem.eql(u8, arg, "-V") or std.mem.eql(u8, arg, "--version")) {
@@ -324,6 +341,55 @@ const config_help =
     "  @NAME, then KITE_TARGET, saved current cluster, then YAML `default:`.\n" ++
     "  Run 'kite cluster init' to create a kite.yaml.\n";
 
+const admin_protocol_help =
+    "Advanced/Protocol:\n" ++
+    "  -b, --bootstrap HOSTS  Comma-separated host:port brokers.\n" ++
+    "  --config FILE          Read this properties file instead of searching.\n" ++
+    "  -q, --quiet            Suppress notes on stderr.\n" ++
+    "  -v, --verbose          Write diagnostics to stderr.\n" ++
+    "  -h, --help             Show this help and exit.\n\n";
+
+const action_pages = .{
+    .topic = .{
+        .list = "Usage: kite topic list [OPTIONS] [@CLUSTER]\n\nCore:\n" ++
+            "  -a, --all             Include internal topics.\n" ++
+            "  --format json         One JSON object per topic.\n\n" ++ admin_protocol_help,
+        .create = "Usage: kite topic create [OPTIONS] [@CLUSTER] TOPIC\n\nCore:\n" ++
+            "  -p, --partitions N     Number of partitions.\n" ++
+            "  -r, --replication-factor N\n" ++
+            "                        Replication factor.\n" ++
+            "  -s, --set KEY=VALUE   Set a topic config (repeatable).\n" ++
+            "  --if-not-exists       An existing topic is a note, not an error.\n\n" ++ admin_protocol_help,
+        .delete = "Usage: kite topic delete [OPTIONS] [@CLUSTER] TOPIC...\n\nCore:\n" ++
+            "  -y, --yes             Delete without asking for confirmation.\n" ++
+            "  --if-exists           A missing topic is a note, not an error.\n\n" ++ admin_protocol_help,
+        .update = "Usage: kite topic update [OPTIONS] [@CLUSTER] TOPIC\n\nCore (choose at least one):\n" ++
+            "  -p, --partitions N     Grow to N partitions.\n" ++
+            "  -s, --set KEY=VALUE   Set a topic config (repeatable).\n" ++
+            "  --unset KEY           Remove a topic config (repeatable).\n\n" ++ admin_protocol_help,
+    },
+    .group = .{
+        .list = "Usage: kite group list [OPTIONS] [@CLUSTER]\n\nCore:\n" ++
+            "  -a, --all             Include classic groups.\n" ++
+            "  --format json|tsv     One JSON object per group or headerless TSV.\n\n" ++ admin_protocol_help,
+        .describe = "Usage: kite group describe [OPTIONS] [@CLUSTER] GROUP\n\nCore:\n" ++
+            "  Show committed offsets, end offsets, partition lag and members.\n" ++
+            "  --format json|tsv     One JSON object per partition or headerless TSV.\n\n" ++ admin_protocol_help,
+    },
+};
+
+fn actionHelp(command: Command, action: []const u8) ?[]const u8 {
+    inline for (.{ .topic, .group }) |cmd| {
+        if (command == cmd) {
+            const pages = @field(action_pages, @tagName(cmd));
+            inline for (@typeInfo(@TypeOf(pages)).@"struct".field_names) |name| {
+                if (std.mem.eql(u8, action, name)) return @field(pages, name);
+            }
+        }
+    }
+    return null;
+}
+
 pub const overview_help =
     "kite - Ultra-lightweight Kafka CLI: produce, consume, and manage topics\n" ++
     "\n" ++
@@ -332,14 +398,17 @@ pub const overview_help =
     "  topic=$(mktemp -u kite-quickstart-XXXXXXXX) &&\n" ++
     "    kite topic create \"$topic\" &&\n" ++
     "    printf 'hello\\n' | kite produce \"$topic\" &&\n" ++
-    "    kite consume -B -n 1 --idle 3s \"$topic\"\n" ++
+    "    kite consume -o start -n 1 --idle 3s \"$topic\"\n" ++
     "\n" ++
     "Fish: replace the topic= line with:\n" ++
     "  set topic (mktemp -u kite-quickstart-XXXXXXXX) &&\n" ++
     "\n" ++
-    "Usage:\n" ++
+    "Core:\n" ++
     "  kite produce [OPTIONS] [@CLUSTER] TOPIC   Write stdin records to TOPIC.\n" ++
     "  kite consume [OPTIONS] [@CLUSTER] TOPIC   Read TOPIC to stdout.\n" ++
+    "  kite tail [OPTIONS] [@CLUSTER] TOPIC      Follow new records.\n" ++
+    "  kite peek [OPTIONS] [@CLUSTER] TOPIC      Preview recent records.\n" ++
+    "  kite replay [OPTIONS] [@CLUSTER] TOPIC    Read history until idle.\n" ++
     "  kite topic [ACTION] [OPTIONS] [@CLUSTER] [TOPIC...]\n" ++
     "                                            List, create, delete, update topics.\n" ++
     "  kite group [list|describe GROUP] [OPTIONS] [@CLUSTER]\n" ++
@@ -354,7 +423,7 @@ pub const overview_help =
     "cluster from kite.yaml for this run only.\n" ++
     "\n" ++
     "Examples:\n" ++
-    "  kite consume -B -n 1 --idle 3s events\n" ++
+    "  kite consume -o start -n 1 --idle 3s events\n" ++
     "  kite consume @prod events\n" ++
     "  kite topic list\n" ++
     "  kite topic create -p 6 events\n" ++
@@ -365,7 +434,7 @@ pub const overview_help =
     "  $XDG_CONFIG_HOME/kite/current (default ~/.config/kite/current).\n" ++
     "  Precedence: @NAME, KITE_TARGET, current, then kite.yaml `default:`.\n" ++
     "\n" ++
-    config_help;
+    "Advanced/Protocol:\n" ++ config_help;
 
 pub const produce_help =
     "kite produce - Write stdin records to a Kafka topic\n" ++
@@ -383,18 +452,19 @@ pub const produce_help =
     "  Creation happens before stdin is read, even if input is empty or invalid.\n" ++
     "  Use --require-existing to fail instead of prompting or creating.\n" ++
     "\n" ++
-    "Options:\n" ++
+    "Core:\n" ++
+    "  --format FMT          Input shape: value, tsv, json, csv (default: auto).\n" ++
+    "  --key COL             Use CSV column COL as the record key (--format csv).\n" ++
+    "  -H HEADER             Add a 'name: value' header (repeatable).\n" ++
+    "  -q, --quiet           Suppress the summary and progress lines on stderr.\n" ++
+    "  -h, --help            Show this help and exit.\n\n" ++
+    "Advanced/Protocol:\n" ++
     "  -b, --bootstrap HOSTS\n" ++
     "                        Comma-separated host:port brokers.\n" ++
     "  --config FILE         Read this properties file instead of searching.\n" ++
     "  @NAME                 Use cluster NAME from kite.yaml for this\n" ++
     "                        run only (also $KITE_TARGET).\n" ++
-    "  -H HEADER             Add a 'name: value' header (repeatable).\n" ++
     "  --require-existing   Fail if the topic does not exist; never create it.\n" ++
-    "  --csv                 Read RFC 4180 CSV (same as --format csv).\n" ++
-    "  --key COL             Use CSV column COL as the record key; requires --csv.\n" ++
-    "  --format FMT          Record shape: value, tsv, json (default: auto; see\n" ++
-    "                        below). --json is short for --format json.\n" ++
     "  --txn ID              Produce all of stdin atomically under transactional\n" ++
     "                        ID (commits on EOF, aborts on error or interrupt;\n" ++
     "                        if interrupted after commit is sent, exits 130 with\n" ++
@@ -402,9 +472,7 @@ pub const produce_help =
     "                        requires broker partition verification enabled:\n" ++
     "                        transaction.partition.verification.enable=true,\n" ++
     "                        default in Apache Kafka 3.6+).\n" ++
-    "  -q, --quiet           Suppress the summary and progress lines on stderr.\n" ++
     "  -v, --verbose         Write connection and retry diagnostics to stderr.\n" ++
-    "  -h, --help            Show this help and exit.\n" ++
     "\n" ++
     "Input format:\n" ++
     "  auto/tsv              value | key<TAB>value | key<TAB>h: v<TAB>value\n" ++
@@ -416,18 +484,18 @@ pub const produce_help =
     "\n" ++
     "Examples:\n" ++
     "  printf 'hello\\n' | kite produce -H 'source: import' events\n" ++
-    "  printf 'user_id,name\\n1,Ada\\n' | kite produce --csv --key user_id events\n" ++
+    "  printf 'user_id,name\\n1,Ada\\n' | kite produce --format csv --key user_id events\n" ++
     "  printf 'hello\\n' | kite produce @prod events\n" ++
     "  printf 'hello\\n' | kite produce --txn import-1 events\n" ++
     "  printf '%s\\n' '{\"id\":1,\"value\":\"sale\"}' | kite produce --format value events\n" ++
     "  printf '%s\\n' '{\"key\":\"1\",\"value\":\"sale\",\"headers\":{\"src\":\"app\"}}' |\n" ++
-    "    kite produce --json events\n" ++
+    "    kite produce --format json events\n" ++
     "\n" ++
     "  Copy existing records and stop after 5s without a record:\n" ++
-    "  kite consume -B --idle 5s --json src | kite produce --json dst\n" ++
+    "  kite consume -o start --idle 5s --format json src | kite produce --format json dst\n" ++
     "\n" ++
     "  Forward only new records continuously:\n" ++
-    "  kite consume --follow --json src | kite produce --json dst\n" ++
+    "  kite consume --follow --format json src | kite produce --format json dst\n" ++
     "\n" ++
     config_help;
 
@@ -436,32 +504,37 @@ pub const consume_help =
     "\n" ++
     "Usage:\n" ++
     "  kite consume [OPTIONS] [@CLUSTER] TOPIC   ('c' works too)\n" ++
-    "\n" ++
-    "Options:\n" ++
-    "  -b, --bootstrap HOSTS\n" ++
-    "                        Comma-separated host:port brokers.\n" ++
-    "  --config FILE         Read this properties file instead of searching.\n" ++
-    "  @NAME                 Use cluster NAME from kite.yaml for this\n" ++
-    "                        run only (also $KITE_TARGET).\n" ++
-    "  -B, --from-beginning  Start at the earliest available offset.\n" ++
-    "  -g, --group GROUP     Join a consumer group and commit flushed records.\n" ++
-    "                        Cannot be combined with --offset or --partition.\n" ++
-    "  --offset N            Start at offset N in each selected partition.\n" ++
-    "                        Cannot be combined with --from-beginning.\n" ++
-    "  --partition P         Read partition P only (default: all partitions).\n" ++
+    "\n  Default offset: end.\n\n" ++ consume_options_help ++
+    "Examples:\n" ++
+    "  kite consume events\n" ++
+    "  kite consume -o start -n 1 --idle 3s events\n" ++
+    "  kite consume --partition 0 --offset 42 -n 10 --idle 3s events\n" ++
+    "  kite consume -o 5m --format json events | jq -c .value\n" ++
+    "  kite consume @prod events\n" ++
+    "\n" ++ config_help;
+
+const consume_options_help =
+    "Core:\n" ++
+    "  -o, --offset POS      start, end, absolute N, -N from the end,\n" ++
+    "                        or a lookback such as 5m, per partition.\n" ++
     "  -n, --max MAX         Stop after MAX records; can wait indefinitely.\n" ++
     "                        Pair with --idle 3s to bound empty reads.\n" ++
     "  --idle DUR            Stop after DUR without a record (3s, 500ms, 1m;\n" ++
-    "                        a bare number is milliseconds). Also -t.\n" ++
+    "                        a bare number is milliseconds).\n" ++
     "  -f, --follow          Follow new records without an idle timeout.\n" ++
     "                        Still stops at --max if set.\n" ++
-    "  --read-uncommitted    Include open and aborted transactions.\n" ++
-    "  --format FMT          Record shape: value, tsv, json (default: auto; see\n" ++
-    "                        below). --json is short for --format json.\n" ++
+    "  --format FMT          Output shape: value, tsv, json (default: auto).\n" ++
     "  -q, --quiet           Suppress the summary and progress lines on stderr.\n" ++
     "  -v, --verbose         Write fetch diagnostics to stderr.\n" ++
     "  -h, --help            Show this help and exit.\n" ++
-    "\n" ++
+    "\nAdvanced/Protocol:\n" ++
+    "  -b, --bootstrap HOSTS  Comma-separated host:port brokers.\n" ++
+    "  --config FILE         Read this properties file instead of searching.\n" ++
+    "  @NAME                 Use cluster NAME from kite.yaml for this run only.\n" ++
+    "  -g, --group GROUP     Join a group and commit flushed records.\n" ++
+    "                        Only start/end offsets; no --partition.\n" ++
+    "  --partition P         Read partition P only (default: all partitions).\n" ++
+    "  --read-uncommitted    Include open and aborted transactions.\n\n" ++
     "Output format:\n" ++
     "  auto                  Value alone, or key<TAB>h: v<TAB>value when set.\n" ++
     "  value                 Only the record value.\n" ++
@@ -471,10 +544,10 @@ pub const consume_help =
     "                        making output safe for jq.\n" ++
     "\n" ++
     "By default, skip aborted transactions and read only up to the last stable\n" ++
-    "offset, including with --group. Without a start offset, start at latest.\n" ++
+    "offset, including with --group.\n" ++
     "With no limit, wait until Ctrl-C on a terminal. For a pipe or file, stop\n" ++
     "after 5s idle unless --max, --idle, or --follow is given.\n" ++
-    "With --group, resume committed offsets; -B applies only without a commit.\n" ++
+    "With --group, resume committed offsets; -o start/end only applies without one.\n" ++
     "Group idle time starts with the first assignment heartbeat, including an\n" ++
     "empty assignment; a member with zero partitions exits after that window.\n" ++
     "With --group and --idle, if setup uses up the window before any Fetch,\n" ++
@@ -484,15 +557,10 @@ pub const consume_help =
     "them. Failed output is not committed; records may be replayed after a crash.\n" ++
     "Drain stdout within the group session timeout (45s default), or the broker\n" ++
     "may fence this member and replay uncommitted records.\n" ++
-    "\n" ++
-    "Examples:\n" ++
-    "  kite consume events\n" ++
-    "  kite consume -B -n 1 --idle 3s events\n" ++
-    "  kite consume --partition 0 --offset 42 -n 10 --idle 3s events\n" ++
-    "  kite consume -B --json events | jq -c .value\n" ++
-    "  kite consume @prod events\n" ++
-    "\n" ++
-    config_help;
+    "\nTerminal keys (foreground terminal on stderr, unless quiet):\n" ++
+    "  p  Pause/resume after the current fetch.\n" ++
+    "  f  Cycle value, tsv and json on terminal stdout only.\n" ++
+    "  h  Toggle heatstrip preference (no-op until heatstrip lands).\n\n";
 
 pub const topic_usage =
     "Usage: kite topic [list|create|delete|update] [OPTIONS] [@CLUSTER] [TOPIC...]\n" ++
@@ -507,10 +575,7 @@ pub const topic_help =
     "  kite topic delete [OPTIONS] TOPIC...     Delete one or more topics.\n" ++
     "  kite topic update [OPTIONS] TOPIC        Grow partitions or alter configs.\n" ++
     "\n" ++
-    "Options:\n" ++
-    "  -b, --bootstrap HOSTS\n" ++
-    "                        Comma-separated host:port brokers.\n" ++
-    "  --config FILE         Read this properties file instead of searching.\n" ++
+    "Core:\n" ++
     "  @NAME                 Use cluster NAME from kite.yaml for this\n" ++
     "                        run only (also $KITE_TARGET).\n" ++
     "  -a, --all             Include internal topics (list only).\n" ++
@@ -522,12 +587,10 @@ pub const topic_help =
     "  -y, --yes             Delete without the confirmation prompt.\n" ++
     "  --if-exists           A missing topic is a note, not an error (delete).\n" ++
     "  --if-not-exists       An existing topic is a note, not an error (create).\n" ++
-    "  --json                One JSON object per topic, fields name,\n" ++
+    "  --format json         One JSON object per topic, fields name,\n" ++
     "                        partitions, replication_factor, internal.\n" ++
-    "  -q, --quiet           Suppress notes on stderr.\n" ++
-    "  -v, --verbose         Write diagnostics to stderr.\n" ++
-    "  -h, --help            Show this help and exit.\n" ++
     "\n" ++
+    admin_protocol_help ++
     "'list' prints a table of names, partitions and replication factors\n" ++
     "on a terminal, or one name per line otherwise; -a includes internal\n" ++
     "topics.\n" ++
@@ -536,7 +599,7 @@ pub const topic_help =
     "applies --set/--unset (one is required).\n" ++
     "\n" ++
     "Examples:\n" ++
-    "  kite topic list --json | jq -r .name\n" ++
+    "  kite topic list --format json | jq -r .name\n" ++
     "  kite topic create -p 6 -s retention.ms=86400000 events\n" ++
     "  kite topic update --set cleanup.policy=compact events\n" ++
     "  kite topic delete -y events\n" ++
@@ -556,12 +619,13 @@ pub const cluster_help =
     "  kite cluster set NAME         Make NAME the current cluster.\n" ++
     "  kite cluster init [@NAME]     Add a cluster by answering questions.\n" ++
     "\n" ++
-    "Options:\n" ++
+    "Core:\n" ++
+    "  --format json         JSON output (list only).\n" ++
+    "  -h, --help            Show this help and exit.\n\n" ++
+    "Advanced/Protocol:\n" ++
     "  --config FILE         Read this config file instead of searching.\n" ++
-    "  --json                JSON output (list only).\n" ++
     "  -q, --quiet           Suppress notes on stderr.\n" ++
     "  -v, --verbose         Write diagnostics to stderr.\n" ++
-    "  -h, --help            Show this help and exit.\n" ++
     "\n" ++
     "With no subcommand on a terminal, kite draws a picker (arrows or j/k,\n" ++
     "Enter to choose, q to quit); when stdin or stderr is not a terminal it\n" ++
@@ -588,7 +652,7 @@ pub const cluster_help =
     "Examples:\n" ++
     "  kite cluster\n" ++
     "  kite cluster list\n" ++
-    "  kite cluster list --json | jq -r '.clusters[]'\n" ++
+    "  kite cluster list --format json | jq -r '.clusters[]'\n" ++
     "  kite cluster set prod\n" ++
     "  kite cluster init\n" ++
     "\n" ++
@@ -605,9 +669,10 @@ pub const update_help =
     "  kite update              Replace this binary with the latest release.\n" ++
     "  kite update VERSION      Install a specific release (e.g. v0.2.0).\n" ++
     "\n" ++
-    "Options:\n" ++
+    "Core:\n" ++
     "  -h, --help            Show this help and exit.\n" ++
     "\n" ++
+    "Advanced/Protocol:\n" ++
     "kite asks github.com/addisonhuddy/kite for its latest release and, when\n" ++
     "that differs from this binary (" ++ version ++ "), runs the project's install.sh\n" ++
     "with --bin-dir set to the directory this binary lives in, so the new\n" ++
@@ -747,7 +812,7 @@ fn suggestOption(command: Command, name: []const u8) ?[]const u8 {
     if (name.len < 3 or !std.mem.startsWith(u8, name, "--") or name.len > 64) return null;
     const candidates: []const []const u8 = switch (command) {
         .produce => &produce_options,
-        .consume => &consume_options,
+        .consume, .tail, .peek, .replay => &consume_options,
         .cluster => &cluster_options,
         .topic => &topic_options,
         .group => &.{ "--bootstrap", "--config", "--json", "--all", "--quiet", "--verbose", "--help" },
@@ -791,7 +856,7 @@ fn unknownOption(alloc: std.mem.Allocator, command: Command, arg: []const u8) []
     switch (command) {
         .produce => if (isOneOf(name, &consume_only))
             return errMsg(alloc, "'{s}' is a consume option; use 'kite consume [OPTIONS] TOPIC'", .{name}),
-        .consume => if (isOneOf(name, &produce_only))
+        .consume, .tail, .peek, .replay => if (isOneOf(name, &produce_only))
             return errMsg(alloc, "'{s}' is a produce option; use 'kite produce [OPTIONS] TOPIC'", .{name}),
         .cluster, .topic, .group, .update => {},
     }
@@ -921,7 +986,7 @@ pub fn parseCluster(alloc: std.mem.Allocator, args: []const []const u8) Result(C
         .list => if (parsed.common.format != .auto and parsed.common.format != .json)
             return errorResult(ClusterArgs, alloc, "--format: only json is valid with kite cluster list", .{}),
         else => if (parsed.common.format != .auto)
-            return errorResult(ClusterArgs, alloc, "--json is only valid with kite cluster list", .{}),
+            return errorResult(ClusterArgs, alloc, "{s} is only valid with kite cluster list", .{parsed.common.format_spelling.?}),
     }
     if (parsed.action == .set and parsed.name == null)
         return errorResult(ClusterArgs, alloc, "missing NAME", .{});
@@ -985,7 +1050,7 @@ pub fn parseProduce(alloc: std.mem.Allocator, args: []const []const u8) Result(P
 
     const topic_name = topic orelse return errorResult(ProduceArgs, alloc, "missing TOPIC", .{});
     if (topic_name.len == 0) return errorResult(ProduceArgs, alloc, "TOPIC must not be empty", .{});
-    if (key_col != null and common.format != .csv) return errorResult(ProduceArgs, alloc, "--key requires --csv", .{});
+    if (key_col != null and common.format != .csv) return errorResult(ProduceArgs, alloc, "--key requires --format csv", .{});
     if (txn) |t| if (t.len == 0) return errorResult(ProduceArgs, alloc, "--txn must not be empty", .{});
     if (finishCommon(common)) |m| return .{ .err = m };
     return .{ .ok = .{
@@ -999,6 +1064,10 @@ pub fn parseProduce(alloc: std.mem.Allocator, args: []const []const u8) Result(P
 }
 
 pub fn parseConsume(alloc: std.mem.Allocator, args: []const []const u8) Result(ConsumeArgs) {
+    return parseConsumeCommand(alloc, .consume, args);
+}
+
+pub fn parseConsumeCommand(alloc: std.mem.Allocator, command: Command, args: []const []const u8) Result(ConsumeArgs) {
     var topic: ?[]const u8 = null;
     var parsed: ConsumeArgs = .{ .topic = "" };
     var from_beginning = false;
@@ -1100,7 +1169,7 @@ pub fn parseConsume(alloc: std.mem.Allocator, args: []const []const u8) Result(C
         } else if (std.mem.eql(u8, arg, "--read-uncommitted")) {
             parsed.isolation = .read_uncommitted;
         } else if (arg.len > 0 and arg[0] == '-') {
-            return .{ .err = unknownOption(alloc, .consume, arg) };
+            return .{ .err = unknownOption(alloc, command, arg) };
         } else if (topic == null) {
             topic = arg;
         } else {
@@ -1110,6 +1179,25 @@ pub fn parseConsume(alloc: std.mem.Allocator, args: []const []const u8) Result(C
 
     const topic_name = topic orelse return errorResult(ConsumeArgs, alloc, "missing TOPIC", .{});
     if (topic_name.len == 0) return errorResult(ConsumeArgs, alloc, "TOPIC must not be empty", .{});
+    switch (command) {
+        .consume => {},
+        .tail => if (parsed.idle_ms == null) {
+            parsed.follow = true;
+        },
+        .peek => {
+            if (!offset_seen and !from_beginning) {
+                parsed.start = .relative;
+                parsed.offset = -10;
+            }
+            if (parsed.max_records == null) parsed.max_records = 10;
+            if (!parsed.follow and parsed.idle_ms == null) parsed.idle_ms = 1_000;
+        },
+        .replay => {
+            if (!offset_seen) parsed.start = .earliest;
+            if (!parsed.follow and parsed.idle_ms == null) parsed.idle_ms = 5_000;
+        },
+        else => unreachable,
+    }
     if (parsed.group != null and parsed.start != .earliest and parsed.start != .latest)
         return .{ .err = "--group cannot be combined with --offset other than start or end" };
     if (parsed.group != null and parsed.partition != null) return .{ .err = "--group cannot be combined with --partition" };
@@ -1148,7 +1236,8 @@ pub fn parseTopic(alloc: std.mem.Allocator, args: []const []const u8) Result(Top
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) return .help;
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help"))
+            return .{ .help = if (action_seen) actionHelp(.topic, @tagName(parsed.action)).? else topic_help };
         if (parseCommon(alloc, &parsed.common, args, &i)) |step| {
             switch (step) {
                 .err => |m| return .{ .err = m },
@@ -1263,7 +1352,7 @@ pub fn parseTopic(alloc: std.mem.Allocator, args: []const []const u8) Result(Top
         .list => if (parsed.common.format != .auto and parsed.common.format != .json)
             return .{ .err = "--format: only json is valid with kite topic list" },
         else => if (parsed.common.format != .auto)
-            return .{ .err = "--json is only valid with kite topic list" },
+            return errorResult(TopicArgs, alloc, "{s} is only valid with kite topic list", .{parsed.common.format_spelling.?}),
     }
     if (finishCommon(parsed.common)) |m| return .{ .err = m };
     return .{ .ok = parsed };
@@ -1790,7 +1879,7 @@ test "parser reports exact argument errors" {
     try expectErr(ProduceArgs, parseProduce(alloc, &.{"-H"}), "-H requires a value");
     try expectErr(ProduceArgs, parseProduce(alloc, &.{ "-H", "nocolon", "demo" }), "malformed header 'nocolon' (want 'name: value')");
     try expectErr(ProduceArgs, parseProduce(alloc, &.{"--key"}), "--key requires a value");
-    try expectErr(ProduceArgs, parseProduce(alloc, &.{ "--key", "id", "demo" }), "--key requires --csv");
+    try expectErr(ProduceArgs, parseProduce(alloc, &.{ "--key", "id", "demo" }), "--key requires --format csv");
     try expectErr(ProduceArgs, parseProduce(alloc, &.{"--txn"}), "--txn requires a value");
     try expectErr(ProduceArgs, parseProduce(alloc, &.{ "--txn=", "demo" }), "--txn must not be empty");
     try expectErr(ProduceArgs, parseProduce(alloc, &.{ "--txn", "", "demo" }), "--txn must not be empty");
@@ -1836,6 +1925,21 @@ test "consume offset forms" {
     try std.testing.expectEqual(@as(i64, 300_000), age.offset);
     try std.testing.expect(parseConsume(a, &.{ "-g", "g", "-o", "start", "t" }) == .ok);
     try std.testing.expect(parseConsume(a, &.{ "-g", "g", "-o", "-5", "t" }) == .err);
+}
+
+test "convenience verbs share consume options and allow overrides" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tail = parseConsumeCommand(a, .tail, &.{"t"}).ok;
+    try std.testing.expect(tail.follow and tail.start == .latest);
+    try std.testing.expect(!parseConsumeCommand(a, .tail, &.{ "--idle", "1s", "t" }).ok.follow);
+    const peek = parseConsumeCommand(a, .peek, &.{"t"}).ok;
+    try std.testing.expect(peek.start == .relative and peek.offset == -10 and peek.max_records.? == 10 and peek.idle_ms.? == 1000);
+    const replay = parseConsumeCommand(a, .replay, &.{"t"}).ok;
+    try std.testing.expect(replay.start == .earliest and replay.idle_ms.? == 5000);
+    const custom = parseConsumeCommand(a, .replay, &.{ "-o", "5m", "--follow", "t" }).ok;
+    try std.testing.expect(custom.start == .time and custom.follow and custom.idle_ms == null);
 }
 
 test "help is detected in argument order" {
