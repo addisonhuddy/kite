@@ -14,7 +14,7 @@ _kite_cluster_names() {
 _kite() {
     local cur prev cmd w sub i formats rest file value_prefix="" config_path=kite.yaml
     local -a words=()
-    local commands="produce p consume c cluster topic group update"
+    local commands="produce p consume c tail peek replay cluster topic group update"
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD - 1]}"
@@ -48,7 +48,7 @@ _kite() {
         w=${words[i]}
         case "$w" in
             -h | --help) continue ;;
-            produce | p | consume | c | cluster | topic | group | update) cmd=$w ;;
+            produce | p | consume | c | tail | peek | replay | cluster | topic | group | update) cmd=$w ;;
         esac
         break
     done
@@ -57,7 +57,7 @@ _kite() {
         case "$w" in
             --config) ((i++)); config_path=${words[i]-} ;;
             --config=*) config_path=${w#*=} ;;
-            --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset | -g | --group | -H | --key | --txn | --offset | --partition | -n | --max | -t | --idle) ((i++)) ;;
+            --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset | -g | --group | -H | --key | --txn | -o | --offset | --partition | -n | --max | -t | --idle) ((i++)) ;;
             -* | @*) ;;
             *) if [[ -z $sub ]]; then sub=$w; fi ;;
         esac
@@ -78,7 +78,7 @@ _kite() {
     esac
 
     case "$cur" in
-        --format=* | --config=*)
+        --format=* | --config=* | --offset=*)
             prev=${cur%%=*}
             if [[ $COMP_WORDBREAKS != *=* ]]; then
                 value_prefix=$prev=
@@ -87,21 +87,26 @@ _kite() {
             ;;
         *)
             if [[ $cur == = && $rest == = ]]; then
-                case "$prev" in --format | --config) cur="" ;; esac
+                case "$prev" in --format | --config | --offset) cur="" ;; esac
             elif [[ $prev == = && $rest != [[:space:]]* ]]; then
                 case "${words[${#words[@]}-1]}" in
                     --format=) prev=--format ;;
                     --config=) prev=--config ;;
+                    --offset=) prev=--offset ;;
                 esac
             fi
             ;;
     esac
 
     case "$prev" in
+        -o | --offset)
+            COMPREPLY=($(compgen -P "$value_prefix" -W 'start end' -- "$cur"))
+            return
+            ;;
         --format)
             case "$cmd:$sub" in
                 produce:* | p:*) formats="value tsv json csv" ;;
-                consume:* | c:*) formats="value tsv json" ;;
+                consume:* | c:* | tail:* | peek:* | replay:*) formats="value tsv json" ;;
                 group:*) formats="tsv json" ;;
                 topic: | topic:list | cluster:list) formats="json" ;;
                 *) return ;;
@@ -131,7 +136,7 @@ _kite() {
             done < <(compgen -P "$value_prefix" -f -- "$cur")
             return
             ;;
-        -g | --group | -b | --bootstrap | -H | --key | --txn | --offset | --partition | -n | --max | -t | --idle | --set | --unset | -p | --partitions | -r | --replication-factor | -s)
+        -g | --group | -b | --bootstrap | -H | --key | --txn | --partition | -n | --max | -t | --idle | --set | --unset | -p | --partitions | -r | --replication-factor | -s)
             return
             ;;
     esac
@@ -148,16 +153,16 @@ _kite() {
 
     local opts
     case "$cmd" in
-        consume | c)
-            opts="-b --bootstrap --config --format --json \
-                -g --group -B --from-beginning --offset --partition -n --max -t --idle \
+        consume | c | tail | peek | replay)
+            opts="-b --bootstrap --config --format \
+                -g --group -o --offset --partition -n --max --idle \
                 -f --follow --read-uncommitted --heatstrip -q --quiet -v --verbose -h --help"
             ;;
         cluster)
             opts="--config -q --quiet -v --verbose -h --help"
             case "$sub" in
                 "") opts="list set init $opts" ;;
-                list) opts="--format --json $opts" ;;
+                list) opts="--format $opts" ;;
                 set)
                     if [[ $cur != -* ]]; then
                         COMPREPLY=($(compgen -W "$(_kite_cluster_names "$config_path" "")" -- "$cur"))
@@ -167,14 +172,14 @@ _kite() {
             esac
             ;;
         produce | p)
-            opts="-b --bootstrap --config --format --json -H --csv --key --txn \
+            opts="-b --bootstrap --config --format -H --key --txn \
                 --require-existing --heatstrip -q --quiet -v --verbose -h --help"
             ;;
         update)
             opts="-h --help"
             ;;
         group)
-            opts="-b --bootstrap --config --format --json -q --quiet -v --verbose -h --help"
+            opts="-b --bootstrap --config --format -q --quiet -v --verbose -h --help"
             if [ -z "$sub" ]; then
                 opts="list describe --all -a $opts"
             elif [ "$sub" = list ]; then
@@ -183,8 +188,8 @@ _kite() {
             ;;
         topic)
             case "$sub" in
-                "") opts="list create delete update -a --all --format --json" ;;
-                list) opts="-a --all --format --json" ;;
+                "") opts="list create delete update -a --all --format" ;;
+                list) opts="-a --all --format" ;;
                 create) opts="-p --partitions -r --replication-factor -s --set --if-not-exists" ;;
                 delete) opts="-y --yes --if-exists" ;;
                 update) opts="-p --partitions -s --set --unset" ;;

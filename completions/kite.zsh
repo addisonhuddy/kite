@@ -23,7 +23,7 @@ _kite_action_or_target() {
 }
 
 _kite() {
-    local -a shared broker json list_format
+    local -a shared broker list_format
     local cmd action word config_path=kite.yaml
     local -i start i
     if (( CURRENT > 2 )); then
@@ -31,7 +31,7 @@ _kite() {
             -V | --version) return ;;
             help | -h | --help)
                 if (( CURRENT == 3 )); then
-                    compadd produce p consume c cluster topic group update
+                    compadd produce p consume c tail peek replay cluster topic group update
                 fi
                 return
                 ;;
@@ -45,8 +45,7 @@ _kite() {
         '(-h --help)'{-h,--help}'[show help]'
     )
     broker=('(-b --bootstrap)'{-b,--bootstrap}'[comma-separated host:port brokers]:hosts:')
-    json=('--json[JSON output (same as --format json)]')
-    list_format=('--format=[output shape]:format:(json)' $json)
+    list_format=('--format=[output shape]:format:(json)')
 
     for (( start = 2; start < CURRENT; start++ )); do
         case "$words[start]" in
@@ -58,7 +57,7 @@ _kite() {
         _arguments -s \
             '(-V --version)'{-V,--version}'[print version]' \
             '(-h --help)'{-h,--help}'[show help]' \
-            '1:command:(produce p consume c cluster topic group update help)'
+            '1:command:(produce p consume c tail peek replay cluster topic group update help)'
         return
     fi
 
@@ -70,22 +69,22 @@ _kite() {
         case "$word" in
             --config) (( i++ )); config_path=${(Q)words[i]} ;;
             --config=*) config_path=${(Q)${word#*=}} ;;
-            --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset | -g | --group | -H | --key | --txn | --offset | --partition | -n | --max | -t | --idle) (( i++ )) ;;
+            --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset | -g | --group | -H | --key | --txn | -o | --offset | --partition | -n | --max | -t | --idle) (( i++ )) ;;
             -* | @*) ;;
             *) if [[ -z $action ]]; then action=$word; fi ;;
         esac
     done
 
     case "$cmd" in
-        consume | c)
-            _arguments -s $shared $broker $json \
+        consume | c | tail | peek | replay)
+            _arguments -s $shared $broker \
                 '--format=[record shape]:format:(value tsv json)' \
                 '(-g --group)'{-g,--group}'[join consumer group]:group:' \
-                '(-B --from-beginning)'{-B,--from-beginning}'[start at earliest offset]' \
-                '--offset[start at offset N]:offset:' \
+                '(-o --offset)-o+[start, end, N, -N, or a lookback like 5m]:offset:(start end)' \
+                '(-o --offset)--offset=[start, end, N, -N, or a lookback like 5m]:offset:(start end)' \
                 '--partition[read one partition]:partition:' \
                 '(-n --max)'{-n,--max}'[stop after MAX records; pair with --idle to bound waits]:max:' \
-                '(-t --idle)'{-t,--idle}'[stop after idle duration]:duration:' \
+                '--idle[stop after idle duration]:duration:' \
                 '(-f --follow)'{-f,--follow}'[never stop on idle]' \
                 '--read-uncommitted[include open and aborted transactions]' \
                 '--heatstrip[show live per-partition activity and lag]' \
@@ -100,10 +99,9 @@ _kite() {
             esac
             ;;
         produce | p)
-            _arguments -s $shared $broker $json \
+            _arguments -s $shared $broker \
                 '--format=[record shape]:format:(value tsv json csv)' \
                 '-H[add a name: value header]:header:' \
-                '--csv[read RFC 4180 CSV (same as --format csv)]' \
                 '--key[use CSV column as record key]:column:' \
                 '--txn[produce stdin atomically under transactional ID]:id:' \
                 '--require-existing[fail if the topic does not exist]' \
@@ -115,7 +113,7 @@ _kite() {
             ;;
         group)
             local -a group_args
-            group_args=($shared $broker $json '--format=[output shape]:format:(tsv json)')
+            group_args=($shared $broker '--format=[output shape]:format:(tsv json)')
             case "$action" in
                 "" | list) group_args+=('(-a --all)'{-a,--all}'[include classic groups]') ;;
             esac

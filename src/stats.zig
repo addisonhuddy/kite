@@ -1,21 +1,6 @@
-const builtin = @import("builtin");
 const std = @import("std");
 const term = @import("term.zig");
 
-extern "c" fn getpgrp() std.posix.pid_t;
-extern "c" fn tcgetpgrp(fd: std.posix.fd_t) std.posix.pid_t;
-
-fn isForeground() bool {
-    if (builtin.os.tag == .linux and !builtin.link_libc) {
-        const foreground = std.posix.tcgetpgrp(std.posix.STDERR_FILENO) catch return true;
-        return foreground == std.os.linux.getpgid(0);
-    }
-    if (builtin.link_libc) {
-        const foreground = tcgetpgrp(std.posix.STDERR_FILENO);
-        return foreground < 0 or foreground == getpgrp();
-    }
-    return true;
-}
 pub fn fmtCount(value: u64, buf: []u8) []const u8 {
     if (value < 1000) return std.fmt.bufPrint(buf, "{d}", .{value}) catch buf[0..0];
     if (value < 1_000_000) return std.fmt.bufPrint(buf, "{d:.1}k", .{@as(f64, @floatFromInt(value)) / 1000.0}) catch buf[0..0];
@@ -138,7 +123,9 @@ pub const Stats = struct {
     bytes: u64 = 0,
     offsets: std.ArrayListUnmanaged(PartOffset) = .empty,
     live: bool,
+    paused: bool = false,
     heatstrip: bool = false,
+    live_heatstrip: bool = false,
     mode: Mode = .produce,
     rebalance_state: RebalanceState = .none,
     partitions: std.ArrayList(PartitionStat) = .empty,
@@ -149,6 +136,7 @@ pub const Stats = struct {
     sticky_signals: ?*StickySignals = null,
     sticky_rows: ?u16 = null,
     shown: bool = false,
+    live_invalidated: std.atomic.Value(bool) = .init(false),
     last_rate: f64 = 0,
     last_byte_rate: f64 = 0,
     history: RateHistory = .{},
@@ -188,7 +176,7 @@ pub const Stats = struct {
         fn hint(waiting: Waiting, limited: bool) Hint {
             return switch (waiting) {
                 .unspecified => .{ .full = "" },
-                .latest => .{ .full = if (limited) "  -B history" else "" },
+                .latest => .{ .full = if (limited) "  -o start" else "" },
                 .earliest => .{ .full = " from beginning" },
                 .offset => .{ .full = " from offset" },
                 .group_assignment => .{ .full = " (awaiting a group assignment)", .compact = " (awaiting assignment)" },
@@ -227,6 +215,18 @@ pub const Stats = struct {
         return s.live and s.heatstrip;
     }
 
+    pub fn tracksHeatstrip(s: *const Stats) bool {
+        return s.live and (s.heatstrip or s.live_heatstrip);
+    }
+
+    pub fn toggleHeatstrip(s: *Stats) void {
+        if (!s.live) return;
+        s.clearLine();
+        s.heatstrip = !s.heatstrip;
+        std.debug.print("kite: heatstrip {s}\n", .{if (s.heatstrip) "on" else "off"});
+        s.render(true);
+    }
+
     pub fn initPartitions(s: *Stats, count: usize) void {
         if (!s.hasHeatstrip()) return;
         s.partitions.ensureTotalCapacity(std.heap.page_allocator, count) catch return;
@@ -235,7 +235,7 @@ pub const Stats = struct {
     }
 
     fn partition(s: *Stats, pidx: i32) ?*PartitionStat {
-        if (!s.hasHeatstrip()) return null;
+        if (!s.tracksHeatstrip()) return null;
         const i = std.sort.lowerBound(PartitionStat, s.partitions.items, pidx, struct {
             fn compare(idx: i32, part: PartitionStat) std.math.Order {
                 return std.math.order(idx, part.pidx);
@@ -264,13 +264,13 @@ pub const Stats = struct {
     }
 
     pub fn setRebalanceState(s: *Stats, state: RebalanceState) void {
-        if (!s.hasHeatstrip() or s.rebalance_state == state) return;
+        if (!s.tracksHeatstrip() or s.rebalance_state == state) return;
         s.rebalance_state = state;
-        s.render(true);
+        if (s.hasHeatstrip()) s.render(true);
     }
 
     pub fn setAssignedPartitions(s: *Stats, pidxs: []const i32) void {
-        if (!s.hasHeatstrip()) return;
+        if (!s.tracksHeatstrip()) return;
         for (s.partitions.items) |*p| p.assigned = false;
         for (pidxs) |pidx| {
             if (s.partition(pidx)) |p| p.assigned = true;
@@ -374,7 +374,20 @@ pub const Stats = struct {
         s.shown = false;
     }
 
+    pub fn invalidateLive(s: *Stats) void {
+        s.live_invalidated.store(true, .release);
+    }
+
+    fn forgetInvalidatedPanel(s: *Stats) void {
+        // After suspension the shell owns the cursor; don't erase relative to it.
+        if (s.live_invalidated.swap(false, .acq_rel)) {
+            s.panel_lines = 0;
+            s.shown = false;
+        }
+    }
+
     fn eraseLive(s: *Stats, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        s.forgetInvalidatedPanel();
         if (!s.shown) return;
         if (s.panel_lines == 0) {
             try w.writeAll(inline_clear);
@@ -414,6 +427,11 @@ pub const Stats = struct {
 
     fn render(s: *Stats, force: bool) void {
         if (!s.live) return;
+        const mask = s.blockSuspend();
+        defer restoreSignals(mask);
+        s.discardSuspended();
+        s.forgetInvalidatedPanel();
+        if (s.sticky_signals != null and !term.isForeground(std.posix.STDERR_FILENO)) return;
         const resized = if (s.sticky_signals) |signals| signals.resized.swap(false, .monotonic) else false;
         const now = std.Io.Timestamp.now(s.io, .awake);
         if (!force and !resized and (s.shown or (s.heatstrip and s.last_render.nanoseconds != s.started.nanoseconds)) and
@@ -428,10 +446,6 @@ pub const Stats = struct {
         const rows: ?u16 = if (s.sticky_signals != null and size.rows >= 4 and size.cols > 0) size.rows else null;
         var line: [384]u8 = undefined;
         const text = s.progressLine(&line, now, if (size.cols == 0) 80 else size.cols) catch return;
-        const mask = s.blockSuspend();
-        defer restoreSignals(mask);
-        s.discardSuspended();
-        if (s.sticky_signals != null and !isForeground()) return;
         var buf: [512]u8 = undefined;
         const stderr = std.debug.lockStderr(&buf);
         defer std.debug.unlockStderr();
@@ -481,7 +495,7 @@ pub const Stats = struct {
             .none => "",
             inline else => |state| "[" ++ @tagName(state) ++ "] ",
         };
-        const header = try std.fmt.bufPrint(&buf, "{s}{s} msgs  {s} msg/s  {s}/s  {d:.1}s", .{ badge, count, msg_rate, byte_rate, secs });
+        const header = try std.fmt.bufPrint(&buf, "{s}{s}{s} msgs  {s} msg/s  {s}/s  {d:.1}s", .{ if (s.paused) "[paused] " else "", badge, count, msg_rate, byte_rate, secs });
         const name, const ellipsis = fitTopic(s.topic, width -| (header.len + 2));
         if (name.len > 0) try w.print("{s}{s}  ", .{ name, ellipsis });
         try w.print("{s}\r\n", .{header[0..@min(width, header.len)]});
@@ -539,6 +553,7 @@ pub const Stats = struct {
     }
 
     fn progressLine(s: *Stats, line: []u8, now: std.Io.Timestamp, cols: usize) error{NoSpaceLeft}![]const u8 {
+        if (s.paused) return "\r\x1b[Kpaused (p to resume)";
         const rate = s.rates(now);
         var b1: [32]u8 = undefined;
         var b2: [32]u8 = undefined;
@@ -681,7 +696,7 @@ pub const Stats = struct {
             tail: []const u8 = "",
             enabled: bool = true,
         };
-        const controls = if (waiting == .latest) "  -B history  Ctrl-C" else "  Ctrl-C";
+        const controls = if (waiting == .latest) "  -o start  Ctrl-C" else "  Ctrl-C";
         const variants = [_]Variant{
             .{ .label = short_label, .detail = hint.full, .frame = spinner(elapsed), .tail = controls },
             .{ .label = short_label, .detail = hint.full, .tail = controls },
@@ -982,7 +997,7 @@ test "waiting status fits terminal widths without counting color escapes" {
     var buf: [256]u8 = undefined;
     const widths = [_]usize{ 60, 80, 120 };
     for (widths) |width| {
-        const expected = "orders  waiting for new records  6.0s  -B history  Ctrl-C";
+        const expected = "orders  waiting for new records...  6.0s  -o start  Ctrl-C";
         const plain = try Stats.waitingLine(&buf, width, false, "orders", .latest, 6_000_000_000, 6.0);
         try std.testing.expectEqualStrings("\r\x1b[K", plain[0..4]);
         try std.testing.expectEqualStrings(expected, plain[4..]);
@@ -1078,7 +1093,7 @@ test "consume progress shows record cap and exit condition" {
     st.consume_limits = .{ .max_records = 1, .idle_ms = null, .follow = false, .default_idle = false };
     var buf: [384]u8 = undefined;
     var text = try st.progressLine(&buf, st.started, 100);
-    try std.testing.expect(std.mem.indexOf(u8, text, "waiting for 1 record  -B history  no idle timeout") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "waiting for 1 record  -o start  no idle timeout") != null);
 
     st.add(2, 10);
     st.consume_limits = .{ .max_records = 5, .idle_ms = 3000, .follow = false, .default_idle = false };

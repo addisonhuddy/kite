@@ -887,10 +887,10 @@ def check(mode):
 
 
 def check_hints():
-    preview = "kite consume -B -n 10 --idle 3s example"
+    preview = "kite consume -o start -n 10 --idle 3s example"
     describe = "kite group describe g"
     transaction = "open transactions are hiding records"
-    replay = "use -B to read"
+    replay = "use -o start to read"
     stable = "waiting for a transactional commit"
     for kind, flags, live, expected, forbidden, fetches in [
         ("saved", [], False, ["resumed at its saved offsets", describe, preview], [replay, transaction], {(0, 1)}),

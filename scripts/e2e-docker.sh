@@ -496,10 +496,12 @@ zig-out/bin/kite topic create -p 1 -r 1 "$STATUS_TOPIC"
 printf 'one\ntwo\n' | zig-out/bin/kite produce "$STATUS_TOPIC"
 python3 - "$EMPTY_TOPIC" "$STATUS_TOPIC" <<'PY'
 import errno
+import json
 import os
 import pty
 import re
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -613,8 +615,121 @@ assert first == b"one\n", first
 proc, master = with_status(["-g", group, "-n", "1", "--idle", "8s", topic], cols=120)
 out, err = finish(proc, master)
 assert out == b"two\n" and b"waiting for 1 record" in err, (out, err)
-assert b"new records only" not in err and b"use -B for history" not in err, err
+assert b"new records only" not in err and b"-o start" not in err, err
 print("PASS consume group resumes after its committed record without a misleading hint")
+
+def command(*args, **kwargs):
+    return subprocess.check_output([kite[0], *args], env=env, timeout=12, **kwargs)
+
+assert command("peek", "-q", "--partition", "0", topic) == b"one\ntwo\n"
+assert command("replay", "-q", "-o", "-1", "-n", "1", topic) == b"two\n"
+assert command("replay", "-q", "-o", "5m", "-n", "2", topic) == b"one\ntwo\n"
+assert command("replay", "-q", "-o", "0ms", "--idle", "300ms", topic) == b""
+print("PASS peek and replay resolve relative and timestamp offsets")
+
+def wait_for(fd, token):
+    deadline = time.monotonic() + 8
+    received = bytearray()
+    while token not in received:
+        assert select.select([fd], [], [], max(0, deadline - time.monotonic()))[0], received
+        received.extend(os.read(fd, 4096))
+    return bytes(received)
+
+for piped in [False, True]:
+    master, slave = pty.openpty()
+    out_master, out_slave = pty.openpty()
+    termios.tcsetwinsize(slave, (24, 80))
+    before = termios.tcgetattr(slave)
+    proc = subprocess.Popen(
+        [kite[0], "tail", "--format", "json" if piped else "value", "-n", "1",
+         *(["--heatstrip"] if piped else []), topic],
+        stdin=slave, stdout=subprocess.PIPE if piped else out_slave, stderr=slave,
+        env=dict(env, KITE_COLOR="always" if piped else "never"),
+    )
+    try:
+        if piped:
+            initial = wait_for(master, b"lag ")
+            assert re.search(rb"(?m)^p0 +.*lag ", initial), initial
+            os.write(master, b"h")
+        wait_for(master, b"waiting for 1 record")
+        os.write(master, b"p")
+        wait_for(master, b"kite: paused")
+        os.write(master, b"fh")
+        feedback = wait_for(master, b"lag ")
+        assert b"heatstrip on" in feedback, feedback
+        assert b"[paused]" in feedback, feedback
+        assert re.search(rb"(?m)^p0 +.*lag ", feedback), feedback
+        assert (b"format tsv" in feedback) == (not piped), feedback
+        value = b"pipe-record" if piped else b"tty-record"
+        command("produce", "-q", topic, input=value + b"\n")
+        output_fd = proc.stdout.fileno() if piped else out_master
+        assert not select.select([output_fd], [], [], 0.6)[0], "received output while paused"
+        os.write(master, b"h")
+        hidden = wait_for(master, b"paused (p to resume)")
+        erase = b"\x1b[2A\x1b[2K\x1b[1B\x1b[2K\x1b[1A"
+        assert erase in hidden and b"heatstrip off" in hidden, hidden
+        assert b"lag " not in hidden.split(b"heatstrip off", 1)[1], hidden
+        os.write(master, b"p")
+        wait_for(master, b"kite: resumed")
+        output = wait_for(output_fd, b"\n")
+        if piped:
+            assert b"\x1b" not in output and json.loads(output)["value"].encode() == value, output
+        else:
+            assert output == b"\t" + value + b"\r\n", output
+        assert proc.wait(timeout=10) == 0
+        assert termios.tcgetattr(slave) == before, "terminal settings left modified"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for fd in [master, slave, out_master, out_slave]:
+            os.close(fd)
+print("PASS consume PTY pause, format, heatstrip render and erase, clean pipe and terminal restore")
+
+shell, master = pty.fork()
+if shell == 0:
+    termios.tcsetwinsize(0, (24, 80))
+    os.execvpe("bash", ["bash", "--noprofile", "--norc", "-i"],
+               dict(env, PS1="kite-test$ ", PROMPT_COMMAND="", TERM="dumb", KITE_COLOR="never"))
+try:
+    wait_for(master, b"kite-test$ ")
+    os.write(master, shlex.join([kite[0], "tail", topic]).encode() + b"\n")
+    setup = b"\x1b[1;23r"
+    reset = b"\x1b[r"
+    wait_for(master, setup)
+    os.write(master, b"h")
+    enabled = wait_for(master, b"lag ")
+    assert reset in enabled and b"heatstrip on" in enabled, enabled
+    os.write(master, b"h")
+    disabled = wait_for(master, setup)
+    assert b"heatstrip off" in disabled, disabled
+    os.write(master, b"\x1a")
+    stopped = wait_for(master, b"kite-test$ ")
+    assert reset in stopped and b"Stopped" in stopped, stopped
+    os.write(master, b"fg\n")
+    wait_for(master, setup)
+    os.write(master, b"\x03")
+    exited = wait_for(master, b"kite-test$ ")
+    assert reset in exited, exited
+    print("PASS sticky consume switches to heatstrip and survives Ctrl-Z/fg with live controls")
+
+    tail = shlex.join([kite[0], "tail", "--heatstrip", topic])
+    os.write(master, tail.encode() + b"\n")
+    initial = wait_for(master, b"lag ")
+    assert re.search(rb"(?m)^p0 +.*lag ", initial), initial
+    os.write(master, b"\x1a")
+    stopped = wait_for(master, b"kite-test$ ")
+    assert b"Stopped" in stopped, stopped
+    os.write(master, b"printf '%s\\n' 'shell output after suspend'; fg\n")
+    resumed = wait_for(master, b"lag ")
+    marker = b"\r\nshell output after suspend\r\n"
+    assert marker in resumed, resumed
+    assert not re.search(rb"\x1b\[\d*A", resumed.split(marker, 1)[1]), resumed
+finally:
+    os.close(master)
+    os.kill(shell, signal.SIGKILL)
+    os.waitpid(shell, 0)
+print("PASS consume PTY foregrounding redraws heatstrip without erasing shell output")
 PY
 
 FOLLOW_TOPIC="kite-follow-$(date +%s)-$RANDOM"

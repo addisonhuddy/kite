@@ -1,4 +1,8 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+extern "c" fn getpgrp() std.posix.pid_t;
+extern "c" fn tcgetpgrp(fd: std.posix.fd_t) std.posix.pid_t;
 
 pub const bold = "\x1b[1m";
 pub const dim = "\x1b[2m";
@@ -198,6 +202,57 @@ pub fn detect(io: std.Io, file: std.Io.File, env: *const std.process.Environ.Map
     if (env.get("NO_COLOR")) |value| if (value.len > 0) return false;
     return file.isTty(io) catch false;
 }
+
+pub fn isForeground(fd: std.posix.fd_t) bool {
+    if (builtin.os.tag == .linux and !builtin.link_libc) {
+        const group = std.posix.tcgetpgrp(fd) catch return true;
+        return group == std.os.linux.getpgid(0);
+    }
+    if (builtin.link_libc) {
+        const group = tcgetpgrp(fd);
+        return group < 0 or group == getpgrp();
+    }
+    return true;
+}
+
+pub const LiveInput = struct {
+    fd: std.posix.fd_t,
+    saved: std.posix.termios,
+    active: bool = false,
+
+    pub fn init(fd: std.posix.fd_t) ?LiveInput {
+        var input: LiveInput = .{ .fd = fd, .saved = std.posix.tcgetattr(fd) catch return null };
+        input.activate();
+        return input;
+    }
+
+    pub fn activate(input: *LiveInput) void {
+        if (input.active or !isForeground(input.fd)) return;
+        input.saved = std.posix.tcgetattr(input.fd) catch return;
+        var raw = input.saved;
+        raw.lflag.ICANON = false;
+        raw.lflag.ECHO = false;
+        raw.cc[@backingInt(std.posix.V.MIN)] = 0;
+        raw.cc[@backingInt(std.posix.V.TIME)] = 0;
+        std.posix.tcsetattr(input.fd, .NOW, raw) catch return;
+        input.active = true;
+    }
+
+    pub fn restore(input: *LiveInput) void {
+        if (!input.active) return;
+        std.posix.tcsetattr(input.fd, .NOW, input.saved) catch return;
+        input.active = false;
+    }
+
+    pub fn read(input: *LiveInput, buf: []u8) []const u8 {
+        input.activate();
+        if (!input.active or !isForeground(input.fd)) return "";
+        var fds = [_]std.posix.pollfd{.{ .fd = input.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((std.posix.poll(&fds, 0) catch 0) == 0 or fds[0].revents & std.posix.POLL.IN == 0) return "";
+        const n = std.posix.read(input.fd, buf) catch return "";
+        return buf[0..n];
+    }
+};
 
 pub const WinSize = struct { cols: u16, rows: u16 };
 
