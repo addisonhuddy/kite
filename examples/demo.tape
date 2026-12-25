@@ -25,7 +25,7 @@ Type@1ms `unset HISTFILE; set +m; kite topic delete -y -q --if-exists events && 
 Enter
 Wait
 # These keys route to three different partitions; emit compact JSON values.
-Type@1ms `event() { printf '%s\t{"order":%d,"event":"%s","total":%d}\n' "$1" "$2" "$3" "$4"; }; batch() { event store "$1" placed 24; event web "$(( $1 + 1 ))" paid 38; event apac "$(( $1 + 2 ))" shipped 52; }`
+Type@1ms `event() { printf '%s\t{"order":%d,"event":"%s","total":%d}\n' "$1" "$2" "$3" "$4"; }; batch() { event retail "$1" placed 24; event web "$(( $1 + 1 ))" paid 38; event mobile "$(( $1 + 2 ))" shipped 52; }`
 Enter
 Type@1ms `for ((i=1001; i<1019; i+=3)); do batch "$i"; done | kite produce -q --require-existing events && clear`
 Enter
