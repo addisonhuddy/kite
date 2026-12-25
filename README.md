@@ -33,6 +33,14 @@ librdkafka, or daemon.
 
 ## Install
 
+With Homebrew:
+
+```sh
+brew install addisonhuddy/tap/kite
+```
+
+Or use the standalone installer:
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/main/install.sh | sh
 kite --version

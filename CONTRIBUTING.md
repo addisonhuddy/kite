@@ -27,3 +27,15 @@ Docker. See [TESTING.md](TESTING.md) for details.
 - Add tests for behavior changes.
 - Keep the binary under the size gate.
 - Write a clear PR title; release notes are generated from merged PR titles.
+
+## Homebrew releases
+
+After the tag's [Release workflow](.github/workflows/release.yml) publishes the
+binaries and `SHA256SUMS`, update `Formula/kite.rb` in
+[addisonhuddy/homebrew-tap](https://github.com/addisonhuddy/homebrew-tap).
+Set the formula version and update all four asset URLs and their matching
+SHA-256 values from that release's `SHA256SUMS`.
+
+After publishing the formula update, run `brew update`, then
+`brew install addisonhuddy/tap/kite` (or `brew upgrade kite` if already
+installed) and `brew test addisonhuddy/tap/kite`.
