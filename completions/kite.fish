@@ -104,6 +104,7 @@ complete -c kite -n '__kite_context "produce p"' -l csv -d 'Read RFC 4180 CSV (-
 complete -c kite -n '__kite_context "produce p"' -l key -d 'Use CSV column as record key' -x
 complete -c kite -n '__kite_context "produce p"' -l txn -d 'Produce stdin atomically under transactional ID' -x
 complete -c kite -n '__kite_context "produce p"' -l require-existing -d 'Fail if the topic does not exist'
+complete -c kite -n '__kite_context "produce p"' -l heatstrip -d 'Show live per-partition activity'
 
 # consume only.
 complete -c kite -n '__kite_context "consume c"' -s g -l group -d 'Join consumer group' -x
@@ -113,6 +114,7 @@ complete -c kite -n '__kite_context "consume c"' -l partition -d 'Read one parti
 complete -c kite -n '__kite_context "consume c"' -s n -l max -d 'Stop after MAX records' -x
 complete -c kite -n '__kite_context "consume c"' -s t -l idle -d 'Stop after idle duration' -x
 complete -c kite -n '__kite_context "consume c"' -s f -l follow -d 'Never stop on idle'
+complete -c kite -n '__kite_context "consume c"' -l heatstrip -d 'Show live per-partition activity and lag'
 complete -c kite -n '__kite_context "consume c"' -l read-uncommitted -d 'Include open and aborted transactions'
 
 # cluster.

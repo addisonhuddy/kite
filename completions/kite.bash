@@ -151,7 +151,7 @@ _kite() {
         consume | c)
             opts="-b --bootstrap --config --format --json \
                 -g --group -B --from-beginning --offset --partition -n --max -t --idle \
-                -f --follow --read-uncommitted -q --quiet -v --verbose -h --help"
+                -f --follow --read-uncommitted --heatstrip -q --quiet -v --verbose -h --help"
             ;;
         cluster)
             opts="--config -q --quiet -v --verbose -h --help"
@@ -168,7 +168,7 @@ _kite() {
             ;;
         produce | p)
             opts="-b --bootstrap --config --format --json -H --csv --key --txn \
-                --require-existing -q --quiet -v --verbose -h --help"
+                --require-existing --heatstrip -q --quiet -v --verbose -h --help"
             ;;
         update)
             opts="-h --help"
