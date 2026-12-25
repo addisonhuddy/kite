@@ -1,5 +1,21 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const term = @import("term.zig");
+
+extern "c" fn getpgrp() std.posix.pid_t;
+extern "c" fn tcgetpgrp(fd: std.posix.fd_t) std.posix.pid_t;
+
+fn isForeground() bool {
+    if (builtin.os.tag == .linux and !builtin.link_libc) {
+        const foreground = std.posix.tcgetpgrp(std.posix.STDERR_FILENO) catch return true;
+        return foreground == std.os.linux.getpgid(0);
+    }
+    if (builtin.link_libc) {
+        const foreground = tcgetpgrp(std.posix.STDERR_FILENO);
+        return foreground < 0 or foreground == getpgrp();
+    }
+    return true;
+}
 pub fn fmtCount(value: u64, buf: []u8) []const u8 {
     if (value < 1000) return std.fmt.bufPrint(buf, "{d}", .{value}) catch buf[0..0];
     if (value < 1_000_000) return std.fmt.bufPrint(buf, "{d:.1}k", .{@as(f64, @floatFromInt(value)) / 1000.0}) catch buf[0..0];
@@ -306,11 +322,7 @@ pub const Stats = struct {
         const mask = s.blockSuspend();
         defer restoreSignals(mask);
         s.discardSuspended();
-        if (s.sticky_signals != null) {
-            if (std.posix.tcgetpgrp(std.posix.STDERR_FILENO)) |foreground| {
-                if (foreground != std.os.linux.getpgid(0)) return;
-            } else |_| {}
-        }
+        if (s.sticky_signals != null and !isForeground()) return;
         var buf: [512]u8 = undefined;
         const stderr = std.debug.lockStderr(&buf);
         defer std.debug.unlockStderr();

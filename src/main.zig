@@ -1212,7 +1212,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
             .mask = std.posix.sigemptyset(),
             .flags = std.posix.SA.RESTART,
         }, null);
-        std.posix.sigaction(.TSTP, &suspend_action, null);
+        installSuspendHandler();
         std.posix.sigaction(.CONT, &.{
             .handler = .{ .handler = onContinue },
             .mask = std.posix.sigemptyset(),
@@ -2564,16 +2564,18 @@ const default_idle_ms: u64 = 5000;
 var interrupted = std.atomic.Value(bool).init(false);
 var sticky_signals: stats_mod.StickySignals = .{};
 
-const suspend_action: std.posix.Sigaction = .{
-    .handler = .{ .handler = onSuspend },
-    .mask = std.posix.sigemptyset(),
-    .flags = std.posix.SA.RESTART,
-};
+fn installSuspendHandler() void {
+    std.posix.sigaction(.TSTP, &.{
+        .handler = .{ .handler = onSuspend },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESTART,
+    }, null);
+}
 
 fn onSuspend(_: std.posix.SIG) callconv(.c) void {
     if (sticky_signals.active.swap(false, .monotonic)) {
         const reset = "\x1b7\x1b[r\x1b[65535;1H\x1b[2K\x1b8";
-        _ = std.os.linux.write(std.posix.STDERR_FILENO, reset, reset.len);
+        _ = std.posix.system.write(std.posix.STDERR_FILENO, reset, reset.len);
         sticky_signals.suspended.store(true, .monotonic);
         sticky_signals.resized.store(true, .monotonic);
     }
@@ -2586,7 +2588,7 @@ fn onSuspend(_: std.posix.SIG) callconv(.c) void {
 }
 
 fn onContinue(_: std.posix.SIG) callconv(.c) void {
-    std.posix.sigaction(.TSTP, &suspend_action, null);
+    installSuspendHandler();
     sticky_signals.resized.store(true, .monotonic);
 }
 
