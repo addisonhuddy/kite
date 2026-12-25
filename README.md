@@ -52,6 +52,8 @@ and macOS on x86_64 and arm64. See [Releases](https://github.com/addisonhuddy/ki
 and [installation options](https://github.com/addisonhuddy/kite/wiki/Installation) for pinned installs,
 source builds, updates, and shell completions.
 
+Install the agent skill with `npx skills add addisonhuddy/kite`.
+
 ## Quickstart
 
 Use a reachable Kafka 4.0+ broker where you can create, read, and write topics.
