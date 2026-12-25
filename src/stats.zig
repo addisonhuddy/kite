@@ -85,6 +85,12 @@ const sticky_setup = "\r\n\x1b[A\x1b7\x1b[1;{d}r\x1b8";
 const sticky_draw = "\x1b7\x1b[{d};1H\x1b[2K{s}\x1b8";
 const sticky_clear = "\x1b7\x1b[r\x1b[{d};1H\x1b[2K\x1b8";
 
+pub const StickySignals = struct {
+    resized: std.atomic.Value(bool) = .init(false),
+    suspended: std.atomic.Value(bool) = .init(false),
+    active: std.atomic.Value(bool) = .init(false),
+};
+
 fn writeProgress(w: *std.Io.Writer, records: u64, max: u64, rate: f64) std.Io.Writer.Error!void {
     const percent: u64 = if (records >= max) 100 else @intCast(@as(u128, records) * 100 / max);
     const filled = percent * progress_blocks / 100;
@@ -119,8 +125,7 @@ pub const Stats = struct {
     /// Aligned end-of-run block instead of the one-line summary (TTY only).
     pretty: bool = false,
     clear_before_output: bool = false,
-    sticky: bool = false,
-    resize_pending: ?*std.atomic.Value(bool) = null,
+    sticky_signals: ?*StickySignals = null,
     sticky_rows: ?u16 = null,
     shown: bool = false,
     last_rate: f64 = 0,
@@ -220,10 +225,35 @@ pub const Stats = struct {
     /// print its own summary lines before `finish`.
     pub fn clearLine(s: *Stats) void {
         if (!s.shown and s.sticky_rows == null) return;
+        const mask = s.blockSuspend();
+        defer restoreSignals(mask);
+        s.discardSuspended();
         var buf: [64]u8 = undefined;
         const stderr = std.debug.lockStderr(&buf);
         defer std.debug.unlockStderr();
         s.clearLineAt(&stderr.file_writer.interface, null);
+        if (s.sticky_signals) |signals| signals.active.store(false, .monotonic);
+    }
+
+    fn blockSuspend(s: *const Stats) ?std.posix.sigset_t {
+        if (s.sticky_signals == null) return null;
+        // A suspend must not interrupt a partially written cursor or margin change.
+        var set = std.posix.sigemptyset();
+        std.posix.sigaddset(&set, .TSTP);
+        var old: std.posix.sigset_t = undefined;
+        std.posix.sigprocmask(std.posix.SIG.BLOCK, &set, &old);
+        return old;
+    }
+
+    fn restoreSignals(mask: ?std.posix.sigset_t) void {
+        if (mask) |*old| std.posix.sigprocmask(std.posix.SIG.SETMASK, old, null);
+    }
+
+    fn discardSuspended(s: *Stats) void {
+        const signals = s.sticky_signals orelse return;
+        if (!signals.suspended.swap(false, .monotonic)) return;
+        s.sticky_rows = null;
+        s.shown = false;
     }
 
     fn clearLineAt(s: *Stats, w: *std.Io.Writer, new_rows: ?u16) void {
@@ -265,18 +295,27 @@ pub const Stats = struct {
 
     fn render(s: *Stats, force: bool) void {
         if (!s.live) return;
-        const resized = if (s.resize_pending) |pending| pending.swap(false, .monotonic) else false;
+        const resized = if (s.sticky_signals) |signals| signals.resized.swap(false, .monotonic) else false;
         const now = std.Io.Timestamp.now(s.io, .awake);
         if (!force and !resized and s.shown and s.last_render.durationTo(now).toNanoseconds() < 250_000_000) return;
         s.last_render = now;
         const size = term.winsize(.stderr()) orelse term.WinSize{ .cols = 0, .rows = 0 };
-        const rows: ?u16 = if (s.sticky and size.rows >= 4 and size.cols > 0) size.rows else null;
+        const rows: ?u16 = if (s.sticky_signals != null and size.rows >= 4 and size.cols > 0) size.rows else null;
         var line: [384]u8 = undefined;
         const text = s.progressLine(&line, now, if (size.cols == 0) 80 else size.cols) catch return;
+        const mask = s.blockSuspend();
+        defer restoreSignals(mask);
+        s.discardSuspended();
+        if (s.sticky_signals != null) {
+            if (std.posix.tcgetpgrp(std.posix.STDERR_FILENO)) |foreground| {
+                if (foreground != std.os.linux.getpgid(0)) return;
+            } else |_| {}
+        }
         var buf: [512]u8 = undefined;
         const stderr = std.debug.lockStderr(&buf);
         defer std.debug.unlockStderr();
         s.drawLive(&stderr.file_writer.interface, rows, size.rows, text) catch {};
+        if (s.sticky_signals) |signals| signals.active.store(s.sticky_rows != null, .monotonic);
     }
 
     fn drawLive(s: *Stats, w: *std.Io.Writer, rows: ?u16, terminal_rows: u16, text: []const u8) std.Io.Writer.Error!void {

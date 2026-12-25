@@ -1206,10 +1206,15 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     live_stats = &stats;
     stats.clear_before_output = stdout_tty;
     if (stats.live and stdout_tty) {
-        stats.sticky = true;
-        stats.resize_pending = &terminal_resized;
+        stats.sticky_signals = &sticky_signals;
         std.posix.sigaction(.WINCH, &.{
             .handler = .{ .handler = onResize },
+            .mask = std.posix.sigemptyset(),
+            .flags = std.posix.SA.RESTART,
+        }, null);
+        std.posix.sigaction(.TSTP, &suspend_action, null);
+        std.posix.sigaction(.CONT, &.{
+            .handler = .{ .handler = onContinue },
             .mask = std.posix.sigemptyset(),
             .flags = std.posix.SA.RESTART,
         }, null);
@@ -2557,10 +2562,36 @@ fn setCurrentCluster(
 const default_idle_ms: u64 = 5000;
 
 var interrupted = std.atomic.Value(bool).init(false);
-var terminal_resized = std.atomic.Value(bool).init(false);
+var sticky_signals: stats_mod.StickySignals = .{};
+
+const suspend_action: std.posix.Sigaction = .{
+    .handler = .{ .handler = onSuspend },
+    .mask = std.posix.sigemptyset(),
+    .flags = std.posix.SA.RESTART,
+};
+
+fn onSuspend(_: std.posix.SIG) callconv(.c) void {
+    if (sticky_signals.active.swap(false, .monotonic)) {
+        const reset = "\x1b7\x1b[r\x1b[65535;1H\x1b[2K\x1b8";
+        _ = std.os.linux.write(std.posix.STDERR_FILENO, reset, reset.len);
+        sticky_signals.suspended.store(true, .monotonic);
+        sticky_signals.resized.store(true, .monotonic);
+    }
+    std.posix.sigaction(.TSTP, &.{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    }, null);
+    std.posix.raise(.TSTP) catch {};
+}
+
+fn onContinue(_: std.posix.SIG) callconv(.c) void {
+    std.posix.sigaction(.TSTP, &suspend_action, null);
+    sticky_signals.resized.store(true, .monotonic);
+}
 
 fn onResize(_: std.posix.SIG) callconv(.c) void {
-    terminal_resized.store(true, .monotonic);
+    sticky_signals.resized.store(true, .monotonic);
 }
 
 /// True once the reader of stdout has gone away (e.g. `| head` exited).

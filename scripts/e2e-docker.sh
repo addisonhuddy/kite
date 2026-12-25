@@ -500,9 +500,11 @@ import os
 import pty
 import re
 import select
+import signal
 import subprocess
 import sys
 import termios
+import time
 
 empty, topic = sys.argv[1:]
 kite = ["zig-out/bin/kite", "consume"]
@@ -562,6 +564,48 @@ assert any(re.search("[▁-█]", frame.decode("utf-8")) for frame in frames), f
 assert not re.search(rb"\x1b\[1;\d+r", err), err
 assert b"default for non-terminal stdout" not in err, err
 print("PASS consume status fits an 80-column PTY")
+
+def read_status(master, expected):
+    deadline = time.monotonic() + 8
+    output = bytearray()
+    while expected not in output:
+        assert select.select([master], [], [], max(0, deadline - time.monotonic()))[0], output
+        output.extend(os.read(master, 4096))
+    return output
+
+master, slave = pty.openpty()
+termios.tcsetwinsize(slave, (24, 80))
+try:
+    proc = subprocess.Popen(kite + ["-n", "1", empty], stdout=slave, stderr=slave,
+                            env=env, process_group=0)
+finally:
+    os.close(slave)
+try:
+    setup = b"\x1b[1;23r"
+    reset = b"\x1b[r"
+    read_status(master, setup)
+    for _ in range(2):
+        proc.send_signal(signal.SIGTSTP)
+        read_status(master, reset)
+        deadline = time.monotonic() + 5
+        while True:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)
+            if pid:
+                assert os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGTSTP, status
+                break
+            assert time.monotonic() < deadline, "consume did not suspend"
+            time.sleep(0.01)
+        proc.send_signal(signal.SIGCONT)
+        read_status(master, setup)
+    proc.send_signal(signal.SIGINT)
+    assert proc.wait(timeout=8) == 130
+    read_status(master, reset)
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    os.close(master)
+print("PASS sticky consume resets margins on suspend and restores them on resume")
 
 group = topic + "-group"
 first = subprocess.check_output(kite + ["-q", "-g", group, "-B", "-n", "1", "--idle", "8s", topic], timeout=12)
