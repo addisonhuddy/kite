@@ -1,6 +1,6 @@
 # kite + wing: JSON Schema records
 
-This walkthrough runs from the kite repository root and needs kite v0.4.0+
+This walkthrough runs from the kite repository root and uses kite v0.6.0+
 and wing v0.1.0+. kite moves Kafka records; wing handles Confluent Schema
 Registry and JSON Schema validation. They have separate configuration:
 `BOOTSTRAP_SERVERS` or `kite.yaml` for kite, and `SCHEMA_REGISTRY_URL` or
@@ -44,7 +44,7 @@ independently.
 curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/main/install.sh | sh
 curl -fsSL https://raw.githubusercontent.com/addisonhuddy/wing/main/install.sh | sh
 export BOOTSTRAP_SERVERS=localhost:9092 SCHEMA_REGISTRY_URL=http://localhost:8081
-kite --version  # kite 0.4.0 or later
+kite --version  # kite 0.6.0 or later
 wing -V  # wing 0.1.0 or later
 ```
 
@@ -74,7 +74,7 @@ the Confluent GUID header before kite produces the JSON records.
 ```sh
 kite topic create --if-not-exists orders
 # prints: kite: created topic 'orders' with 1 partition(s), replication factor 1
-wing write orders < examples/wing/orders.jsonl | kite produce --json orders
+wing write orders < examples/wing/orders.jsonl | kite produce --format json orders
 # prints: wing write: 2 written, 0 fitted
 # prints: 2 record(s) produced to 'orders' across 1 of 1 partition(s)
 ```
@@ -87,7 +87,7 @@ no stdout for kite to produce.
 ```sh
 set -o pipefail
 printf '%s\n' '{"order_id":"three","customer":"Lin","total":5}' |
-  wing write orders | kite produce --json orders
+  wing write orders | kite produce --format json orders
 # wing write: line 1: /order_id: expected integer, got string [/properties/order_id/type]
 # exit 2
 ```
@@ -102,7 +102,7 @@ Read the two produced records from the beginning, resolve their schema
 headers, and keep only each decoded value.
 
 ```sh
-kite consume -B -n 2 --idle 3s --json orders | wing read | jq -c .value
+kite consume -o start -n 2 --idle 3s --format json orders | wing read | jq -c .value
 # prints: {"order_id":1,"customer":"Ada","total":12.5}
 # prints: {"order_id":2,"customer":"Grace","total":21}
 ```
@@ -114,10 +114,10 @@ schema's `currency` default before producing to `orders`.
 
 ```sh
 kite topic create --if-not-exists orders-raw
-kite produce --csv orders-raw < examples/wing/orders.csv
-kite consume -B -n 2 --idle 3s --json orders-raw |
-  wing write orders --fit | kite produce --json orders
-kite consume -B -n 4 --idle 3s --json orders | wing read | jq -c .value
+kite produce --format csv orders-raw < examples/wing/orders.csv
+kite consume -o start -n 2 --idle 3s --format json orders-raw |
+  wing write orders --fit | kite produce --format json orders
+kite consume -o start -n 4 --idle 3s --format json orders | wing read | jq -c .value
 # prints: {"order_id":1,"customer":"Ada","total":12.5}
 # prints: {"order_id":2,"customer":"Grace","total":21}
 # prints: {"order_id":1,"customer":"Ada","total":12.5,"currency":"USD"}
@@ -133,10 +133,10 @@ total with jq and validate the edited values before producing them.
 wing get orders --meta | wing push orders-copy --meta
 # prints the new schema GUID
 kite topic create --if-not-exists orders-copy
-kite consume -B -n 2 --idle 3s --json orders |
+kite consume -o start -n 2 --idle 3s --format json orders |
   wing read | jq -c '.value.total *= 2' |
-  wing write orders-copy | kite produce --json orders-copy
-kite consume -B -n 2 --idle 3s --json orders-copy | wing read | jq -c .value
+  wing write orders-copy | kite produce --format json orders-copy
+kite consume -o start -n 2 --idle 3s --format json orders-copy | wing read | jq -c .value
 # prints: {"order_id":1,"customer":"Ada","total":25}
 # prints: {"order_id":2,"customer":"Grace","total":42}
 ```
