@@ -196,6 +196,14 @@ one extra idle interval, capped at one second. A standalone `--follow` exits
 with an error if the topic ID changes.
 Run again with `-B` to read the replacement topic from the beginning.
 
+Pass `--heatstrip` to `kite produce` or `kite consume` for a live partition
+panel when stderr is a terminal. On produce it shows activity and flags skew;
+on consume it shows lag from the current position to the broker high watermark
+(which can include records not yet visible in read-committed mode),
+flags partitions with lag but no activity, and shows consumer group rebalance
+state. Records still go to stdout unchanged. The panel is off by default and
+is suppressed by `--quiet` or `--verbose`.
+
 Group consumers commit the leader epoch of the last consumed batch. On
 resume and after leader changes, Kite checks known epochs when the broker
 supports OffsetForLeaderEpoch v4. If the epoch ends before the saved position,

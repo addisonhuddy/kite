@@ -241,7 +241,8 @@ pub fn main(init: std.process.Init) !void {
     var stdin = ProduceStdin.init(&cli, topic, std.Io.File.stdin().handle, &stdin_buf);
     const r = &stdin.interface;
     const stderr_tty = std.Io.File.stderr().isTty(io) catch false;
-    if (!quiet and stderr_tty and (std.Io.File.stdin().isTty(io) catch false))
+    const stdin_tty = std.Io.File.stdin().isTty(io) catch false;
+    if (!quiet and stderr_tty and stdin_tty)
         note("reading records from the terminal, one per line (Ctrl-D to finish)", .{});
 
     var cols: [][]const u8 = &.{};
@@ -280,6 +281,8 @@ pub fn main(init: std.process.Init) !void {
     var timer = Lap.init(io);
     var stats = stats_mod.Stats.init(io, topic, stderr_tty and !verbose and !quiet);
     stats.pretty = stderr_tty;
+    stats.heatstrip = produce.heatstrip;
+    stats.initPartitions(nparts);
     defer stats.deinit();
     live_stats = &stats;
     read_loop: while (true) {
@@ -316,6 +319,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
+        if (stdin_tty and stats.hasHeatstrip()) stats.clearLine();
         const parsed_record: RecordParseResult = if (csv_mode) blk: {
             const row = csv.nextRow(r, batch_alloc) catch {
                 if (produce.txn != null and interrupted.load(.acquire)) abortInterrupted();
@@ -349,8 +353,6 @@ pub fn main(init: std.process.Init) !void {
         t_read += timer.lap();
         total += 1;
         const size = recordSize(rec);
-        stats.add(1, size);
-        stats.maybeRender();
         // Keyed records partition by murmur2 like Kafka's default partitioner;
         // unkeyed records round-robin so every partition fills together.
         const target: usize = if (rec.key) |k| blk: {
@@ -361,6 +363,8 @@ pub fn main(init: std.process.Init) !void {
             rr = (rr + 1) % nparts;
             break :blk t;
         };
+        stats.addPartition(@intCast(target), 1, size);
+        stats.maybeRender();
         const p = &pend[target];
         if (p.records.items.len > 0 and p.bytes + size + batch_overhead > cfg.batch_size) {
             rec = copyRecord(next_batch_arena.allocator(), rec) catch fatal("out of memory", .{});
@@ -422,7 +426,10 @@ pub fn main(init: std.process.Init) !void {
     for (cli.last_offsets.items) |po| {
         if (po.offset) |offset| stats.noteOffset(po.pidx, offset);
     }
-    if (timing) std.debug.print("read {d}ms send {d}ms drain {d}ms conns {d}\n", .{ t_read / 1_000_000, t_flush / 1_000_000, (t_drain + timer.lap()) / 1_000_000, cli.conns.count() });
+    if (timing) {
+        stats.clearLine();
+        std.debug.print("read {d}ms send {d}ms drain {d}ms conns {d}\n", .{ t_read / 1_000_000, t_flush / 1_000_000, (t_drain + timer.lap()) / 1_000_000, cli.conns.count() });
+    }
 
     produceSummary(&cli, &stats, total, nparts, quiet);
     cli.deinit();
@@ -1202,6 +1209,9 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     var stdout = std.Io.File.stdout().writer(init.io, &stdout_buf);
     var stats = stats_mod.Stats.init(init.io, topic_name, stderr_tty and !verbose and !quiet);
     stats.pretty = stderr_tty;
+    stats.heatstrip = consume.heatstrip;
+    stats.mode = .consume;
+    if (consume.group != null) stats.rebalance_state = .awaiting;
     defer stats.deinit();
     live_stats = &stats;
     stats.clear_before_output = stdout_tty;
@@ -1255,6 +1265,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         error.FinalCommitFailed => fatalErr(&cli, "final commit failed"),
         else => fatalErr(&cli, "consume failed"),
     };
+    stats.beforeOutput();
     stdout.flush() catch |err| switch (err) {
         error.BrokenPipe => {
             stats.clearLine();

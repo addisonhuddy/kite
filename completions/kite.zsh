@@ -88,6 +88,7 @@ _kite() {
                 '(-t --idle)'{-t,--idle}'[stop after idle duration]:duration:' \
                 '(-f --follow)'{-f,--follow}'[never stop on idle]' \
                 '--read-uncommitted[include open and aborted transactions]' \
+                '--heatstrip[show live per-partition activity and lag]' \
                 '*:arg: _kite_clusters @'
             ;;
         cluster)
@@ -106,6 +107,7 @@ _kite() {
                 '--key[use CSV column as record key]:column:' \
                 '--txn[produce stdin atomically under transactional ID]:id:' \
                 '--require-existing[fail if the topic does not exist]' \
+                '--heatstrip[show live per-partition activity]' \
                 '*:arg: _kite_clusters @'
             ;;
         update)

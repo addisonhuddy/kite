@@ -199,13 +199,23 @@ pub fn detect(io: std.Io, file: std.Io.File, env: *const std.process.Environ.Map
     return file.isTty(io) catch false;
 }
 
-pub fn columns(file: std.Io.File) ?u16 {
+fn windowSize(file: std.Io.File) ?std.posix.winsize {
     const posix = std.posix;
     if (!@hasDecl(posix.system, "ioctl") or @TypeOf(posix.system.ioctl) == void) return null;
     var size: std.posix.winsize = undefined;
     const result = posix.system.ioctl(file.handle, @intCast(posix.T.IOCGWINSZ), @intFromPtr(&size));
     if (posix.errno(result) != .SUCCESS) return null;
+    return size;
+}
+
+pub fn columns(file: std.Io.File) ?u16 {
+    const size = windowSize(file) orelse return null;
     return if (size.col == 0) null else size.col;
+}
+
+pub fn dimensions(file: std.Io.File) struct { u16, u16 } {
+    const size = windowSize(file) orelse return .{ 80, 24 };
+    return .{ if (size.col == 0) 80 else size.col, if (size.row == 0) 24 else size.row };
 }
 
 fn appendStyled(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, enabled: bool, code: []const u8, text: []const u8) !void {
