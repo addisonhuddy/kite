@@ -1912,6 +1912,17 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             continue;
         }
         if (paused) {
+            session.beginRound();
+            session.commit(arena.allocator(), false) catch |err| {
+                if (err == error.WaitHookAborted) continue;
+                if (!session.recoverEpoch(err)) {
+                    exit_error = err;
+                    break;
+                }
+                if (opts.follow) _ = commit_retry.pause(c);
+                continue;
+            };
+            session.stale_retries = 0;
             session.render();
             c.sleep(50);
             continue;

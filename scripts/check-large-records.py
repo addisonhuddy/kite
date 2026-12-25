@@ -2,6 +2,8 @@
 
 import json
 import os
+import pty
+import select
 import socketserver
 import struct
 import subprocess
@@ -143,6 +145,7 @@ class LargeBroker(socketserver.ThreadingTCPServer):
         self.fetch_requests = []
         self.commits = []
         self.left_group = False
+        self.before_fetch = None
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -245,6 +248,8 @@ class Handler(socketserver.StreamRequestHandler):
                 elif api == 1:  # Fetch
                     max_bytes, req_parts = parse_fetch_request(req)
                     broker.fetch_requests.append((max_bytes, req_parts))
+                    if broker.before_fetch:
+                        broker.before_fetch(req_parts)
                     if broker.oversize_at_offset is not None and any(
                         off == broker.oversize_at_offset for _, off, _ in req_parts
                     ):
@@ -294,6 +299,49 @@ def run_kite(kite, port, args, timeout=15):
         text=True,
         timeout=timeout,
     )
+
+
+def wait_for_status(master, token, timeout=8):
+    received = bytearray()
+    deadline = time.monotonic() + timeout
+    while token not in received:
+        assert select.select([master], [], [], max(0, deadline - time.monotonic()))[0], received
+        received.extend(os.read(master, 4096))
+
+
+def paused_group_commits(kite):
+    batches = {0: {0: record_batch(0, b"first"), 1: record_batch(1, b"second")}}
+    with LargeBroker("pause", batches_by_part=batches) as broker:
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            [kite, "consume", "-g", "g", "-o", "start", "--follow", "large"],
+            env={**os.environ, "BOOTSTRAP_SERVERS": f"127.0.0.1:{broker.server_address[1]}"},
+            stdin=slave, stderr=slave, stdout=subprocess.PIPE,
+        )
+        try:
+            def pause_on_second_fetch(parts):
+                if parts[0][1] == 1:
+                    assert broker.commits == [{0: 1}], broker.commits
+                    os.write(master, b"p")
+
+            broker.before_fetch = pause_on_second_fetch
+            threading.Thread(target=broker.serve_forever, daemon=True).start()
+            wait_for_status(master, b"kite: paused")
+            deadline = time.monotonic() + 3
+            while broker.commits == [{0: 1}] and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert broker.commits == [{0: 1}, {0: 2}], broker.commits
+            assert len(broker.fetch_requests) == 2, broker.fetch_requests
+            assert select.select([proc.stdout], [], [], 1)[0]
+            assert os.read(proc.stdout.fileno(), 4096) == b"first\nsecond\n"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            os.close(master)
+            os.close(slave)
+            broker.shutdown()
+    print("PASS paused group commits flushed records without another fetch", flush=True)
 
 
 def main():
@@ -386,6 +434,7 @@ def main():
                 assert broker.commits and broker.commits[-1] == {0: 1}, (name, broker.commits)
                 assert broker.left_group, name
     print("PASS ResponseTooLarge fails closed immediately in standalone/group and idle/follow", flush=True)
+    paused_group_commits(kite)
 
 
 if __name__ == "__main__":
