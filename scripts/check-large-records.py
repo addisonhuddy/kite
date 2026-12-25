@@ -1,14 +1,18 @@
 """Scripted Kafka broker tests for large-record fetch budgets, rotation, and frame limits."""
 
+import fcntl
 import json
 import os
 import pty
 import select
+import shlex
+import signal
 import socketserver
 import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 from pathlib import Path
@@ -387,6 +391,46 @@ def pause_between_leaders(kite):
     print("PASS standalone pause finishes the current fetch without fetching the next leader", flush=True)
 
 
+def foreground_enables_controls(kite):
+    with LargeBroker("foreground") as broker:
+        threading.Thread(target=broker.serve_forever, daemon=True).start()
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            ["bash", "--noprofile", "--norc", "--noediting", "-i"],
+            env={
+                **os.environ,
+                "PS1": "test$ ",
+                "BOOTSTRAP_SERVERS": f"127.0.0.1:{broker.server_address[1]}",
+            },
+            stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+            preexec_fn=lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0),
+        )
+        try:
+            wait_for_status(master, b"test$ ")
+            os.write(master, (shlex.quote(kite) + " tail large &\n").encode())
+            wait_for_status(master, b"waiting for records")
+            assert os.tcgetpgrp(master) == proc.pid
+            assert termios.tcgetattr(slave)[3] & termios.ICANON
+            os.write(master, b"fg %1\n")
+            deadline = time.monotonic() + 4
+            while termios.tcgetattr(slave)[3] & termios.ICANON and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert os.tcgetpgrp(master) != proc.pid, "fg did not transfer the terminal"
+            assert not termios.tcgetattr(slave)[3] & termios.ICANON, "tty stayed canonical after fg"
+            os.write(master, b"p")
+            wait_for_status(master, b"kite: paused")
+            os.write(master, b"\x03")
+            wait_for_status(master, b"test$ ")
+            assert termios.tcgetattr(slave)[3] & termios.ICANON
+        finally:
+            proc.send_signal(signal.SIGHUP)
+            proc.wait(timeout=5)
+            os.close(master)
+            os.close(slave)
+            broker.shutdown()
+    print("PASS background-started consume accepts live keys once foregrounded", flush=True)
+
+
 def main():
     kite = sys.argv[1]
 
@@ -479,6 +523,7 @@ def main():
     print("PASS ResponseTooLarge fails closed immediately in standalone/group and idle/follow", flush=True)
     paused_group_commits(kite)
     pause_between_leaders(kite)
+    foreground_enables_controls(kite)
 
 
 if __name__ == "__main__":

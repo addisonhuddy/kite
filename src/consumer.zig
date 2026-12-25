@@ -44,7 +44,7 @@ pub const Options = struct {
 };
 
 pub const LiveControls = struct {
-    input: *const term.LiveInput,
+    input: *term.LiveInput,
     format: format_mod.Format,
     stdout_tty: bool,
     paused: bool = false,

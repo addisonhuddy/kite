@@ -207,7 +207,7 @@ pub const LiveInput = struct {
     pub fn init(fd: std.posix.fd_t) ?LiveInput {
         var input: LiveInput = .{ .fd = fd, .saved = std.posix.tcgetattr(fd) catch return null };
         input.activate();
-        return if (input.active) input else null;
+        return input;
     }
 
     fn foreground(fd: std.posix.fd_t) bool {
@@ -220,6 +220,7 @@ pub const LiveInput = struct {
 
     pub fn activate(input: *LiveInput) void {
         if (input.active or !foreground(input.fd)) return;
+        input.saved = std.posix.tcgetattr(input.fd) catch return;
         var raw = input.saved;
         raw.lflag.ICANON = false;
         raw.lflag.ECHO = false;
@@ -235,7 +236,8 @@ pub const LiveInput = struct {
         input.active = false;
     }
 
-    pub fn read(input: *const LiveInput, buf: []u8) []const u8 {
+    pub fn read(input: *LiveInput, buf: []u8) []const u8 {
+        input.activate();
         if (!input.active or !foreground(input.fd)) return "";
         var fds = [_]std.posix.pollfd{.{ .fd = input.fd, .events = std.posix.POLL.IN, .revents = 0 }};
         if ((std.posix.poll(&fds, 0) catch 0) == 0 or fds[0].revents & std.posix.POLL.IN == 0) return "";
