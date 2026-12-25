@@ -2126,11 +2126,16 @@ fn resolveStart(c: *client.Client, arena: *std.heap.ArenaAllocator, cursors: []C
         },
         .time => {
             const cutoff = @max(0, std.Io.Timestamp.now(c.io, .real).toMilliseconds() -| opts.offset);
-            try listOffsetsAt(c, arena, opts.topic, cursors, cutoff, opts.isolation);
-            for (cursors) |*cursor| {
-                if (cursor.offset == no_timestamp_offset) cursor.offset = -1;
-            }
             try listOffsets(c, arena, opts.topic, cursors, .latest, opts.isolation);
+            const matches = try std.heap.page_allocator.dupe(Cursor, cursors);
+            defer std.heap.page_allocator.free(matches);
+            for (matches) |*cursor| cursor.offset = -1;
+            try listOffsetsAt(c, arena, opts.topic, matches, cutoff, opts.isolation);
+            for (cursors, matches) |*cursor, match| {
+                const end = cursor.offset;
+                cursor.* = match;
+                if (match.offset == no_timestamp_offset) cursor.offset = end;
+            }
         },
     }
 }
@@ -3141,6 +3146,75 @@ test "offset reset evicts the ListOffsets socket after timeout or EOF and reconn
         try retry.await(io);
         try std.testing.expectEqual(@as(i64, reset_offset), cursor.offset);
     }
+}
+
+test "timestamp misses fall back to end before a concurrent append" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const host = "127.0.0.1";
+    const broker = 1;
+    const FakeBroker = struct {
+        fn serve(peer: *std.Io.net.Stream) !void {
+            var rbuf: [256]u8 = undefined;
+            var wbuf: [256]u8 = undefined;
+            var r = peer.reader(io, &rbuf);
+            var w = peer.writer(io, &wbuf);
+            var e = Encoder.init(alloc);
+            defer e.deinit();
+            for (0..2) |request| {
+                var buf: [128]u8 = undefined;
+                const len = try r.interface.takeInt(u32, .big);
+                const body = try r.interface.readSliceShort(buf[0..len]);
+                try std.testing.expectEqual(len, body);
+                try std.testing.expectEqual(protocol.api_key.list_offsets, std.mem.readInt(i16, buf[0..2], .big));
+                const ts = std.mem.readInt(i64, buf[len - 11 ..][0..8], .big);
+                // The log end grows from 7 to 8 between requests, while
+                // neither lookup has a record matching the timestamp.
+                const offset: i64 = if (ts == -1) 7 + @as(i64, @intCast(request)) else -1;
+                e.reset();
+                try e.i32v(std.mem.readInt(i32, buf[4..8], .big));
+                try e.tagBuffer();
+                try e.i32v(0);
+                try e.compactArrayLen(1);
+                try e.compactString("t");
+                try e.compactArrayLen(1);
+                try e.i32v(0);
+                try e.i16v(0);
+                try e.i64v(-1);
+                try e.i64v(offset);
+                try e.i32v(0);
+                try e.tagBuffer();
+                try e.tagBuffer();
+                try e.tagBuffer();
+                try w.interface.writeInt(u32, @intCast(e.written().len), .big);
+                try w.interface.writeAll(e.written());
+                try w.interface.flush();
+            }
+        }
+    };
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+    var c = client.Client.init(alloc, io, &env, &cfg);
+    defer c.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const addr = try std.Io.net.IpAddress.parseIp4(host, 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    try c.conns.ensureUnusedCapacity(alloc, 1);
+    const conn = try transport.connect(io, alloc, &env, host, port, null, null);
+    conn.list_offsets_supported = true;
+    c.conns.putAssumeCapacity(client.Client.connKey(broker, 0), conn);
+    var peer = try server.accept(io);
+    defer peer.close(io);
+    var job = try io.concurrent(FakeBroker.serve, .{&peer});
+    defer job.cancel(io) catch {};
+    var cursors = [_]Cursor{.{ .pidx = 0, .leader = broker, .offset = -1 }};
+    try resolveStart(&c, &arena, &cursors, .{ .topic = "t", .start = .time });
+    try job.await(io);
+    try std.testing.expectEqual(@as(i64, 7), cursors[0].offset);
 }
 
 fn reportOffsetRange(c: *client.Client, alloc: std.mem.Allocator, opts: Options, cursor: *Cursor) !void {
