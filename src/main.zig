@@ -1205,6 +1205,15 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     defer stats.deinit();
     live_stats = &stats;
     stats.clear_before_output = stdout_tty;
+    if (stats.live and stdout_tty) {
+        stats.sticky = true;
+        stats.resize_pending = &terminal_resized;
+        std.posix.sigaction(.WINCH, &.{
+            .handler = .{ .handler = onResize },
+            .mask = std.posix.sigemptyset(),
+            .flags = std.posix.SA.RESTART,
+        }, null);
+    }
     stats.consume_limits = limits;
     stats.waiting = if (consume.group != null) .group_assignment else switch (consume.start) {
         .latest => .latest,
@@ -2548,6 +2557,11 @@ fn setCurrentCluster(
 const default_idle_ms: u64 = 5000;
 
 var interrupted = std.atomic.Value(bool).init(false);
+var terminal_resized = std.atomic.Value(bool).init(false);
+
+fn onResize(_: std.posix.SIG) callconv(.c) void {
+    terminal_resized.store(true, .monotonic);
+}
 
 /// True once the reader of stdout has gone away (e.g. `| head` exited).
 fn stdoutClosed() bool {

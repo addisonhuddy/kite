@@ -557,7 +557,9 @@ out, err = finish(proc, master)
 assert out == b"one\ntwo\n", out
 frames = re.findall(rb"\r\x1b\[K([^\r\n]+)", err)
 assert any(b"2 msgs  idle 5000 ms" in frame for frame in frames), frames
-assert all(len(frame) < 80 for frame in frames), frames
+assert all(len(frame.decode("utf-8")) < 80 for frame in frames), frames
+assert any(re.search("[▁-█]", frame.decode("utf-8")) for frame in frames), frames
+assert not re.search(rb"\x1b\[1;\d+r", err), err
 assert b"default for non-terminal stdout" not in err, err
 print("PASS consume status fits an 80-column PTY")
 
