@@ -515,7 +515,7 @@ test "waiting status fits terminal widths without counting color escapes" {
     var buf: [256]u8 = undefined;
     const widths = [_]usize{ 60, 80, 120 };
     for (widths) |width| {
-        const expected = "orders  waiting for new records  6.0s  -o start  Ctrl-C";
+        const expected = "orders  waiting for new records...  6.0s  -o start  Ctrl-C";
         const plain = try Stats.waitingLine(&buf, width, false, "orders", .latest, 6_000_000_000, 6.0);
         try std.testing.expectEqualStrings("\r\x1b[K", plain[0..4]);
         try std.testing.expectEqualStrings(expected, plain[4..]);

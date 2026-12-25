@@ -167,7 +167,11 @@ cmp "$TMP/root-help.out" "$TMP/leading-help-unknown-command.out"
             case "$flag" in
                 -h|--help)
                     run_case "$name" 0 nonempty empty "$flag" "${command[@]}"
-                    cmp "$TMP/${command[0]}-help.out" "$TMP/$name.out"
+                    help_page=${command[0]}
+                    if [ "$help_page" = topic ]; then
+                        help_page="topic-${command[1]}"
+                    fi
+                    cmp "$TMP/$help_page-help.out" "$TMP/$name.out"
                     ;;
                 -V|--version)
                     run_case "$name" 1 empty "kite: --version does not take arguments" "$flag" "${command[@]}"

@@ -103,7 +103,7 @@ pub const group_help =
     group_usage ++ "\n" ++
     "Core:\n" ++
     "  kite group list [--all]       List consumer groups on every broker.\n" ++
-    "  kite group describe GROUP     Show committed offsets, end offsets, lag, and members.\n\n" ++
+    "  kite group describe GROUP     Show group offsets, lag, and members.\n\n" ++
     "  --format json                 One JSON object per group or partition.\n" ++
     "  --format tsv                  Headerless TSV, including on terminals.\n" ++
     "  -a, --all                     Include classic groups (list only).\n" ++
@@ -484,7 +484,7 @@ pub const produce_help =
     "\n" ++
     "Examples:\n" ++
     "  printf 'hello\\n' | kite produce -H 'source: import' events\n" ++
-    "  printf 'user_id,name\\n1,Ada\\n' | kite produce --format csv --key user_id events\n" ++
+    "  printf 'id,name\\n1,Ada\\n' | kite produce --format csv --key id events\n" ++
     "  printf 'hello\\n' | kite produce @prod events\n" ++
     "  printf 'hello\\n' | kite produce --txn import-1 events\n" ++
     "  printf '%s\\n' '{\"id\":1,\"value\":\"sale\"}' | kite produce --format value events\n" ++
@@ -492,7 +492,7 @@ pub const produce_help =
     "    kite produce --format json events\n" ++
     "\n" ++
     "  Copy existing records and stop after 5s without a record:\n" ++
-    "  kite consume -o start --idle 5s --format json src | kite produce --format json dst\n" ++
+    "  kite replay --format json src | kite produce --format json dst\n" ++
     "\n" ++
     "  Forward only new records continuously:\n" ++
     "  kite consume --follow --format json src | kite produce --format json dst\n" ++
@@ -1622,7 +1622,11 @@ test "leading help and version never return a runnable command" {
         @memcpy(args[1..], case.args);
         for ([_][]const u8{ "-h", "--help" }) |flag| {
             args[0] = flag;
-            try std.testing.expectEqual(SplitResult{ .help = case.command }, splitCommand(alloc, args));
+            if (case.command == .topic) {
+                try std.testing.expectEqualStrings(actionHelp(.topic, case.args[1]).?, splitCommand(alloc, args).action_help);
+            } else {
+                try std.testing.expectEqual(SplitResult{ .help = case.command }, splitCommand(alloc, args));
+            }
         }
         for ([_][]const u8{ "-V", "--version" }) |flag| {
             args[0] = flag;
