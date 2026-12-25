@@ -1,5 +1,6 @@
 const std = @import("std");
 const term = @import("term.zig");
+
 pub fn fmtCount(value: u64, buf: []u8) []const u8 {
     if (value < 1000) return std.fmt.bufPrint(buf, "{d}", .{value}) catch buf[0..0];
     if (value < 1_000_000) return std.fmt.bufPrint(buf, "{d:.1}k", .{@as(f64, @floatFromInt(value)) / 1000.0}) catch buf[0..0];
@@ -41,10 +42,73 @@ pub const ConsumeLimits = struct {
     }
 };
 
+const RateHistory = struct {
+    const capacity = 8;
+    const blocks = [_][]const u8{ "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█" };
+
+    samples: [capacity]f64 = undefined,
+    next: usize = 0,
+    len: usize = 0,
+
+    fn add(h: *RateHistory, rate: f64) void {
+        h.samples[h.next] = rate;
+        h.next = (h.next + 1) % capacity;
+        h.len = @min(h.len + 1, capacity);
+    }
+
+    fn text(h: RateHistory, buf: *[capacity * 3]u8) Decoration {
+        const start = (h.next + capacity - h.len) % capacity;
+        var peak: f64 = 0;
+        for (0..h.len) |i| peak = @max(peak, h.samples[(start + i) % capacity]);
+        for (0..h.len) |i| {
+            const rate = h.samples[(start + i) % capacity];
+            const level: usize = if (peak == 0) 0 else @intFromFloat(rate / peak * 7);
+            @memcpy(buf[i * 3 ..][0..3], blocks[level]);
+        }
+        return .{ .text = buf[0 .. h.len * 3], .cells = h.len };
+    }
+};
+
+const Decoration = struct {
+    text: []const u8 = "",
+    cells: usize = 0,
+
+    fn take(d: Decoration, space: *usize) []const u8 {
+        if (d.cells == 0 or d.cells + 2 > space.*) return "";
+        space.* -= d.cells + 2;
+        return d.text;
+    }
+};
+
+const progress_blocks = 6;
+const inline_clear = "\r\x1b[K";
+const sticky_setup = "\r\n\x1b[A\x1b7\x1b[1;{d}r\x1b8";
+const sticky_draw = "\x1b7\x1b[{d};1H\x1b[2K{s}\x1b8";
+const sticky_clear = "\x1b7\x1b[r\x1b[{d};1H\x1b[2K\x1b8";
+
+pub const StickySignals = struct {
+    resized: std.atomic.Value(bool) = .init(false),
+    suspended: std.atomic.Value(bool) = .init(false),
+    active: std.atomic.Value(bool) = .init(false),
+};
+
+fn writeProgress(w: *std.Io.Writer, records: u64, max: u64, rate: f64) std.Io.Writer.Error!void {
+    const percent: u64 = if (records >= max) 100 else @intCast(@as(u128, records) * 100 / max);
+    const filled = percent * progress_blocks / 100;
+    for (0..progress_blocks) |i| try w.writeAll(if (i < filled) "█" else "░");
+    try w.print(" {d}%", .{percent});
+    if (rate <= 0 or records >= max) return;
+    const remaining: f64 = @floatFromInt(max - records);
+    const seconds: u64 = @intFromFloat(@min(@ceil(remaining / rate), 0x1.fffffffffffffp63));
+    if (seconds < 60)
+        try w.print(" ETA {d}s", .{seconds})
+    else
+        try w.print(" ETA {d}m{d:0>2}s", .{ seconds / 60, seconds % 60 });
+}
+
 /// Live progress on stderr plus a final summary. `live` turns on the
-/// self-updating status line; `clear_before_output` additionally erases it
-/// before each record is written so it never interleaves with data when
-/// stdout is the same terminal.
+/// self-updating status line. On a shared terminal it is either pinned below
+/// the scroll region or erased before writing each record.
 pub const Stats = struct {
     io: std.Io,
     topic: []const u8,
@@ -69,10 +133,13 @@ pub const Stats = struct {
     /// Aligned end-of-run block instead of the one-line summary (TTY only).
     pretty: bool = false,
     clear_before_output: bool = false,
+    sticky_signals: ?*StickySignals = null,
+    sticky_rows: ?u16 = null,
     shown: bool = false,
     live_invalidated: std.atomic.Value(bool) = .init(false),
     last_rate: f64 = 0,
     last_byte_rate: f64 = 0,
+    history: RateHistory = .{},
 
     pub const PartOffset = struct { pidx: i32, offset: i64 };
     pub const Mode = enum { produce, consume };
@@ -132,6 +199,7 @@ pub const Stats = struct {
     }
 
     pub fn deinit(s: *Stats) void {
+        s.clearLine();
         s.offsets.deinit(std.heap.page_allocator);
         s.partitions.deinit(std.heap.page_allocator);
     }
@@ -234,11 +302,13 @@ pub const Stats = struct {
 
     fn rates(s: *Stats, now: std.Io.Timestamp) struct { records: f64, bytes: f64 } {
         const elapsed = s.win_start.durationTo(now).toNanoseconds();
+        const sample_spark = !s.heatstrip and s.consume_limits != null;
+        const tick: i128 = if (sample_spark) 250_000_000 else 1_000_000_000;
         if (elapsed >= 100_000_000) {
             const seconds = @as(f64, @floatFromInt(elapsed)) / 1_000_000_000.0;
             s.last_rate = @as(f64, @floatFromInt(s.win_records)) / seconds;
             s.last_byte_rate = @as(f64, @floatFromInt(s.win_bytes)) / seconds;
-            const full = elapsed >= 1_000_000_000;
+            const full = elapsed >= tick;
             for (s.partitions.items) |*p| {
                 p.last_rate = @as(f64, @floatFromInt(p.win_records)) / seconds;
                 if (full) {
@@ -247,6 +317,7 @@ pub const Stats = struct {
                 }
             }
             if (full) {
+                if (sample_spark and s.records != 0) s.history.add(s.last_rate);
                 s.win_records = 0;
                 s.win_bytes = 0;
                 s.win_start = now;
@@ -258,10 +329,49 @@ pub const Stats = struct {
     /// Erase the live status line (no-op if none is showing) so the caller can
     /// print its own summary lines before `finish`.
     pub fn clearLine(s: *Stats) void {
-        var buf: [160]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        s.eraseLive(&w) catch unreachable;
-        if (w.end != 0) std.debug.print("{s}", .{w.buffered()});
+        if (!s.shown and s.sticky_rows == null) return;
+        const mask = s.blockSuspend();
+        defer restoreSignals(mask);
+        s.discardSuspended();
+        var buf: [64]u8 = undefined;
+        const stderr = std.debug.lockStderr(&buf);
+        defer std.debug.unlockStderr();
+        s.clearLineAt(&stderr.file_writer.interface, null);
+        if (s.sticky_signals) |signals| signals.active.store(false, .monotonic);
+    }
+
+    fn blockSuspend(s: *const Stats) ?std.posix.sigset_t {
+        if (s.sticky_signals == null) return null;
+        // A suspend must not interrupt a partially written cursor or margin change.
+        var set = std.posix.sigemptyset();
+        std.posix.sigaddset(&set, .TSTP);
+        var old: std.posix.sigset_t = undefined;
+        std.posix.sigprocmask(std.posix.SIG.BLOCK, &set, &old);
+        return old;
+    }
+
+    fn restoreSignals(mask: ?std.posix.sigset_t) void {
+        if (mask) |*old| std.posix.sigprocmask(std.posix.SIG.SETMASK, old, null);
+    }
+
+    fn discardSuspended(s: *Stats) void {
+        const signals = s.sticky_signals orelse return;
+        if (!signals.suspended.swap(false, .monotonic)) return;
+        s.sticky_rows = null;
+        s.shown = false;
+    }
+
+    fn clearLineAt(s: *Stats, w: *std.Io.Writer, new_rows: ?u16) void {
+        if (s.sticky_rows) |rows| {
+            if (new_rows == null or rows <= new_rows.?)
+                w.print(sticky_clear, .{rows}) catch {}
+            else
+                w.writeAll("\x1b7\x1b[r\x1b8") catch {};
+            s.sticky_rows = null;
+        } else {
+            s.eraseLive(w) catch {};
+        }
+        s.shown = false;
     }
 
     pub fn invalidateLive(s: *Stats) void {
@@ -280,7 +390,7 @@ pub const Stats = struct {
         s.forgetInvalidatedPanel();
         if (!s.shown) return;
         if (s.panel_lines == 0) {
-            try w.writeAll("\r\x1b[K");
+            try w.writeAll(inline_clear);
         } else {
             try w.print("\r\x1b[{d}A", .{s.panel_lines});
             for (1..s.panel_lines) |_| try w.writeAll("\x1b[2K\x1b[1B");
@@ -294,7 +404,7 @@ pub const Stats = struct {
     /// Call before writing a record to stdout so the status line does not
     /// end up glued to the data on a shared terminal.
     pub fn beforeOutput(s: *Stats) void {
-        if (s.live and s.clear_before_output) s.clearLine();
+        if (s.live and s.clear_before_output and s.sticky_rows == null) s.clearLine();
     }
 
     fn maxOffset(s: *const Stats) ?i64 {
@@ -317,8 +427,14 @@ pub const Stats = struct {
 
     fn render(s: *Stats, force: bool) void {
         if (!s.live) return;
+        const mask = s.blockSuspend();
+        defer restoreSignals(mask);
+        s.discardSuspended();
+        s.forgetInvalidatedPanel();
+        if (s.sticky_signals != null and !term.isForeground(std.posix.STDERR_FILENO)) return;
+        const resized = if (s.sticky_signals) |signals| signals.resized.swap(false, .monotonic) else false;
         const now = std.Io.Timestamp.now(s.io, .awake);
-        if (!force and (s.shown or (s.heatstrip and s.last_render.nanoseconds != s.started.nanoseconds)) and
+        if (!force and !resized and (s.shown or (s.heatstrip and s.last_render.nanoseconds != s.started.nanoseconds)) and
             s.last_render.durationTo(now).toNanoseconds() < 250_000_000) return;
         s.last_render = now;
         if (s.heatstrip) {
@@ -326,12 +442,31 @@ pub const Stats = struct {
             s.renderHeatstrip(now, cols, rows);
             return;
         }
-        s.forgetInvalidatedPanel();
+        const size = term.winsize(.stderr()) orelse term.WinSize{ .cols = 0, .rows = 0 };
+        const rows: ?u16 = if (s.sticky_signals != null and size.rows >= 4 and size.cols > 0) size.rows else null;
         var line: [384]u8 = undefined;
-        const cols = term.columns(.stderr()) orelse 80;
-        const text = s.progressLine(&line, now, cols) catch return;
-        std.debug.print("{s}", .{text});
+        const text = s.progressLine(&line, now, if (size.cols == 0) 80 else size.cols) catch return;
+        var buf: [512]u8 = undefined;
+        const stderr = std.debug.lockStderr(&buf);
+        defer std.debug.unlockStderr();
+        s.drawLive(&stderr.file_writer.interface, rows, size.rows, text) catch {};
+        if (s.sticky_signals) |signals| signals.active.store(s.sticky_rows != null, .monotonic);
+    }
+
+    fn drawLive(s: *Stats, w: *std.Io.Writer, rows: ?u16, terminal_rows: u16, text: []const u8) std.Io.Writer.Error!void {
+        if (s.sticky_rows != rows) {
+            s.clearLineAt(w, if (terminal_rows == 0) null else terminal_rows);
+            if (rows) |n| {
+                // Make room first, so the saved cursor is inside the new margins.
+                s.sticky_rows = n;
+                try w.print(sticky_setup, .{n - 1});
+            }
+        }
         s.shown = true;
+        if (rows) |n|
+            try w.print(sticky_draw, .{ n, text[inline_clear.len..] })
+        else
+            try w.writeAll(text);
     }
 
     fn renderHeatstrip(s: *Stats, now: std.Io.Timestamp, cols: usize, rows: usize) void {
@@ -431,22 +566,39 @@ pub const Stats = struct {
         const secs = @as(f64, @floatFromInt(elapsed)) / 1_000_000_000.0;
         const offset = if (s.maxOffset()) |off| std.fmt.bufPrint(&offset_buf, "  offset {d}", .{off}) catch "" else "";
         const c = term.color.enabled;
+        var spark_buf: [RateHistory.capacity * 3]u8 = undefined;
+        const spark = s.history.text(&spark_buf);
         if (s.consume_limits) |limits| {
             if (limits.max_records != null or limits.idle_ms != null or limits.follow) {
-                return s.limitedProgressLine(line, cols, c, limits, count, msg_rate, byte_rate, offset, elapsed, secs);
+                return s.limitedProgressLine(line, cols, c, limits, count, msg_rate, byte_rate, offset, elapsed, secs, spark, rate.records);
             }
         }
-        return if (s.records == 0)
-            waitingLine(line, cols, c, s.topic, s.waiting, elapsed, secs)
-        else
-            throughputLine(line, cols, c, s.topic, count, msg_rate, byte_rate, offset, secs);
+        if (s.records == 0) return waitingLine(line, cols, c, s.topic, s.waiting, elapsed, secs);
+        const text = try throughputLine(line, cols, c, s.topic, count, msg_rate, byte_rate, offset, secs);
+        if (spark.cells == 0 or std.mem.indexOf(u8, text, " msg/s") == null) return text;
+        const visible = if (c) text.len -
+            std.mem.count(u8, text, term.cyan) * term.cyan.len -
+            std.mem.count(u8, text, term.bold) * term.bold.len -
+            std.mem.count(u8, text, term.reset) * term.reset.len else text.len;
+        if (visible - inline_clear.len + 2 + spark.cells >= cols or
+            text.len + 2 + spark.text.len > line.len) return text;
+        const suffix = try std.fmt.bufPrint(line[text.len..], "  {s}", .{spark.text});
+        return line[0 .. text.len + suffix.len];
     }
 
-    fn limitedProgressLine(s: *const Stats, line: []u8, cols: usize, color: bool, limits: ConsumeLimits, count: []const u8, msg_rate: []const u8, byte_rate: []const u8, offset: []const u8, elapsed: i128, secs: f64) error{NoSpaceLeft}![]const u8 {
-        const clear = "\r\x1b[K";
+    fn limitedProgressLine(s: *const Stats, line: []u8, cols: usize, color: bool, limits: ConsumeLimits, count: []const u8, msg_rate: []const u8, byte_rate: []const u8, offset: []const u8, elapsed: i128, secs: f64, spark: Decoration, rate: f64) error{NoSpaceLeft}![]const u8 {
+        const clear = inline_clear;
         const cyan = if (color) term.cyan else "";
         const reset = if (color) term.reset else "";
-        const width = liveStatusBudget(cols, line.len, clear.len + cyan.len + reset.len);
+        const control_bytes = clear.len + cyan.len + reset.len;
+        const width = liveStatusBudget(cols, line.len, control_bytes);
+        var progress_buf: [64]u8 = undefined;
+        var progress_writer: std.Io.Writer = .fixed(&progress_buf);
+        const progress: Decoration = if (limits.max_records) |max| blk: {
+            writeProgress(&progress_writer, s.records, max, rate) catch return error.NoSpaceLeft;
+            const text = progress_writer.buffered();
+            break :blk .{ .text = text, .cells = text.len - 2 * progress_blocks };
+        } else .{};
         var activity_buf: [64]u8 = undefined;
         const activity = if (s.records == 0)
             if (limits.max_records) |max|
@@ -470,7 +622,7 @@ pub const Stats = struct {
         var space = width - shown_activity.len;
         var mode_buf: [80]u8 = undefined;
         const mode = limits.modeText(&mode_buf, false);
-        const shown_mode = if (mode.len + 2 <= space) mode else "";
+        var shown_mode = if (mode.len + 2 <= space) mode else "";
         if (shown_mode.len != 0) space -= shown_mode.len + 2;
         const hint = s.waiting.hint(true);
         const shown_hint = if (s.records != 0) "" else if (hint.full.len <= space) hint.full else if (hint.compact.len <= space) hint.compact else "";
@@ -484,6 +636,21 @@ pub const Stats = struct {
         const time = try std.fmt.bufPrint(&time_buf, "  {d:.1}s", .{secs});
         const show_rates = s.records != 0 and rate_text.len + time.len <= space;
         if (show_rates) space -= rate_text.len + time.len;
+        const decoration_bytes = progress.text.len - progress.cells + spark.text.len - spark.cells;
+        const plain_width = @min(cols -| 1, line.len -| (control_bytes + decoration_bytes));
+        var decoration_space = plain_width -| (width - space);
+        if (show_rates and progress.cells > 0 and spark.cells > 0 and shown_mode.len > 0) {
+            const both = progress.cells + spark.cells + 4;
+            const mode_cells = shown_mode.len + 2;
+            if (both > decoration_space and both <= decoration_space + mode_cells) {
+                shown_mode = "";
+                decoration_space += mode_cells;
+                space += mode_cells;
+            }
+        }
+        const shown_progress = progress.take(&decoration_space);
+        const shown_spark = if (show_rates) spark.take(&decoration_space) else "";
+        space = @min(space, decoration_space);
         const topic, const ellipsis = fitTopic(s.topic, space -| 2);
         const topic_sep = if (topic.len != 0) "  " else "";
         space -= topic.len + ellipsis.len + topic_sep.len;
@@ -495,9 +662,10 @@ pub const Stats = struct {
             frame
         else
             "";
-        return std.fmt.bufPrint(line, "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
-            clear,      cyan,                                 topic,      ellipsis,                          reset, topic_sep,                                      shown_activity,
-            shown_hint, if (shown_mode.len > 0) "  " else "", shown_mode, if (show_rates) rate_text else "", extra, if (show_rates or show_wait_time) time else "",
+        return std.fmt.bufPrint(line, "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+            clear,          cyan,                                  topic,       ellipsis,                          reset, topic_sep,                                      shown_activity,
+            shown_hint,     if (shown_mode.len > 0) "  " else "",  shown_mode,  if (show_rates) rate_text else "", extra, if (show_rates or show_wait_time) time else "", if (shown_progress.len > 0) "  " else "",
+            shown_progress, if (shown_spark.len > 0) "  " else "", shown_spark,
         });
     }
 
@@ -513,7 +681,7 @@ pub const Stats = struct {
     }
 
     fn waitingLine(buf: []u8, columns: usize, color: bool, topic: []const u8, waiting: Waiting, elapsed: i128, secs: f64) ![]const u8 {
-        const clear = "\r\x1b[K";
+        const clear = inline_clear;
         const cyan = if (color) term.cyan else "";
         const dim = if (color) term.dim else "";
         const reset = if (color) term.reset else "";
@@ -556,7 +724,7 @@ pub const Stats = struct {
     }
 
     fn throughputLine(buf: []u8, columns: usize, color: bool, topic: []const u8, count: []const u8, msg_rate: []const u8, byte_rate: []const u8, offset: []const u8, secs: f64) ![]const u8 {
-        const clear = "\r\x1b[K";
+        const clear = inline_clear;
         const cyan = if (color) term.cyan else "";
         const bold = if (color) term.bold else "";
         const reset = if (color) term.reset else "";
@@ -966,6 +1134,109 @@ test "consume progress never truncates a record count" {
     const reading = try st.progressLine(&buf, st.started, 18);
     try std.testing.expect(std.mem.endsWith(u8, reading, "12/123456789"));
     try std.testing.expectEqualStrings("\r\x1b[Kreading", try st.progressLine(&buf, st.started, 9));
+}
+
+test "throughput sparkline scales history and evicts its oldest sample" {
+    var history: RateHistory = .{};
+    var buf: [RateHistory.capacity * 3]u8 = undefined;
+    try std.testing.expectEqualStrings("", history.text(&buf).text);
+    history.add(0);
+    history.add(0);
+    try std.testing.expectEqualStrings("▁▁", history.text(&buf).text);
+    history = .{};
+    history.add(10);
+    history.add(10);
+    try std.testing.expectEqualStrings("██", history.text(&buf).text);
+    history = .{};
+    for (0..RateHistory.capacity) |n| history.add(@floatFromInt(n));
+    const ramp = history.text(&buf);
+    try std.testing.expectEqualStrings("▁▂▃▄▅▆▇█", ramp.text);
+    try std.testing.expectEqual(RateHistory.capacity, ramp.cells);
+    history.add(70);
+    try std.testing.expectEqualStrings("▁▁▁▁▁▁▁█", history.text(&buf).text);
+    for (0..RateHistory.capacity) |_| history.add(7);
+    try std.testing.expectEqualStrings("████████", history.text(&buf).text);
+}
+
+test "bounded progress formats the bar and ETA only when remaining time is known" {
+    var buf: [64]u8 = undefined;
+    const cases = [_]struct { records: u64, max: u64, rate: f64, expected: []const u8 }{
+        .{ .records = 0, .max = 100, .rate = 0, .expected = "░░░░░░ 0%" },
+        .{ .records = 42, .max = 100, .rate = 5, .expected = "██░░░░ 42% ETA 12s" },
+        .{ .records = 35, .max = 100, .rate = 1, .expected = "██░░░░ 35% ETA 1m05s" },
+        .{ .records = 1, .max = 1, .rate = 5, .expected = "██████ 100%" },
+        .{ .records = 0, .max = 0, .rate = 0, .expected = "██████ 100%" },
+        .{ .records = 1, .max = 2, .rate = 0, .expected = "███░░░ 50%" },
+    };
+    for (cases) |case| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeProgress(&w, case.records, case.max, case.rate);
+        try std.testing.expectEqualStrings(case.expected, w.buffered());
+    }
+    var short: std.Io.Writer = .fixed(buf[0..2]);
+    try std.testing.expectError(error.WriteFailed, writeProgress(&short, 1, 2, 0));
+}
+
+test "consume live status fits both decorations at 80 columns and drops them when narrow" {
+    var st = Stats.init(std.testing.io, "orders", false);
+    defer st.deinit();
+    st.consume_limits = .{ .max_records = 100, .idle_ms = null, .follow = false, .default_idle = false };
+    var buf: [384]u8 = undefined;
+    st.add(1, 4);
+    const first_tick = st.started.addDuration(.fromMilliseconds(250));
+    const first = try st.progressLine(&buf, first_tick, 80);
+    try std.testing.expect(std.mem.endsWith(u8, first, "░░░░░░ 1% ETA 25s  █"));
+    const idle_tick = first_tick.addDuration(.fromMilliseconds(250));
+    const idle = try st.progressLine(&buf, idle_tick, 80);
+    try std.testing.expect(std.mem.endsWith(u8, idle, "░░░░░░ 1%  █▁"));
+    const narrow = try st.progressLine(&buf, idle_tick, 14);
+    try std.testing.expectEqualStrings("\r\x1b[K1 of 100 msgs", narrow);
+
+    st.consume_limits.?.max_records = null;
+    const unbounded = try st.progressLine(&buf, idle_tick, 80);
+    try std.testing.expect(std.mem.indexOf(u8, unbounded, "msg/s") != null);
+    try std.testing.expect(std.mem.endsWith(u8, unbounded, "  █▁"));
+    try std.testing.expect(std.mem.indexOfScalar(u8, unbounded, '%') == null);
+}
+
+test "sticky status reserves and clears the bottom row without moving the output cursor" {
+    var st = Stats.init(std.testing.io, "orders", true);
+    defer st.deinit();
+    st.clear_before_output = true;
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try st.drawLive(&w, 24, 24, "\r\x1b[Kstatus");
+    try std.testing.expectEqualStrings("\r\n\x1b[A\x1b7\x1b[1;23r\x1b8\x1b7\x1b[24;1H\x1b[2Kstatus\x1b8", w.buffered());
+    st.beforeOutput();
+    try std.testing.expect(st.shown);
+
+    w = .fixed(&buf);
+    try st.drawLive(&w, 24, 24, "\r\x1b[Kupdated");
+    try std.testing.expectEqualStrings("\x1b7\x1b[24;1H\x1b[2Kupdated\x1b8", w.buffered());
+    w = .fixed(&buf);
+    try st.drawLive(&w, 30, 30, "\r\x1b[Kresized");
+    try std.testing.expectEqualStrings("\x1b7\x1b[r\x1b[24;1H\x1b[2K\x1b8\r\n\x1b[A\x1b7\x1b[1;29r\x1b8\x1b7\x1b[30;1H\x1b[2Kresized\x1b8", w.buffered());
+
+    w = .fixed(&buf);
+    st.clearLineAt(&w, null);
+    st.clearLineAt(&w, null);
+    try std.testing.expectEqualStrings("\x1b7\x1b[r\x1b[30;1H\x1b[2K\x1b8", w.buffered());
+    try std.testing.expectEqual(@as(?u16, null), st.sticky_rows);
+    try std.testing.expect(!st.shown);
+}
+
+test "sticky status falls back to the inline status in a short terminal" {
+    var st = Stats.init(std.testing.io, "orders", true);
+    defer st.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try st.drawLive(&w, 4, 4, "\r\x1b[Kstatus");
+
+    w = .fixed(&buf);
+    try st.drawLive(&w, null, 3, "\r\x1b[Kshort");
+    try std.testing.expectEqualStrings("\x1b7\x1b[r\x1b8\r\x1b[Kshort", w.buffered());
+    try std.testing.expectEqual(@as(?u16, null), st.sticky_rows);
+    st.clearLineAt(&w, null);
 }
 
 test "verbose consume limits show the cap and effective idle timeout" {

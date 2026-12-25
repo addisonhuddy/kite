@@ -1,4 +1,8 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+extern "c" fn getpgrp() std.posix.pid_t;
+extern "c" fn tcgetpgrp(fd: std.posix.fd_t) std.posix.pid_t;
 
 pub const bold = "\x1b[1m";
 pub const dim = "\x1b[2m";
@@ -199,6 +203,18 @@ pub fn detect(io: std.Io, file: std.Io.File, env: *const std.process.Environ.Map
     return file.isTty(io) catch false;
 }
 
+pub fn isForeground(fd: std.posix.fd_t) bool {
+    if (builtin.os.tag == .linux and !builtin.link_libc) {
+        const group = std.posix.tcgetpgrp(fd) catch return true;
+        return group == std.os.linux.getpgid(0);
+    }
+    if (builtin.link_libc) {
+        const group = tcgetpgrp(fd);
+        return group < 0 or group == getpgrp();
+    }
+    return true;
+}
+
 pub const LiveInput = struct {
     fd: std.posix.fd_t,
     saved: std.posix.termios,
@@ -210,16 +226,8 @@ pub const LiveInput = struct {
         return input;
     }
 
-    fn foreground(fd: std.posix.fd_t) bool {
-        if (comptime @hasDecl(std.posix.system, "getpgid")) {
-            const group = std.posix.tcgetpgrp(fd) catch return true;
-            return std.posix.system.getpgid(0) == group;
-        }
-        return true;
-    }
-
     pub fn activate(input: *LiveInput) void {
-        if (input.active or !foreground(input.fd)) return;
+        if (input.active or !isForeground(input.fd)) return;
         input.saved = std.posix.tcgetattr(input.fd) catch return;
         var raw = input.saved;
         raw.lflag.ICANON = false;
@@ -238,7 +246,7 @@ pub const LiveInput = struct {
 
     pub fn read(input: *LiveInput, buf: []u8) []const u8 {
         input.activate();
-        if (!input.active or !foreground(input.fd)) return "";
+        if (!input.active or !isForeground(input.fd)) return "";
         var fds = [_]std.posix.pollfd{.{ .fd = input.fd, .events = std.posix.POLL.IN, .revents = 0 }};
         if ((std.posix.poll(&fds, 0) catch 0) == 0 or fds[0].revents & std.posix.POLL.IN == 0) return "";
         const n = std.posix.read(input.fd, buf) catch return "";
@@ -246,23 +254,25 @@ pub const LiveInput = struct {
     }
 };
 
-fn windowSize(file: std.Io.File) ?std.posix.winsize {
+pub const WinSize = struct { cols: u16, rows: u16 };
+
+pub fn winsize(file: std.Io.File) ?WinSize {
     const posix = std.posix;
     if (!@hasDecl(posix.system, "ioctl") or @TypeOf(posix.system.ioctl) == void) return null;
     var size: std.posix.winsize = undefined;
     const result = posix.system.ioctl(file.handle, @intCast(posix.T.IOCGWINSZ), @intFromPtr(&size));
     if (posix.errno(result) != .SUCCESS) return null;
-    return size;
+    return .{ .cols = size.col, .rows = size.row };
 }
 
 pub fn columns(file: std.Io.File) ?u16 {
-    const size = windowSize(file) orelse return null;
-    return if (size.col == 0) null else size.col;
+    const size = winsize(file) orelse return null;
+    return if (size.cols == 0) null else size.cols;
 }
 
 pub fn dimensions(file: std.Io.File) struct { u16, u16 } {
-    const size = windowSize(file) orelse return .{ 80, 24 };
-    return .{ if (size.col == 0) 80 else size.col, if (size.row == 0) 24 else size.row };
+    const size = winsize(file) orelse return .{ 80, 24 };
+    return .{ if (size.cols == 0) 80 else size.cols, if (size.rows == 0) 24 else size.rows };
 }
 
 fn appendStyled(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, enabled: bool, code: []const u8, text: []const u8) !void {

@@ -1221,6 +1221,14 @@ fn runConsume(init: std.process.Init, command: cli_args.Command, args: []const [
     defer stats.deinit();
     live_stats = &stats;
     stats.clear_before_output = stdout_tty;
+    if (stats.live and stdout_tty) {
+        stats.sticky_signals = &sticky_signals;
+        std.posix.sigaction(.WINCH, &.{
+            .handler = .{ .handler = onResize },
+            .mask = std.posix.sigemptyset(),
+            .flags = std.posix.SA.RESTART,
+        }, null);
+    }
     stats.consume_limits = limits;
     stats.waiting = if (consume.group != null) .group_assignment else switch (consume.start) {
         .latest => .latest,
@@ -1243,8 +1251,14 @@ fn runConsume(init: std.process.Init, command: cli_args.Command, args: []const [
         live_input = keys;
         stats.live_heatstrip = true;
         controls = .{ .input = keys, .format = consume.common.format, .stdout_tty = stdout_tty };
-        installLiveSuspendHandler();
-        std.posix.sigaction(.CONT, &.{ .handler = .{ .handler = onLiveContinue }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
+    }
+    if (stats.sticky_signals != null or input != null) {
+        installSuspendHandler();
+        std.posix.sigaction(.CONT, &.{
+            .handler = .{ .handler = onContinue },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        }, null);
     }
     if (consume.max_records != 0 and !stdoutClosed()) stats.maybeRender();
     var diagnostics: consumer.Diagnostics = .{};
@@ -2581,6 +2595,42 @@ fn setCurrentCluster(
 const default_idle_ms: u64 = 5000;
 
 var interrupted = std.atomic.Value(bool).init(false);
+var sticky_signals: stats_mod.StickySignals = .{};
+
+fn installSuspendHandler() void {
+    std.posix.sigaction(.TSTP, &.{
+        .handler = .{ .handler = onSuspend },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    }, null);
+}
+
+fn onSuspend(_: std.posix.SIG) callconv(.c) void {
+    if (live_input) |input| input.restore();
+    if (live_stats) |stats| stats.invalidateLive();
+    if (sticky_signals.active.swap(false, .monotonic)) {
+        const reset = "\x1b7\x1b[r\x1b[65535;1H\x1b[2K\x1b8";
+        _ = std.posix.system.write(std.posix.STDERR_FILENO, reset, reset.len);
+        sticky_signals.suspended.store(true, .monotonic);
+        sticky_signals.resized.store(true, .monotonic);
+    }
+    std.posix.sigaction(.TSTP, &.{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    }, null);
+    std.posix.raise(.TSTP) catch {};
+}
+
+fn onContinue(_: std.posix.SIG) callconv(.c) void {
+    installSuspendHandler();
+    if (live_input) |input| input.activate();
+    sticky_signals.resized.store(true, .monotonic);
+}
+
+fn onResize(_: std.posix.SIG) callconv(.c) void {
+    sticky_signals.resized.store(true, .monotonic);
+}
 
 /// True once the reader of stdout has gone away (e.g. `| head` exited).
 fn stdoutClosed() bool {
@@ -2596,22 +2646,6 @@ fn onInterrupt(_: std.posix.SIG) callconv(.c) void {
 fn restoreLiveInput() void {
     if (live_input) |input| input.restore();
     live_input = null;
-}
-
-fn installLiveSuspendHandler() void {
-    std.posix.sigaction(.TSTP, &.{ .handler = .{ .handler = onLiveSuspend }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
-}
-
-fn onLiveSuspend(_: std.posix.SIG) callconv(.c) void {
-    if (live_input) |input| input.restore();
-    if (live_stats) |stats| stats.invalidateLive();
-    std.posix.sigaction(.TSTP, &.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
-    std.posix.raise(.TSTP) catch {};
-}
-
-fn onLiveContinue(_: std.posix.SIG) callconv(.c) void {
-    installLiveSuspendHandler();
-    if (live_input) |input| input.activate();
 }
 
 /// SIGINT/SIGTERM request a graceful stop (summary still printed); SIGPIPE

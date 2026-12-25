@@ -561,9 +561,53 @@ out, err = finish(proc, master)
 assert out == b"one\ntwo\n", out
 frames = re.findall(rb"\r\x1b\[K([^\r\n]+)", err)
 assert any(b"2 msgs  idle 5000 ms" in frame for frame in frames), frames
-assert all(len(frame) < 80 for frame in frames), frames
+assert all(len(frame.decode("utf-8")) < 80 for frame in frames), frames
+assert any(re.search("[▁-█]", frame.decode("utf-8")) for frame in frames), frames
+assert not re.search(rb"\x1b\[1;\d+r", err), err
 assert b"default for non-terminal stdout" not in err, err
 print("PASS consume status fits an 80-column PTY")
+
+def read_status(master, expected):
+    deadline = time.monotonic() + 8
+    output = bytearray()
+    while expected not in output:
+        assert select.select([master], [], [], max(0, deadline - time.monotonic()))[0], output
+        output.extend(os.read(master, 4096))
+    return output
+
+master, slave = pty.openpty()
+termios.tcsetwinsize(slave, (24, 80))
+try:
+    proc = subprocess.Popen(kite + ["-n", "1", empty], stdout=slave, stderr=slave,
+                            env=env, process_group=0)
+finally:
+    os.close(slave)
+try:
+    setup = b"\x1b[1;23r"
+    reset = b"\x1b[r"
+    read_status(master, setup)
+    for _ in range(2):
+        proc.send_signal(signal.SIGTSTP)
+        read_status(master, reset)
+        deadline = time.monotonic() + 5
+        while True:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)
+            if pid:
+                assert os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGTSTP, status
+                break
+            assert time.monotonic() < deadline, "consume did not suspend"
+            time.sleep(0.01)
+        proc.send_signal(signal.SIGCONT)
+        read_status(master, setup)
+    proc.send_signal(signal.SIGINT)
+    assert proc.wait(timeout=8) == 130
+    read_status(master, reset)
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    os.close(master)
+print("PASS sticky consume resets margins on suspend and restores them on resume")
 
 group = topic + "-group"
 first = subprocess.check_output(kite + ["-q", "-g", group, "-B", "-n", "1", "--idle", "8s", topic], timeout=12)
@@ -649,6 +693,26 @@ if shell == 0:
                dict(env, PS1="kite-test$ ", PROMPT_COMMAND="", TERM="dumb", KITE_COLOR="never"))
 try:
     wait_for(master, b"kite-test$ ")
+    os.write(master, shlex.join([kite[0], "tail", topic]).encode() + b"\n")
+    setup = b"\x1b[1;23r"
+    reset = b"\x1b[r"
+    wait_for(master, setup)
+    os.write(master, b"h")
+    enabled = wait_for(master, b"lag ")
+    assert reset in enabled and b"heatstrip on" in enabled, enabled
+    os.write(master, b"h")
+    disabled = wait_for(master, setup)
+    assert b"heatstrip off" in disabled, disabled
+    os.write(master, b"\x1a")
+    stopped = wait_for(master, b"kite-test$ ")
+    assert reset in stopped and b"Stopped" in stopped, stopped
+    os.write(master, b"fg\n")
+    wait_for(master, setup)
+    os.write(master, b"\x03")
+    exited = wait_for(master, b"kite-test$ ")
+    assert reset in exited, exited
+    print("PASS sticky consume switches to heatstrip and survives Ctrl-Z/fg with live controls")
+
     tail = shlex.join([kite[0], "tail", "--heatstrip", topic])
     os.write(master, tail.encode() + b"\n")
     initial = wait_for(master, b"lag ")
