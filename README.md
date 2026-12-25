@@ -57,7 +57,7 @@ export BOOTSTRAP_SERVERS=localhost:9092
 topic=$(mktemp -u kite-quickstart-XXXXXXXX) &&
   kite topic create "$topic" &&
   printf 'hello\n' | kite produce "$topic" &&
-  kite consume -B -n 1 --idle 3s "$topic"
+  kite consume -o start -n 1 --idle 3s "$topic"
 ```
 
 In fish, replace the `topic=` line with:
@@ -67,7 +67,7 @@ set topic (mktemp -u kite-quickstart-XXXXXXXX) &&
 ```
 
 Each run creates a fresh topic. The last command prints `hello` to stdout.
-Diagnostics and summaries go to stderr. `-B` reads existing records;
+Diagnostics and summaries go to stderr. `-o start` reads existing records;
 `-n 1` caps the record count and `--idle 3s` stops the read if no record arrives.
 
 ![Demo: create a topic, produce, consume, list, and delete](examples/demo.gif)
@@ -78,6 +78,9 @@ Diagnostics and summaries go to stderr. `-B` reads existing records;
 | --- | --- |
 | `kite produce TOPIC` | Write plain text, TSV, JSON Lines, or CSV from stdin; optionally use a transaction. |
 | `kite consume TOPIC` | Read records to stdout, optionally joining a Kafka 4.0 consumer group with `-g GROUP`. |
+| `kite tail TOPIC` | Follow new records, starting at the end. |
+| `kite peek TOPIC` | Preview up to 10 recent records, with a 1 s idle limit. |
+| `kite replay TOPIC` | Read from the start, stopping after 5 s without a record. |
 | `kite topic [list\|create\|update\|delete]` | Manage topics and topic settings. |
 | `kite group [list\|describe]` | Inspect consumer groups and lag without changing offsets. |
 | `kite cluster [list\|set\|init]` | Select or save named clusters. |
@@ -90,14 +93,14 @@ To produce JSON Lines, pick the input format based on what each line represents:
 printf '%s\n' '{"id":1,"value":"sale","price":100}' | kite produce --format value events
 
 # JSON envelope: only "sale" is the value, with a separate key and headers.
-printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --json events
+printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --format json events
 ```
 
-Use `--json` for envelopes. To copy existing records and stop after 5 seconds
+Use `--format json` for envelopes. To copy existing records and stop after 5 seconds
 without a record:
 
 ```sh
-kite consume --json -B --idle 5s src | kite produce --json dst
+kite consume --format json -o start --idle 5s src | kite produce --format json dst
 ```
 
 The producer ignores consume metadata (`topic`, `partition`, `offset`, `timestamp`)
@@ -109,17 +112,17 @@ Send a batch of JSON Lines as one transaction:
 
 ```sh
 printf '%s\n' '{"key":"a","value":"sale"}' '{"key":"b","value":"refund"}' |
-  kite produce --json --txn events-import-1 events
-kite consume -B --idle 3s events
+  kite produce --format json --txn events-import-1 events
+kite consume -o start --idle 3s events
 ```
 
 Kite commits at end of input, so default (read-committed) consumers see none
 of the transaction's records until it commits, even across partitions. A bad
-line (such as malformed JSON with `--json`) or Ctrl-C before the commit request
+line (such as malformed JSON with `--format json`) or Ctrl-C before the commit request
 is sent makes Kite try to abort the whole transaction. If you interrupt a
 commit already in flight, Kite exits 130 and reports an unknown outcome
 rather than aborting. For debugging, run
-`kite consume -B --idle 3s --read-uncommitted events` to also see records
+`kite consume -o start --idle 3s --read-uncommitted events` to also see records
 already written to Kafka from open or aborted transactions.
 
 Pick a stable ID for each logical producer and use distinct IDs for producers
@@ -147,17 +150,19 @@ When a transaction is updating a group's offsets, `kite consume -g GROUP` waits
 for the transaction to commit or abort before resuming those partitions.
 It can still read from partitions with stable offsets.
 
-`-B` starts at the beginning only for group partitions without a saved offset.
+`-o start` starts at the beginning only for group partitions without a saved offset.
 For a caught-up group, inspect offsets with `kite group describe GROUP` or run
-`kite consume -B -n 10 --idle 3s TOPIC` without `-g` to preview history without
+`kite consume -o start -n 10 --idle 3s TOPIC` without `-g` to preview history without
 changing group offsets.
 
 For compatible brokers, `kite topic list` requires Metadata v12 after the
 connection handshake. Produce and Fetch are checked for their respective commands.
 
 Run `kite --help` for an overview, or `kite help <command>`, `kite --help <command>`,
-or `kite <command> --help` for a command's flags. Leading `-h`/`--help` never
-runs the command. Run `kite --version` or `kite -V` without extra arguments.
+or `kite <command> --help` for Core and Advanced/Protocol options. For example,
+`kite topic create --help` and `kite group describe --help` show just that
+action. Leading `-h`/`--help` never runs the command. Run `kite --version` or
+`kite -V` without extra arguments.
 
 kite supports PLAINTEXT, TLS, and SASL (PLAIN and SCRAM-SHA-256/512). It doesn't manage ACLs
 or reset group offsets. For Confluent Schema Registry with JSON Schema, use
@@ -185,6 +190,32 @@ Producers use the partition count at startup for the entire stream, including
 retries. After growing a topic, drain and restart all producers together.
 Changing the partition count can move a key and affect ordering.
 
+### Consumer positions and live controls
+
+`-o/--offset` sets the starting position per partition: `start` (earliest
+retained record), `end` (default), absolute `N`, `-N` offsets back from the end
+(clamped to the earliest retained offset), or a timestamp lookback such as
+`5m` (start at the first record at or after that time, or end if none match).
+Lookbacks accept `ms`, `s`, `m`, or `h`. With `-g`, only `start` and `end`
+are valid, and saved offsets take priority.
+
+The convenience verbs use the same flags as consume. `peek` starts 10 offsets
+back **per partition** and stops after 10 records total or 1 s idle; it is not
+a globally sorted snapshot. Override the position or limits with `-o`, `--max`,
+`--idle`, or `--follow`. For example, `kite replay -o 5m --format json events`
+reads from five minutes ago until idle. No verb joins a group unless you pass
+`-g`.
+
+With a foreground terminal on stderr (unless `--quiet`), press `p` to
+pause/resume after the current fetch; group heartbeats continue while paused.
+Press `f` to cycle value, TSV, and JSON on terminal stdout. It never changes
+piped output. `h` toggles the heatstrip preference but does not render a
+heatstrip yet. Status and key feedback go only to stderr, and piped stdout
+never gets ANSI styling.
+
+Existing scripts can still use `-B`/`--from-beginning`, `--json`, `--csv`,
+and `-t`; prefer `-o start`, `--format json`, `--format csv`, and `--idle`.
+
 ### Consumer limits and recovery
 
 `--max` stops decoding at the last requested record and disables the default
@@ -194,7 +225,7 @@ for 3 seconds. Independent consumers bound each Fetch by the remaining idle
 time. During leader recovery, metadata and a zero-wait Fetch can take up to
 one extra idle interval, capped at one second. A standalone `--follow` exits
 with an error if the topic ID changes.
-Run again with `-B` to read the replacement topic from the beginning.
+Run again with `-o start` to read the replacement topic from the beginning.
 
 Group consumers commit the leader epoch of the last consumed batch. On
 resume and after leader changes, Kite checks known epochs when the broker

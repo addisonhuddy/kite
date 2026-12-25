@@ -62,7 +62,7 @@ function __kite_cluster_names
                 set next config
             case '--config=*'
                 set file (string replace -- '--config=' '' "$word")
-            case --format -b --bootstrap -p --partitions -r --replication-factor -s --set --unset -g --group -H --key --txn --offset --partition -n --max -t --idle
+            case --format -b --bootstrap -p --partitions -r --replication-factor -s --set --unset -g --group -H --key --txn -o --offset --partition -n --max -t --idle
                 set next other
         end
     end
@@ -74,57 +74,51 @@ function __kite_cluster_names
 end
 
 # First word: the commands (plus the p/c aliases).
-complete -c kite -n "__kite_context ''" -f -a 'produce p consume c cluster topic group update help'
+complete -c kite -n "__kite_context ''" -f -a 'produce p consume c tail peek replay cluster topic group update help'
 complete -c kite -n '__kite_is_version' -f
 complete -c kite -n '__kite_is_help' -f
-complete -c kite -n '__kite_is_help; and test (count (commandline -opc)[2..-1]) -eq 1' -f -a 'produce p consume c cluster topic group update'
+complete -c kite -n '__kite_is_help; and test (count (commandline -opc)[2..-1]) -eq 1' -f -a 'produce p consume c tail peek replay cluster topic group update'
 
 complete -c kite -n "__kite_context group ''" -f -a 'list describe'
 complete -c kite -n "__kite_context group '' list" -s a -l all -d 'Include classic groups'
 complete -c kite -n '__kite_context group' -l format -d 'Output shape' -xa 'tsv json'
-complete -c kite -n '__kite_context group' -l json -d 'JSON output'
 
 # Cluster names from the selected config for @NAME positionals.
-complete -c kite -n '__kite_context "produce p consume c topic group"' -f -a '(__kite_cluster_names @)'
+complete -c kite -n '__kite_context "produce p consume c tail peek replay topic group"' -f -a '(__kite_cluster_names @)'
 
-complete -c kite -n '__kite_context "produce p consume c cluster topic group"' -s q -l quiet -d 'Suppress summary and progress lines'
-complete -c kite -n '__kite_context "produce p consume c cluster topic group"' -s v -l verbose -d 'Diagnostics on stderr'
-complete -c kite -n '__kite_context "produce p consume c cluster topic group update"' -s h -l help -d 'Show help'
-complete -c kite -n '__kite_context "produce p consume c topic group"' -s b -l bootstrap -d 'Comma-separated host:port brokers' -x
-complete -c kite -n '__kite_context "produce p consume c cluster topic group"' -l config -d 'Read this properties file' -rF
+complete -c kite -n '__kite_context "produce p consume c tail peek replay cluster topic group"' -s q -l quiet -d 'Suppress summary and progress lines'
+complete -c kite -n '__kite_context "produce p consume c tail peek replay cluster topic group"' -s v -l verbose -d 'Diagnostics on stderr'
+complete -c kite -n '__kite_context "produce p consume c tail peek replay cluster topic group update"' -s h -l help -d 'Show help'
+complete -c kite -n '__kite_context "produce p consume c tail peek replay topic group"' -s b -l bootstrap -d 'Comma-separated host:port brokers' -x
+complete -c kite -n '__kite_context "produce p consume c tail peek replay cluster topic group"' -l config -d 'Read this properties file' -rF
 
 # produce and consume.
-complete -c kite -n '__kite_context "produce p consume c"' -l json -d 'One JSON object per record (--format json)'
 complete -c kite -n '__kite_context "produce p"' -l format -d 'Record shape' -xa 'value tsv json csv'
-complete -c kite -n '__kite_context "consume c"' -l format -d 'Record shape' -xa 'value tsv json'
+complete -c kite -n '__kite_context "consume c tail peek replay"' -l format -d 'Record shape' -xa 'value tsv json'
 
 # produce only.
 complete -c kite -n '__kite_context "produce p"' -s H -d 'Add a name: value header' -x
-complete -c kite -n '__kite_context "produce p"' -l csv -d 'Read RFC 4180 CSV (--format csv)'
 complete -c kite -n '__kite_context "produce p"' -l key -d 'Use CSV column as record key' -x
 complete -c kite -n '__kite_context "produce p"' -l txn -d 'Produce stdin atomically under transactional ID' -x
 complete -c kite -n '__kite_context "produce p"' -l require-existing -d 'Fail if the topic does not exist'
 
 # consume only.
-complete -c kite -n '__kite_context "consume c"' -s g -l group -d 'Join consumer group' -x
-complete -c kite -n '__kite_context "consume c"' -s B -l from-beginning -d 'Start at earliest offset'
-complete -c kite -n '__kite_context "consume c"' -l offset -d 'Start at offset N' -x
-complete -c kite -n '__kite_context "consume c"' -l partition -d 'Read one partition' -x
-complete -c kite -n '__kite_context "consume c"' -s n -l max -d 'Stop after MAX records' -x
-complete -c kite -n '__kite_context "consume c"' -s t -l idle -d 'Stop after idle duration' -x
-complete -c kite -n '__kite_context "consume c"' -s f -l follow -d 'Never stop on idle'
-complete -c kite -n '__kite_context "consume c"' -l read-uncommitted -d 'Include open and aborted transactions'
+complete -c kite -n '__kite_context "consume c tail peek replay"' -s g -l group -d 'Join consumer group' -x
+complete -c kite -n '__kite_context "consume c tail peek replay"' -s o -l offset -d 'Start, end, N, -N, or a lookback like 5m' -xa 'start end'
+complete -c kite -n '__kite_context "consume c tail peek replay"' -l partition -d 'Read one partition' -x
+complete -c kite -n '__kite_context "consume c tail peek replay"' -s n -l max -d 'Stop after MAX records' -x
+complete -c kite -n '__kite_context "consume c tail peek replay"' -l idle -d 'Stop after idle duration' -x
+complete -c kite -n '__kite_context "consume c tail peek replay"' -s f -l follow -d 'Never stop on idle'
+complete -c kite -n '__kite_context "consume c tail peek replay"' -l read-uncommitted -d 'Include open and aborted transactions'
 
 # cluster.
 complete -c kite -n "__kite_context cluster ''" -f -a 'list set init'
 complete -c kite -n '__kite_context cluster list' -l format -d 'Output shape' -xa 'json'
-complete -c kite -n '__kite_context cluster list' -l json -d 'JSON output'
 complete -c kite -n '__kite_context cluster set' -f -a '(__kite_cluster_names)'
 
 # topic.
 complete -c kite -n "__kite_context topic ''" -f -a 'list create delete update'
 complete -c kite -n "__kite_context topic '' list" -s a -l all -d 'Include internal topics'
-complete -c kite -n "__kite_context topic '' list" -l json -d 'One JSON object per topic'
 complete -c kite -n "__kite_context topic '' list" -l format -d 'Output shape' -xa 'json'
 complete -c kite -n '__kite_context topic create update' -s p -l partitions -d 'Partition count' -x
 complete -c kite -n '__kite_context topic create' -s r -l replication-factor -d 'Replication factor' -x
