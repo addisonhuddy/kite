@@ -9,9 +9,9 @@ the partition count, restart producers together to pick up the new routing.
 
 ## Contents
 
-- `data/` — plain lines, keyed/header TSV rows, and CSV files for `--csv` and
-  `--csv --key`.
-  For example, `printf '"id","name"\n1,Ada\n' | kite produce --csv --key id users`
+- `data/` — plain lines, keyed/header TSV rows, and CSV files for `--format csv`
+  with or without `--key`.
+  For example, `printf '"id","name"\n1,Ada\n' | kite produce --format csv --key id users`
   uses the unique column name `id` as the key.
 - `wing/` — Confluent Schema Registry and JSON Schema walkthrough, fixtures,
   and a rerunnable kite + wing example.
@@ -31,22 +31,22 @@ the partition count, restart producers together to pick up the new routing.
 printf '%s\n' '{"id":1,"value":"sale","price":100}' | kite produce --format value events
 
 # Store "sale" as the value with a separate Kafka key and headers.
-printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --json events
+printf '%s\n' '{"key":"1","value":"sale","headers":{"source":"app"}}' | kite produce --format json events
 
 # Copy existing records and stop after 5 seconds without a record.
-kite consume --json -B --idle 5s events | kite produce --json events-copy
+kite replay --format json events | kite produce --format json events-copy
 ```
 
-`--json` expects `value` or `value_b64` in the envelope. It ignores consume metadata
+`--format json` expects `value` or `value_b64` in the envelope. It ignores consume metadata
 and warns once per other unknown top-level field, up to 16 distinct fields.
 To keep every field of a raw JSON object as part of the value, use `--format value`.
 
 ## Bounded reads and topic recreation
 
-`kite consume -B -n 10 -t 500ms orders` stops at ten records or after 500 ms
+`kite consume -o start -n 10 --idle 500ms orders` stops at ten records or after 500 ms
 of inactivity. Leader recovery can take up to 500 ms more in this example.
 If `kite consume --follow orders` reports a recreated topic,
-run `kite consume -B --follow orders` to include its first records.
+run `kite consume -o start --follow orders` to include its first records.
 
 See [Records and pipelines](https://github.com/addisonhuddy/kite/wiki/Records-and-Pipelines)
 for more recipes.

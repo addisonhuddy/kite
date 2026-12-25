@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/main/install.sh |
 kite --version
 ```
 
-To pin the current release, pass `--version v0.5.4` after `sh -s --`.
+To pin v0.6.0, pass `--version v0.6.0` after `sh -s --`.
 The installer verifies release checksums. Binaries are available for Linux
 and macOS on x86_64 and arm64. See [Releases](https://github.com/addisonhuddy/kite/releases)
 and [installation options](https://github.com/addisonhuddy/kite/wiki/Installation) for pinned installs,
@@ -100,7 +100,7 @@ Use `--format json` for envelopes. To copy existing records and stop after 5 sec
 without a record:
 
 ```sh
-kite consume --format json -o start --idle 5s src | kite produce --format json dst
+kite replay --format json src | kite produce --format json dst
 ```
 
 The producer ignores consume metadata (`topic`, `partition`, `offset`, `timestamp`)
@@ -206,6 +206,12 @@ a globally sorted snapshot. Override the position or limits with `-o`, `--max`,
 reads from five minutes ago until idle. No verb joins a group unless you pass
 `-g`.
 
+On a foreground terminal, consume shows a live status line on stderr
+unless `--quiet` or `--verbose` is set. It stays at the bottom when records
+and status share a terminal and there is room; otherwise status is inline.
+When space allows, the line shows a recent throughput sparkline and, for
+`-n`/`--max` reads, a progress bar. An ETA appears once a rate is available.
+
 With a foreground terminal on stderr (unless `--quiet`), press `p` to
 pause/resume after the current fetch; group heartbeats and commits continue.
 Press `f` to cycle value, TSV, and JSON on terminal stdout. It never changes
@@ -213,8 +219,9 @@ piped output. Press `h` to show or hide the partition heatstrip. Status and
 key feedback go only to stderr, and piped stdout never gets ANSI styling.
 
 Pass `--heatstrip` to `kite produce`, `kite consume`, or a consume shortcut
-such as `kite tail` to show the panel from startup. On produce it shows
-activity and flags skew; on consume it shows lag from the current position
+such as `kite tail` to show the panel from startup instead of the single
+status line. On produce it shows activity and flags skew; on consume it
+shows lag from the current position
 to the broker high watermark (which can include records not yet visible in
 read-committed mode), flags stalled partitions with lag, and shows group
 rebalance state. The panel is off by default and suppressed by `--quiet`

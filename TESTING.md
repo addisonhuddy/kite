@@ -32,10 +32,10 @@ For each of bash, zsh, and fish that is installed (others are skipped), the
 script installs the completion file into a temporary `HOME` as the
 [shell completion guide](https://github.com/addisonhuddy/kite/wiki/Installation#shell-completions) shows, then drives the shell's real
 completion machinery (`_kite` under bash, `compinit` + a zpty-driven widget
-under zsh, `complete -C` under fish) and asserts that `kite consume --fr` offers
-`--from-beginning`, `kite consume --read` offers `--read-uncommitted`, and
-`kite produce --cs` offers `--csv`. They also check that
-`kite produce --req` offers `--require-existing`.
+under zsh, `complete -C` under fish). It checks command-specific flags and
+values, such as `kite tail --off` suggesting `--offset`, `kite consume --format`
+offering the supported formats, and `kite replay --heat` suggesting
+`--heatstrip`. It also checks help targets and named-cluster completion.
 
 ## Binary size
 
@@ -68,7 +68,7 @@ scripts/smoke.sh TOPIC
 The topic is created on first produce if it does not exist (consume never
 creates topics). `smoke.sh` produces
 marked plain and keyed records, consumes them from the beginning with an idle
-timeout, compares the roundtrip, checks a `--json` produce/consume roundtrip
+timeout, compares the roundtrip, checks a JSON-envelope produce/consume roundtrip
 (key, nested value, headers), and asserts that an out-of-range `--offset`
 fails with offset diagnostics instead of replaying the partition.
 
@@ -108,12 +108,18 @@ dumps the broker logs and always removes the container otherwise.
 
 This runs in CI as the `e2e` job (blocking, after the unit job).
 
-Behaviours worth checking by hand on a terminal (not covered by the scripts):
+For a manual check of the live display on a terminal, run
+`kite consume -o start -n 100 --idle 5s EXISTING_TOPIC` on a topic with a
+continuing supply of records. Watch the sticky bottom status line, throughput
+sparkline, and bounded progress/ETA. Press `h` to switch to the heatstrip and
+back, `p` to pause and resume, and `f` to cycle terminal output formats.
+
+Other behaviours worth checking by hand:
 
 ```sh
-kite consume EXISTING_TOPIC           # one live waiting row, even after resizing; Ctrl-C -> summary, exit 130
-kite consume -B EXISTING_TOPIC | head -2   # exits 0 promptly once head closes the pipe
-kite consume -B EXISTING_TOPIC | wc -l     # stops after 5 s idle without -t/--idle/-f
+kite consume EXISTING_TOPIC           # bottom waiting row; Ctrl-C -> summary, exit 130
+kite consume -o start EXISTING_TOPIC | head -2   # exits 0 promptly once head closes the pipe
+kite consume -o start EXISTING_TOPIC | wc -l     # stops after 5 s idle
 seq 1 100000 | kite produce EXISTING_TOPIC # live rate line, then produce summary with per-partition offsets
 kite consume -b 127.0.0.1:1 EXISTING_TOPIC # 'connection refused by 127.0.0.1:1'
 ```
@@ -123,7 +129,7 @@ For consumer compression coverage, produce batches with another client using
 `UnsupportedCompression`), then compare:
 
 ```sh
-zig-out/bin/kite consume --from-beginning -t 3000 EXISTING_TOPIC | sort
+zig-out/bin/kite consume -o start --idle 3s EXISTING_TOPIC | sort
 ```
 
 ## Debugging
