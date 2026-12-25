@@ -20,9 +20,10 @@ the partition count, restart producers together to pick up the new routing.
   `~/.config/kite/kite.properties`, then edit the broker and credentials.
   For IPv6 loopback, try `kite topic list -b '[::1]:9092'`.
 - `demo.tape` — [VHS](https://github.com/charmbracelet/vhs) script for the
-  README's `demo.gif`. Re-record from the repo root with
-  `vhs examples/demo.tape` (needs `kite`, `jq`, and a broker on
-  `localhost:9092`).
+  README's `demo.gif`, showing `peek`, `replay`, and `tail` with live terminal
+  controls. Re-record from the repo root with `vhs examples/demo.tape` (needs
+  `kite` on `PATH` and a disposable Kafka 4.0+ broker on `localhost:9092`;
+  the tape deletes and recreates the `events` topic).
 
 ## Raw JSON values vs. JSON record envelopes
 
