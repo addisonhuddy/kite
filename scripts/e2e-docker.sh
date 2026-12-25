@@ -501,6 +501,8 @@ import os
 import pty
 import re
 import select
+import shlex
+import signal
 import subprocess
 import sys
 import termios
@@ -639,6 +641,31 @@ for piped in [False, True]:
         for fd in [master, slave, out_master, out_slave]:
             os.close(fd)
 print("PASS consume PTY pause, format, heatstrip render and erase, clean pipe and terminal restore")
+
+shell, master = pty.fork()
+if shell == 0:
+    termios.tcsetwinsize(0, (24, 80))
+    os.execvpe("bash", ["bash", "--noprofile", "--norc", "-i"],
+               dict(env, PS1="kite-test$ ", PROMPT_COMMAND="", TERM="dumb", KITE_COLOR="never"))
+try:
+    wait_for(master, b"kite-test$ ")
+    tail = shlex.join([kite[0], "tail", "--heatstrip", topic])
+    os.write(master, tail.encode() + b"\n")
+    initial = wait_for(master, b"lag ")
+    assert re.search(rb"(?m)^p0 +.*lag ", initial), initial
+    os.write(master, b"\x1a")
+    stopped = wait_for(master, b"kite-test$ ")
+    assert b"Stopped" in stopped, stopped
+    os.write(master, b"printf '%s\\n' 'shell output after suspend'; fg\n")
+    resumed = wait_for(master, b"lag ")
+    marker = b"\r\nshell output after suspend\r\n"
+    assert marker in resumed, resumed
+    assert not re.search(rb"\x1b\[\d*A", resumed.split(marker, 1)[1]), resumed
+finally:
+    os.close(master)
+    os.kill(shell, signal.SIGKILL)
+    os.waitpid(shell, 0)
+print("PASS consume PTY foregrounding redraws heatstrip without erasing shell output")
 PY
 
 FOLLOW_TOPIC="kite-follow-$(date +%s)-$RANDOM"

@@ -2604,6 +2604,7 @@ fn installLiveSuspendHandler() void {
 
 fn onLiveSuspend(_: std.posix.SIG) callconv(.c) void {
     if (live_input) |input| input.restore();
+    if (live_stats) |stats| stats.invalidateLive();
     std.posix.sigaction(.TSTP, &.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
     std.posix.raise(.TSTP) catch {};
 }

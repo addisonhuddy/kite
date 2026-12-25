@@ -70,6 +70,7 @@ pub const Stats = struct {
     pretty: bool = false,
     clear_before_output: bool = false,
     shown: bool = false,
+    live_invalidated: std.atomic.Value(bool) = .init(false),
     last_rate: f64 = 0,
     last_byte_rate: f64 = 0,
 
@@ -257,14 +258,26 @@ pub const Stats = struct {
     /// Erase the live status line (no-op if none is showing) so the caller can
     /// print its own summary lines before `finish`.
     pub fn clearLine(s: *Stats) void {
-        if (!s.shown) return;
         var buf: [160]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         s.eraseLive(&w) catch unreachable;
-        std.debug.print("{s}", .{w.buffered()});
+        if (w.end != 0) std.debug.print("{s}", .{w.buffered()});
+    }
+
+    pub fn invalidateLive(s: *Stats) void {
+        s.live_invalidated.store(true, .release);
+    }
+
+    fn forgetInvalidatedPanel(s: *Stats) void {
+        // After suspension the shell owns the cursor; don't erase relative to it.
+        if (s.live_invalidated.swap(false, .acq_rel)) {
+            s.panel_lines = 0;
+            s.shown = false;
+        }
     }
 
     fn eraseLive(s: *Stats, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        s.forgetInvalidatedPanel();
         if (!s.shown) return;
         if (s.panel_lines == 0) {
             try w.writeAll("\r\x1b[K");
@@ -313,6 +326,7 @@ pub const Stats = struct {
             s.renderHeatstrip(now, cols, rows);
             return;
         }
+        s.forgetInvalidatedPanel();
         var line: [384]u8 = undefined;
         const cols = term.columns(.stderr()) orelse 80;
         const text = s.progressLine(&line, now, cols) catch return;
