@@ -146,6 +146,7 @@ class LargeBroker(socketserver.ThreadingTCPServer):
         self.commits = []
         self.left_group = False
         self.before_fetch = None
+        self.leaders = [1] * partitions
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -167,9 +168,15 @@ class Handler(socketserver.StreamRequestHandler):
                         + b"\x00" * 5
                     )
                 elif api == 3:  # Metadata
-                    addr = pack("i", 1) + compact_bytes(b"127.0.0.1") + pack("i", broker.server_address[1]) + b"\x00\x00"
+                    leaders = sorted(set(broker.leaders))
+                    addresses = b"".join(
+                        pack("i", leader) + compact_bytes(b"127.0.0.1")
+                        + pack("i", broker.server_address[1]) + b"\x00\x00"
+                        for leader in leaders
+                    )
                     parts = b"".join(
-                        pack("hiii", 0, p, 1, 1) + b"\x01\x01\x01\x00" for p in range(broker.partitions)
+                        pack("hiii", 0, p, leader, 1) + b"\x01\x01\x01\x00"
+                        for p, leader in enumerate(broker.leaders)
                     )
                     topic = (
                         b"\x00\x00"
@@ -179,7 +186,10 @@ class Handler(socketserver.StreamRequestHandler):
                         + parts
                         + b"\x00" * 5
                     )
-                    response = b"\x00" * 4 + b"\x02" + addr + b"\x00" + pack("i", 1) + b"\x02" + topic + b"\x00"
+                    response = (
+                        b"\x00" * 4 + uvarint(len(leaders) + 1) + addresses
+                        + b"\x00" + pack("i", 1) + b"\x02" + topic + b"\x00"
+                    )
                 elif api == 2:  # ListOffsets
                     parts = b"".join(
                         pack("ihqqi", p, 0, -1, 0, -1) + b"\x00" for p in range(broker.partitions)
@@ -344,6 +354,39 @@ def paused_group_commits(kite):
     print("PASS paused group commits flushed records without another fetch", flush=True)
 
 
+def pause_between_leaders(kite):
+    batches = {0: {0: record_batch(0, b"first")}, 1: {0: record_batch(0, b"second")}}
+    with LargeBroker("pause", partitions=2, batches_by_part=batches) as broker:
+        broker.leaders = [1, 2]
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            [kite, "consume", "-o", "0", "--follow", "large"],
+            env={**os.environ, "BOOTSTRAP_SERVERS": f"127.0.0.1:{broker.server_address[1]}"},
+            stdin=slave, stderr=slave, stdout=subprocess.PIPE,
+        )
+        try:
+            def pause_on_first_fetch(_):
+                if len(broker.fetch_requests) == 1:
+                    os.write(master, b"p")
+
+            broker.before_fetch = pause_on_first_fetch
+            threading.Thread(target=broker.serve_forever, daemon=True).start()
+            wait_for_status(master, b"kite: paused")
+            parts = [parts[0][:2] for _, parts in broker.fetch_requests]
+            assert parts == [(0, 0)], parts
+            assert select.select([proc.stdout], [], [], 2)[0]
+            assert os.read(proc.stdout.fileno(), 4096) == b"first\n"
+            assert not select.select([proc.stdout], [], [], 0.25)[0]
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            os.close(master)
+            os.close(slave)
+            broker.shutdown()
+    print("PASS standalone pause finishes the current fetch without fetching the next leader", flush=True)
+
+
 def main():
     kite = sys.argv[1]
 
@@ -435,6 +478,7 @@ def main():
                 assert broker.left_group, name
     print("PASS ResponseTooLarge fails closed immediately in standalone/group and idle/follow", flush=True)
     paused_group_commits(kite)
+    pause_between_leaders(kite)
 
 
 if __name__ == "__main__":

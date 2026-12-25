@@ -344,6 +344,9 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                 last_record = .now(c.io, .awake);
             }
             if (opts.max_records) |max| if (count >= max) break;
+            if (remaining_leaders.count() != 0) {
+                if (opts.controls) |controls| if (controls.poll(opts.stats)) break :broker_loop;
+            }
         }
         fetch_round +%= 1;
         remaining_leaders.deinit(round_alloc);
