@@ -138,6 +138,11 @@ pub const Stats = struct {
     bytes: u64 = 0,
     offsets: std.ArrayListUnmanaged(PartOffset) = .empty,
     live: bool,
+    heatstrip: bool = false,
+    mode: Mode = .produce,
+    rebalance_state: RebalanceState = .none,
+    partitions: std.ArrayList(PartitionStat) = .empty,
+    panel_lines: usize = 0,
     /// Aligned end-of-run block instead of the one-line summary (TTY only).
     pretty: bool = false,
     clear_before_output: bool = false,
@@ -149,6 +154,18 @@ pub const Stats = struct {
     history: RateHistory = .{},
 
     pub const PartOffset = struct { pidx: i32, offset: i64 };
+    pub const Mode = enum { produce, consume };
+    pub const RebalanceState = enum { none, awaiting, rebalancing, stable, revoking };
+
+    const PartitionStat = struct {
+        pidx: i32,
+        records: u64 = 0,
+        win_records: u64 = 0,
+        last_rate: f64 = 0,
+        lag: ?i64 = null,
+        assigned: bool = true,
+        stalled_windows: u8 = 0,
+    };
 
     pub const Waiting = enum {
         unspecified,
@@ -196,6 +213,7 @@ pub const Stats = struct {
     pub fn deinit(s: *Stats) void {
         s.clearLine();
         s.offsets.deinit(std.heap.page_allocator);
+        s.partitions.deinit(std.heap.page_allocator);
     }
 
     pub fn add(s: *Stats, n_records: u64, n_bytes: u64) void {
@@ -203,6 +221,67 @@ pub const Stats = struct {
         s.bytes += n_bytes;
         s.win_records += n_records;
         s.win_bytes += n_bytes;
+    }
+
+    pub fn hasHeatstrip(s: *const Stats) bool {
+        return s.live and s.heatstrip;
+    }
+
+    pub fn initPartitions(s: *Stats, count: usize) void {
+        if (!s.hasHeatstrip()) return;
+        s.partitions.ensureTotalCapacity(std.heap.page_allocator, count) catch return;
+        s.partitions.clearRetainingCapacity();
+        for (0..count) |pidx| s.partitions.appendAssumeCapacity(.{ .pidx = @intCast(pidx) });
+    }
+
+    fn partition(s: *Stats, pidx: i32) ?*PartitionStat {
+        if (!s.hasHeatstrip()) return null;
+        const i = std.sort.lowerBound(PartitionStat, s.partitions.items, pidx, struct {
+            fn compare(idx: i32, part: PartitionStat) std.math.Order {
+                return std.math.order(idx, part.pidx);
+            }
+        }.compare);
+        if (i >= s.partitions.items.len or s.partitions.items[i].pidx != pidx) {
+            s.partitions.insert(std.heap.page_allocator, i, .{ .pidx = pidx }) catch return null;
+        }
+        return &s.partitions.items[i];
+    }
+
+    pub fn addPartition(s: *Stats, pidx: i32, n_records: u64, n_bytes: u64) void {
+        s.add(n_records, n_bytes);
+        if (s.partition(pidx)) |p| {
+            p.records += n_records;
+            p.win_records += n_records;
+            if (n_records > 0) p.stalled_windows = 0;
+        }
+    }
+
+    pub fn notePartitionLag(s: *Stats, pidx: i32, lag: ?i64) void {
+        if (s.partition(pidx)) |p| {
+            p.lag = lag;
+            if ((lag orelse 0) <= 0) p.stalled_windows = 0;
+        }
+    }
+
+    pub fn setRebalanceState(s: *Stats, state: RebalanceState) void {
+        if (!s.hasHeatstrip() or s.rebalance_state == state) return;
+        s.rebalance_state = state;
+        s.render(true);
+    }
+
+    pub fn setAssignedPartitions(s: *Stats, pidxs: []const i32) void {
+        if (!s.hasHeatstrip()) return;
+        for (s.partitions.items) |*p| p.assigned = false;
+        for (pidxs) |pidx| {
+            if (s.partition(pidx)) |p| p.assigned = true;
+        }
+        var keep: usize = 0;
+        for (s.partitions.items) |p| {
+            if (!p.assigned) continue;
+            s.partitions.items[keep] = p;
+            keep += 1;
+        }
+        s.partitions.shrinkRetainingCapacity(keep);
     }
 
     /// Record the highest offset seen for `pidx`.
@@ -223,16 +302,26 @@ pub const Stats = struct {
 
     fn rates(s: *Stats, now: std.Io.Timestamp) struct { records: f64, bytes: f64 } {
         const elapsed = s.win_start.durationTo(now).toNanoseconds();
-        const tick: i128 = if (s.consume_limits != null) 250_000_000 else 1_000_000_000;
+        const sample_spark = !s.heatstrip and s.consume_limits != null;
+        const tick: i128 = if (sample_spark) 250_000_000 else 1_000_000_000;
         if (elapsed >= 100_000_000) {
-            s.last_rate = @as(f64, @floatFromInt(s.win_records)) / (@as(f64, @floatFromInt(elapsed)) / 1_000_000_000.0);
-            s.last_byte_rate = @as(f64, @floatFromInt(s.win_bytes)) / (@as(f64, @floatFromInt(elapsed)) / 1_000_000_000.0);
-        }
-        if (elapsed >= tick) {
-            if (s.consume_limits != null and s.records != 0) s.history.add(s.last_rate);
-            s.win_records = 0;
-            s.win_bytes = 0;
-            s.win_start = now;
+            const seconds = @as(f64, @floatFromInt(elapsed)) / 1_000_000_000.0;
+            s.last_rate = @as(f64, @floatFromInt(s.win_records)) / seconds;
+            s.last_byte_rate = @as(f64, @floatFromInt(s.win_bytes)) / seconds;
+            const full = elapsed >= tick;
+            for (s.partitions.items) |*p| {
+                p.last_rate = @as(f64, @floatFromInt(p.win_records)) / seconds;
+                if (full) {
+                    if (p.win_records == 0 and (p.lag orelse 0) > 0) p.stalled_windows +|= 1;
+                    p.win_records = 0;
+                }
+            }
+            if (full) {
+                if (sample_spark and s.records != 0) s.history.add(s.last_rate);
+                s.win_records = 0;
+                s.win_bytes = 0;
+                s.win_start = now;
+            }
         }
         return .{ .records = s.last_rate, .bytes = s.last_byte_rate };
     }
@@ -279,9 +368,23 @@ pub const Stats = struct {
             else
                 w.writeAll("\x1b7\x1b[r\x1b8") catch {};
             s.sticky_rows = null;
-        } else if (s.shown) {
-            w.writeAll(inline_clear) catch {};
+        } else {
+            s.eraseLive(w) catch {};
         }
+        s.shown = false;
+    }
+
+    fn eraseLive(s: *Stats, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (!s.shown) return;
+        if (s.panel_lines == 0) {
+            try w.writeAll(inline_clear);
+        } else {
+            try w.print("\r\x1b[{d}A", .{s.panel_lines});
+            for (1..s.panel_lines) |_| try w.writeAll("\x1b[2K\x1b[1B");
+            try w.writeAll("\x1b[2K");
+            if (s.panel_lines > 1) try w.print("\x1b[{d}A", .{s.panel_lines - 1});
+        }
+        s.panel_lines = 0;
         s.shown = false;
     }
 
@@ -313,8 +416,14 @@ pub const Stats = struct {
         if (!s.live) return;
         const resized = if (s.sticky_signals) |signals| signals.resized.swap(false, .monotonic) else false;
         const now = std.Io.Timestamp.now(s.io, .awake);
-        if (!force and !resized and s.shown and s.last_render.durationTo(now).toNanoseconds() < 250_000_000) return;
+        if (!force and !resized and (s.shown or (s.heatstrip and s.last_render.nanoseconds != s.started.nanoseconds)) and
+            s.last_render.durationTo(now).toNanoseconds() < 250_000_000) return;
         s.last_render = now;
+        if (s.heatstrip) {
+            const cols, const rows = term.dimensions(.stderr());
+            s.renderHeatstrip(now, cols, rows);
+            return;
+        }
         const size = term.winsize(.stderr()) orelse term.WinSize{ .cols = 0, .rows = 0 };
         const rows: ?u16 = if (s.sticky_signals != null and size.rows >= 4 and size.cols > 0) size.rows else null;
         var line: [384]u8 = undefined;
@@ -344,6 +453,89 @@ pub const Stats = struct {
             try w.print(sticky_draw, .{ n, text[inline_clear.len..] })
         else
             try w.writeAll(text);
+    }
+
+    fn renderHeatstrip(s: *Stats, now: std.Io.Timestamp, cols: usize, rows: usize) void {
+        var buf: [2048]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        s.eraseLive(&w) catch unreachable;
+        s.panel_lines = s.writeHeatstrip(&w, now, cols, rows, term.color.enabled) catch unreachable;
+        std.debug.print("{s}", .{w.buffered()});
+        s.shown = s.panel_lines != 0;
+    }
+
+    fn writeHeatstrip(s: *Stats, w: *std.Io.Writer, now: std.Io.Timestamp, cols: usize, rows: usize, color: bool) !usize {
+        const width = @min(cols -| 1, 79);
+        const height = @min(rows -| 1, 10);
+        if (width == 0 or height == 0) return 0;
+        const rate = s.rates(now);
+        var b1: [32]u8 = undefined;
+        var b2: [32]u8 = undefined;
+        var b3: [32]u8 = undefined;
+        const count = fmtCount(s.records, &b1);
+        const msg_rate = heatRate(rate.records, &b2);
+        const byte_rate = fmtBytes(@intFromFloat(rate.bytes), &b3);
+        const secs = @as(f64, @floatFromInt(s.started.durationTo(now).toNanoseconds())) / 1_000_000_000.0;
+        var buf: [128]u8 = undefined;
+        const badge = switch (s.rebalance_state) {
+            .none => "",
+            inline else => |state| "[" ++ @tagName(state) ++ "] ",
+        };
+        const header = try std.fmt.bufPrint(&buf, "{s}{s} msgs  {s} msg/s  {s}/s  {d:.1}s", .{ badge, count, msg_rate, byte_rate, secs });
+        const name, const ellipsis = fitTopic(s.topic, width -| (header.len + 2));
+        if (name.len > 0) try w.print("{s}{s}  ", .{ name, ellipsis });
+        try w.print("{s}\r\n", .{header[0..@min(width, header.len)]});
+
+        const total = s.partitions.items.len;
+        const shown_count = @min(total, height -| (if (total < height) @as(usize, 1) else 2));
+        var peak: f64 = 0;
+        for (s.partitions.items) |p| peak = @max(peak, p.last_rate);
+        for (s.partitions.items[0..shown_count]) |p| try s.writePartition(w, p, width, peak, color);
+        if (shown_count == total or height == 1) return 1 + shown_count;
+        const more = try std.fmt.bufPrint(&buf, "+{d} more", .{total - shown_count});
+        try w.print("{s}\r\n", .{more[0..@min(width, more.len)]});
+        return 2 + shown_count;
+    }
+
+    fn heatRate(rate: f64, buf: []u8) []const u8 {
+        if (rate > 0 and rate < 1) return "<1";
+        return fmtCount(@intFromFloat(rate), buf);
+    }
+
+    fn writePartition(s: *const Stats, w: *std.Io.Writer, p: PartitionStat, width: usize, peak: f64, color: bool) !void {
+        var label_buf: [16]u8 = undefined;
+        const label = try std.fmt.bufPrint(&label_buf, "p{d}", .{p.pidx});
+        var detail_buf: [64]u8 = undefined;
+        const total: f64 = @floatFromInt(s.records);
+        const share = if (total == 0) 0 else @as(f64, @floatFromInt(p.records)) / total;
+        const hot = s.mode == .produce and s.partitions.items.len > 1 and s.records >= 10 and
+            share * @as(f64, @floatFromInt(s.partitions.items.len)) >= 2;
+        const stalled = s.mode == .consume and p.stalled_windows > 0;
+        var lag_buf: [32]u8 = undefined;
+        const detail = switch (s.mode) {
+            .produce => try std.fmt.bufPrint(&detail_buf, "{d:.1}%{s}", .{ share * 100, if (hot) " HOT" else "" }),
+            .consume => try std.fmt.bufPrint(&detail_buf, "lag {s}{s}", .{
+                if (p.lag) |lag| fmtCount(@intCast(lag), &lag_buf) else "-", if (stalled) " STALLED" else "",
+            }),
+        };
+        var rate_buf: [32]u8 = undefined;
+        var tail_buf: [112]u8 = undefined;
+        const tail = try std.fmt.bufPrint(&tail_buf, "{s} msg/s  {s}", .{ heatRate(p.last_rate, &rate_buf), detail });
+        const ratio = if (peak == 0) 0 else p.last_rate / peak;
+        const bar_width = @min(16, width -| (label.len + tail.len + 3));
+        const filled: usize = @intFromFloat(@ceil(ratio * @as(f64, @floatFromInt(bar_width))));
+        const heat = if (hot or stalled) term.red else if (ratio >= 0.75) term.yellow else term.cyan;
+        try w.writeAll(label[0..@min(width, label.len)]);
+        if (bar_width > 0) {
+            try w.writeAll("  ");
+            if (color) try w.writeAll(heat);
+            for (0..filled) |_| try w.writeAll("█");
+            if (color) try w.writeAll(term.reset);
+            for (filled..bar_width) |_| try w.writeAll(" ");
+        }
+        const room = width -| (label.len + if (bar_width > 0) bar_width + 2 else 0);
+        if (room > 1) try w.print(" {s}", .{tail[0..@min(tail.len, room - 1)]});
+        try w.writeAll("\r\n");
     }
 
     fn progressLine(s: *Stats, line: []u8, now: std.Io.Timestamp, cols: usize) error{NoSpaceLeft}![]const u8 {
@@ -680,6 +872,102 @@ pub const Stats = struct {
         }
     }
 };
+
+test "produce heatstrip includes cold partitions and flags skew" {
+    var s = Stats.init(std.testing.io, "events", true);
+    defer s.deinit();
+    s.heatstrip = true;
+    s.initPartitions(3);
+    s.addPartition(1, 10, 80);
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const now = s.started.addDuration(.fromMilliseconds(1000));
+    try std.testing.expectEqual(4, try s.writeHeatstrip(&w, now, 80, 24, false));
+    try std.testing.expect(std.mem.startsWith(u8, w.buffered(), "events  10 msgs  10 msg/s  80 B/s  1.0s\r\np0 "));
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "p1  █") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "100.0% HOT\r\np2 ") != null);
+    try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "0 msg/s  0.0%\r\n"));
+}
+
+test "consume heatstrip reports lag, stalls, and group state" {
+    var s = Stats.init(std.testing.io, "events", true);
+    defer s.deinit();
+    s.heatstrip = true;
+    s.mode = .consume;
+    s.rebalance_state = .awaiting;
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try std.testing.expectEqual(1, try s.writeHeatstrip(&w, s.started, 80, 24, false));
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "[awaiting] 0 msgs") != null);
+
+    s.setAssignedPartitions(&.{ 5, 2, 1 });
+    s.notePartitionLag(2, 1000);
+    s.notePartitionLag(5, 0);
+    s.addPartition(5, 4, 32);
+    s.rebalance_state = .stable;
+    w.end = 0;
+    const now = s.started.addDuration(.fromMilliseconds(1000));
+    try std.testing.expectEqual(4, try s.writeHeatstrip(&w, now, 80, 24, false));
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "[stable]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "lag -\r\np2 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "lag 1.0k STALLED\r\np5 ") != null);
+    try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "4 msg/s  lag 0\r\n"));
+
+    s.setAssignedPartitions(&.{2});
+    s.addPartition(2, 1, 8);
+    w.end = 0;
+    try std.testing.expectEqual(2, try s.writeHeatstrip(&w, now.addDuration(.fromMilliseconds(1000)), 80, 24, false));
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "STALLED") == null);
+}
+
+test "heatstrip respects terminal dimensions with color and Unicode bars" {
+    var s = Stats.init(std.testing.io, "a-very-long-topic-name-that-must-be-clipped", true);
+    defer s.deinit();
+    s.heatstrip = true;
+    s.initPartitions(32);
+    s.addPartition(0, 20, 80);
+    var buf: [1024]u8 = undefined;
+    const now = s.started.addDuration(.fromMilliseconds(500));
+    for ([_]usize{ 1, 2, 18, 40, 60, 120 }) |cols| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try std.testing.expectEqual(if (cols == 1) @as(usize, 0) else 4, try s.writeHeatstrip(&w, now, cols, 5, true));
+        if (cols >= 40) {
+            try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "+30 more\r\n"));
+            try std.testing.expect(std.mem.indexOf(u8, w.buffered(), term.red ++ "█") != null);
+        }
+        var lines = std.mem.splitSequence(u8, w.buffered(), "\r\n");
+        while (lines.next()) |line| {
+            var remaining = line;
+            var width: usize = 0;
+            while (std.mem.indexOfScalar(u8, remaining, 0x1b)) |start| {
+                width += try std.unicode.utf8CountCodepoints(remaining[0..start]);
+                const end = std.mem.indexOfScalarPos(u8, remaining, start, 'm').?;
+                remaining = remaining[end + 1 ..];
+            }
+            width += try std.unicode.utf8CountCodepoints(remaining);
+            try std.testing.expect(width < cols);
+        }
+    }
+}
+
+test "clearLine erases all heatstrip rows and resets the cursor to the first" {
+    var s = Stats.init(std.testing.io, "events", true);
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    s.shown = true;
+    s.panel_lines = 3;
+    try s.eraseLive(&w);
+    try std.testing.expectEqualStrings("\r\x1b[3A\x1b[2K\x1b[1B\x1b[2K\x1b[1B\x1b[2K\x1b[2A", w.buffered());
+    try std.testing.expectEqual(0, s.panel_lines);
+    try std.testing.expect(!s.shown);
+    w.end = 0;
+    try s.eraseLive(&w);
+    try std.testing.expectEqualStrings("", w.buffered());
+    s.shown = true;
+    s.panel_lines = 1;
+    try s.eraseLive(&w);
+    try std.testing.expectEqualStrings("\r\x1b[1A\x1b[2K", w.buffered());
+}
 
 test "formats counts and bytes" {
     var count: [32]u8 = undefined;

@@ -215,6 +215,11 @@ pub fn columns(file: std.Io.File) ?u16 {
     return if (size.cols == 0) null else size.cols;
 }
 
+pub fn dimensions(file: std.Io.File) struct { u16, u16 } {
+    const size = winsize(file) orelse return .{ 80, 24 };
+    return .{ if (size.cols == 0) 80 else size.cols, if (size.rows == 0) 24 else size.rows };
+}
+
 fn appendStyled(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, enabled: bool, code: []const u8, text: []const u8) !void {
     if (enabled) try out.appendSlice(alloc, code);
     try out.appendSlice(alloc, text);

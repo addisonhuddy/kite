@@ -187,6 +187,7 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             .leader = p.leader,
             .offset = if (opts.start == .offset) opts.offset else -1,
         });
+        if (opts.stats) |s| s.notePartitionLag(p.index, null);
     }
     if (cursors.items.len == 0) return error.PartitionNotFound;
 
@@ -548,6 +549,9 @@ const GroupSession = struct {
 
     fn heartbeatSucceeded(s: *GroupSession) void {
         s.recovery_deadline = null;
+        if (s.opts.stats) |display| {
+            if (s.assignment_seen and !s.heartbeat_due) display.setRebalanceState(.stable);
+        }
     }
 
     fn idleDeadline(s: *GroupSession) ?std.Io.Timestamp {
@@ -748,6 +752,10 @@ const GroupSession = struct {
         s.position_leader = null;
         s.position_fetch_due = false;
         s.stale_retries = 0;
+        if (s.opts.stats) |display| {
+            display.setAssignedPartitions(&.{});
+            display.setRebalanceState(.awaiting);
+        }
         s.c.vlog("group '{s}': fenced; rejoining", .{s.opts.group.?});
     }
 
@@ -1065,6 +1073,12 @@ const GroupSession = struct {
         }
         const topic_changed = !std.mem.eql(u8, &prev_topic_id, &s.c.topic_id);
         if (!topic_changed and !assignmentChanged(s.owned.items, assigned)) return;
+        if (s.opts.stats) |display| if (display.hasHeatstrip()) {
+            const revoking = for (s.owned.items) |cursor| {
+                if (topic_changed or std.mem.indexOfScalar(i32, assigned, cursor.pidx) == null) break true;
+            } else false;
+            display.setRebalanceState(if (revoking) .revoking else .rebalancing);
+        };
         var next: std.ArrayList(Cursor) = .empty;
         defer next.deinit(s.c.alloc);
         for (assigned) |p| {
@@ -1105,6 +1119,11 @@ const GroupSession = struct {
             };
         }
         std.mem.swap(std.ArrayList(Cursor), &s.owned, &next);
+        if (s.opts.stats) |display| {
+            if (topic_changed) display.setAssignedPartitions(&.{});
+            display.setAssignedPartitions(assigned);
+            display.setRebalanceState(.rebalancing);
+        }
         s.positions_pending_initial = false;
         for (s.owned.items) |cursor| if (cursor.awaiting_position and !cursor.offsets_fetched) {
             s.positions_pending_initial = true;
@@ -2213,7 +2232,7 @@ test "read-committed fetch with records and no last stable offset fails closed" 
     try e.compactArrayLen(1);
     try e.i32v(0);
     try e.i16v(0);
-    try e.i64v(1);
+    try e.i64v(4);
     try e.i64v(-1);
     try e.i64v(0);
     try e.compactArrayLen(0);
@@ -2229,17 +2248,24 @@ test "read-committed fetch with records and no last stable offset fails closed" 
     var count: u64 = 0;
     var progress = false;
     var outcomes = [_]FetchOutcome{.retry};
-    var opts: Options = .{ .topic = "t", .group = "g" };
+    var display = stats.Stats.init(std.testing.io, "t", true);
+    defer display.deinit();
+    display.heatstrip = true;
+    display.mode = .consume;
+    var opts: Options = .{ .topic = "t", .group = "g", .stats = &display };
     try std.testing.expectError(error.FetchFailed, decodeFetch(&c, alloc, opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress));
     try std.testing.expectEqualStrings("fetch partition 0: read-committed response with records has invalid last stable offset -1", c.errDetail());
     try std.testing.expectEqualStrings("", out.written());
     try std.testing.expectEqual(@as(i64, 0), cursor.offset);
     try std.testing.expectEqual(@as(?i64, null), pendingCommit(cursor));
+    try std.testing.expectEqual(0, display.partitions.items.len);
 
     opts.isolation = .read_uncommitted;
     _ = try decodeFetch(&c, alloc, opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress);
     try std.testing.expectEqualStrings("record\n", out.written());
     try std.testing.expectEqual(@as(?i64, 1), pendingCommit(cursor));
+    try std.testing.expectEqual(1, display.partitions.items[0].records);
+    try std.testing.expectEqual(@as(?i64, 3), display.partitions.items[0].lag);
 }
 
 test "mixed fetch replies update only each partition's recovery" {
@@ -2267,6 +2293,13 @@ test "mixed fetch replies update only each partition's recovery" {
     var count: u64 = 0;
     var progress = false;
     for ([_][2]i16{ .{ 6, 0 }, .{ 0, 6 }, .{ 0, 0 }, .{ 6, 6 } }) |codes| {
+        var display = stats.Stats.init(c.io, "t", true);
+        defer display.deinit();
+        display.heatstrip = true;
+        display.mode = .consume;
+        display.setAssignedPartitions(&.{ 0, 1, 2 });
+        var opts = session.opts;
+        opts.stats = &display;
         e.reset();
         try e.i32v(0);
         try e.i16v(0);
@@ -2277,8 +2310,8 @@ test "mixed fetch replies update only each partition's recovery" {
         for (codes, 0..) |code, i| {
             try e.i32v(@intCast(i));
             try e.i16v(code);
-            try e.i64v(0);
-            try e.i64v(-1);
+            try e.i64v(8);
+            try e.i64v(4);
             try e.i64v(-1);
             try e.compactArrayLen(0);
             try e.i32v(-1);
@@ -2288,13 +2321,14 @@ test "mixed fetch replies update only each partition's recovery" {
         try e.tagBuffer();
         try e.tagBuffer();
         var outcomes = [_]FetchOutcome{ .retry, .retry };
-        _ = try decodeFetch(&c, alloc, session.opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress);
+        _ = try decodeFetch(&c, alloc, opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress);
         session.owned.items[0].fetch_recovery_deadline = expired;
         session.owned.items[1].fetch_recovery_deadline = null;
         session.owned.items[2].fetch_recovery_deadline = expired;
         try std.testing.expectEqual(codes[0] != 0 or codes[1] != 0, session.applyFetchOutcomes(&parts, &outcomes));
         for (codes, outcomes, 0..) |code, outcome, i| {
             try std.testing.expectEqual(if (code == 0) FetchOutcome.success else FetchOutcome.retry, outcome);
+            try std.testing.expectEqual(if (code == 0) @as(?i64, 8) else null, display.partitions.items[i].lag);
             const deadline = session.owned.items[i].fetch_recovery_deadline;
             if (code == 0) try std.testing.expect(deadline == null) else try std.testing.expectEqual(if (i == 0) expired else now.addDuration(.fromMilliseconds(group_session_assumed_ms)), deadline.?);
         }
@@ -2664,6 +2698,7 @@ fn decodeFetch(
             } else continue;
             const part = parts[part_idx];
             if (code == .offset_out_of_range) {
+                if (opts.stats) |s| s.notePartitionLag(pidx, null);
                 if (part.end_offset != null) continue;
                 const start = part.cursor.offsetResetStart(opts.start) orelse {
                     try reportOffsetRange(c, alloc, opts, part.cursor);
@@ -2731,6 +2766,10 @@ fn decodeFetch(
                 }
             }
             if (part.cursor.offset > previous_offset) part.cursor.position_epoch = batch_epoch;
+            if (opts.stats) |s| s.notePartitionLag(pidx, if (high_watermark >= 0 and part.cursor.offset >= 0)
+                @max(0, high_watermark - part.cursor.offset)
+            else
+                null);
             if (opts.group != null) {
                 // A successful Fetch also completes the offset-only fallback
                 // for brokers without OffsetForLeaderEpoch support.
@@ -2899,7 +2938,7 @@ fn onRecord(ctx: *RecordSink, offset: i64, timestamp_ms: i64, rec: protocol.Reco
     try ctx.out.writeByte('\n');
     ctx.count.* += 1;
     if (ctx.stats) |s| {
-        s.add(1, value.len + if (rec.key) |key| key.len else 0);
+        s.addPartition(ctx.pidx, 1, value.len + if (rec.key) |key| key.len else 0);
         s.noteOffset(ctx.pidx, offset);
     }
     ctx.range.first = ctx.range.first orelse offset;
