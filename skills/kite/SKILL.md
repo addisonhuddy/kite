@@ -42,12 +42,12 @@ Examples use the configured broker and an `events` topic; replace names with the
 | --- | --- |
 | Preview | `kite peek --format json events` starts 10 offsets back per partition and stops after 10 records total or 1 s idle. Not a globally sorted snapshot. |
 | Follow | `kite tail --format json events` starts at the end and follows new records with no idle timeout. |
-| Replay | `kite replay --format json events` starts at the earliest retained offset and stops after 5 s idle. |
+| Replay | `kite replay --format json events` starts at the earliest retained offset. Each fetched record resets the 5 s idle timer, so this is not a point-in-time snapshot and can run indefinitely on an active topic. Add `-n N` to cap records or use an external timeout to cap runtime. |
 | Bound a sample | `kite consume -o start -n 10 --idle 3s --format json events` reads up to 10 records, stopping early after 3 s idle. `-n` alone can wait indefinitely. |
 | List topics | `kite topic list --format json` returns one JSON object per topic; `-a` includes internal topics. |
-| Inspect groups | `kite group list --all --format json` includes classic groups. `kite group describe --format tsv my-group` shows committed offsets, end offsets, lag, and members. Neither changes offsets. |
+| Inspect groups | `kite group list --all --format json` includes classic groups. `kite group describe --format tsv my-group` shows committed offsets, end offsets, lag, and members. End offsets and lag use the high watermark, not the last stable offset, so lag can be nonzero while an open transaction leaves nothing readable in read-committed mode. Neither command changes offsets. |
 
-Consume and its shortcuts write records to stdout; choose an explicit `--format value`, `tsv`, or `json` (JSON Lines) for scripts. Diagnostics, summaries, and live TTY status go to stderr; piped stdout has no ANSI styling. On a foreground terminal, `p` pauses/resumes fetching, `h` toggles the partition heatstrip, and `f` cycles formats only on terminal stdout. `-q` suppresses progress and summaries, not errors. Plain `consume` starts at the end and defaults to 5 s idle on piped/redirected stdout when `--max`, `--idle`, and `--follow` are absent.
+Consume and its shortcuts write records to stdout; choose an explicit `--format value`, `tsv`, or `json` (JSON Lines) for scripts. Diagnostics, summaries, and live TTY status go to stderr; piped stdout has no ANSI styling. Live keys require foreground terminal stderr and are disabled by `-q`: `p` pauses/resumes fetching, `h` toggles the partition heatstrip (disabled under `-v`), and `f` cycles formats only on terminal stdout. `-q` suppresses progress and summaries, not errors. Plain `consume` starts at the end and defaults to 5 s idle on piped/redirected stdout when `--max`, `--idle`, and `--follow` are absent.
 
 ## Produce and manage topics
 
@@ -58,14 +58,14 @@ printf '%s\n' 'hello' | kite produce --require-existing --format value events
 Produce reads stdin and does not write to stdout. Use `--format value` for raw text or raw JSON, `--format tsv` for keyed tab-separated input, `--format json` for JSON Lines envelopes (e.g. `{"key":"1","value":"sale"}`), or `--format csv --key COLUMN` for keyed CSV input. Without `--require-existing`, a missing topic can be created before stdin is read, without prompting in noninteractive runs.
 
 - Create deliberately with `kite topic create --if-not-exists events`.
-- Change settings with `kite topic update --set cleanup.policy=compact events`; `--unset KEY` removes a setting and `-p N` only grows partitions. Growth can remap keys; coordinate draining and restarting producers.
+- Change settings with `kite topic update --set retention.ms=604800000 events`; `--unset KEY` removes a setting and `-p N` only grows partitions. Growth can remap keys; coordinate draining and restarting producers.
 - `kite topic delete -y events` bypasses confirmation and deletes data. Confirm the cluster and topic, and get explicit authorization before deleting or making other mutations.
 
 ## Kafka safety
 
-- For read-only inspection, omit `-g`. `kite consume -g my-group -o start events` joins a Kafka 4.0 consumer group and commits progress after flushing stdout, not after downstream processing. `-o start` applies only where there is no saved offset. Crashes can replay records; don't use an application's group just to preview data.
+- For read-only inspection, omit `-g`. `kite consume -g my-group -o start events` joins a Kafka 4.0 consumer group, resumes valid committed offsets, and commits progress after flushing stdout, not after downstream processing. `-o start` sets the initial position when there is no committed offset and resets to the earliest retained offset if a saved offset is out of range. Crashes can replay records; don't use an application's group just to preview data.
 - Reads are **read committed** by default. Open transactions can keep later records invisible and cause an idle exit with no output. Use `--read-uncommitted` only when you intend to see open and aborted records too.
-- Produce is idempotent by default, but rerunning a command can still duplicate records. Use `--txn ID` to write stdin atomically at EOF; use distinct IDs for concurrent producers. If an interrupt leaves a commit outcome unknown, verify it before retrying.
+- Produce is idempotent by default, but rerunning a command can still duplicate records. `--txn ID` commits records atomically at EOF for read-committed consumers; `--read-uncommitted` can see records while the transaction is open. Without `--require-existing`, topic auto-creation happens outside the transaction. Use distinct IDs for concurrent producers. If an interrupt leaves a commit outcome unknown, verify it before retrying.
 
 ## References
 
