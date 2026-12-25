@@ -14,7 +14,7 @@ const round_arena_retain_limit: usize = 16 << 20;
 const default_follow_metadata_ms = 30_000;
 
 pub const Options = struct {
-    pub const Start = enum { earliest, latest, offset };
+    pub const Start = enum { earliest, latest, offset, relative, time };
     topic: []const u8,
     group: ?[]const u8 = null,
     isolation: protocol.Isolation = .read_committed,
@@ -30,6 +30,7 @@ pub const Options = struct {
     idle_fence: bool = false,
     /// Record output shape; `auto` sniffs keys/headers like the producer.
     format: format_mod.Format = .auto,
+    controls: ?*LiveControls = null,
     stats: ?*stats.Stats = null,
     diagnostics: ?*Diagnostics = null,
     /// Set asynchronously (e.g. by a SIGINT handler) to stop after the
@@ -40,6 +41,41 @@ pub const Options = struct {
     sink_closed: ?*const fn () bool = null,
     /// Colorize record output (keys, headers, JSON syntax) for a terminal.
     color: bool = false,
+};
+
+pub const LiveControls = struct {
+    input: *term.LiveInput,
+    format: format_mod.Format,
+    stdout_tty: bool,
+    paused: bool = false,
+
+    fn poll(controls: *LiveControls, display: ?*stats.Stats) bool {
+        var buf: [32]u8 = undefined;
+        for (controls.input.read(&buf)) |key| {
+            switch (key) {
+                'h' => if (display) |s| s.toggleHeatstrip(),
+                'f' => if (controls.stdout_tty) {
+                    controls.format = switch (controls.format) {
+                        .value => .tsv,
+                        .tsv => .json,
+                        .json, .auto, .csv => .value,
+                    };
+                    if (display) |s| s.clearLine();
+                    std.debug.print("kite: format {s}\n", .{@tagName(controls.format)});
+                },
+                'p' => {
+                    controls.paused = !controls.paused;
+                    if (display) |s| {
+                        s.paused = controls.paused;
+                        s.clearLine();
+                    }
+                    std.debug.print("kite: {s}\n", .{if (controls.paused) "paused" else "resumed"});
+                },
+                else => {},
+            }
+        }
+        return controls.paused;
+    }
 };
 
 pub const Diagnostics = struct {
@@ -127,7 +163,11 @@ pub const Cursor = struct {
 
     fn offsetResetStart(cursor: *const Cursor, start: Options.Start) ?Options.Start {
         if (cursor.discovery_fetch_pending) return .earliest;
-        return if (start == .offset) null else start;
+        return switch (start) {
+            .offset => null,
+            .relative, .time => .earliest,
+            .earliest, .latest => start,
+        };
     }
 };
 
@@ -196,7 +236,7 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     var round_alloc = round_arena.allocator();
 
     if (opts.start != .offset) {
-        try listOffsets(c, &round_arena, opts.topic, cursors.items, opts.start, opts.isolation);
+        try resolveStart(c, &round_arena, cursors.items, opts);
         if (discover and c.partitions.items.len > cursors.items.len)
             try reconcileFollowCursors(c.alloc, round_alloc, &cursors, c.partitions.items);
     }
@@ -213,6 +253,12 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         if (opts.stop) |flag| if (flag.load(.acquire)) break;
         if (opts.max_records) |max| if (count >= max) break;
         if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;
+        if (opts.controls) |controls| if (controls.poll(opts.stats)) {
+            last_record = .now(c.io, .awake);
+            if (opts.stats) |s| s.maybeRender();
+            c.sleep(50);
+            continue;
+        };
         if (opts.idle_ms) |idle| {
             if (retry.started == null and last_record.durationTo(.now(c.io, .awake)).toMilliseconds() >= idle) break;
         }
@@ -228,7 +274,7 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             last_metadata_refresh = .now(c.io, .awake);
         }
         if (opts.follow and !std.mem.eql(u8, &original_id, &c.topic_id)) {
-            c.setErr("topic '{s}' was recreated, restart with -B to read the new topic from the beginning", .{opts.topic});
+            c.setErr("topic '{s}' was recreated, restart with -o start to read the new topic from the beginning", .{opts.topic});
             return error.FetchFailed;
         }
         var progress = false;
@@ -295,6 +341,9 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                 last_record = .now(c.io, .awake);
             }
             if (opts.max_records) |max| if (count >= max) break;
+            if (remaining_leaders.count() != 0) {
+                if (opts.controls) |controls| if (controls.poll(opts.stats)) break :broker_loop;
+            }
         }
         fetch_round +%= 1;
         remaining_leaders.deinit(round_alloc);
@@ -584,7 +633,7 @@ const GroupSession = struct {
         defer arena.deinit();
         var retry: client.Retry = .{};
         while (true) {
-            listOffsetsOnce(s.c, arena.allocator(), s.opts.topic, s.idle_fence.items, .latest, s.opts.isolation, true) catch |err| {
+            listOffsetsOnce(s.c, arena.allocator(), s.opts.topic, s.idle_fence.items, listOffsetTimestamp(.latest), s.opts.isolation, true) catch |err| {
                 if (err != error.RetryFetch) return err;
                 if (!try retry.pauseOrAbort(s.c)) return;
                 s.c.refreshMetadata(s.opts.topic) catch |refresh_err| switch (refresh_err) {
@@ -1073,7 +1122,7 @@ const GroupSession = struct {
         }
         const topic_changed = !std.mem.eql(u8, &prev_topic_id, &s.c.topic_id);
         if (!topic_changed and !assignmentChanged(s.owned.items, assigned)) return;
-        if (s.opts.stats) |display| if (display.hasHeatstrip()) {
+        if (s.opts.stats) |display| if (display.tracksHeatstrip()) {
             const revoking = for (s.owned.items) |cursor| {
                 if (topic_changed or std.mem.indexOfScalar(i32, assigned, cursor.pidx) == null) break true;
             } else false;
@@ -1816,6 +1865,8 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         if (opts.stop) |flag| if (flag.load(.acquire)) break;
         if (opts.max_records) |max| if (count >= max) break;
         if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;
+        const paused = if (opts.controls) |controls| controls.poll(opts.stats) else false;
+        if (paused) session.last_record = .now(c.io, .awake);
         session.checkRecovery() catch {
             if (session.recoveryDeadline()) |deadline| {
                 if (std.Io.Timestamp.now(c.io, .awake).nanoseconds >= deadline.nanoseconds) {
@@ -1876,6 +1927,22 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             };
             commit_retry = .{};
             session.stale_retries = 0;
+            continue;
+        }
+        if (paused) {
+            session.beginRound();
+            session.commit(arena.allocator(), false) catch |err| {
+                if (err == error.WaitHookAborted) continue;
+                if (!session.recoverEpoch(err)) {
+                    exit_error = err;
+                    break;
+                }
+                if (opts.follow) _ = commit_retry.pause(c);
+                continue;
+            };
+            session.stale_retries = 0;
+            session.render();
+            c.sleep(50);
             continue;
         }
         if (session.owned.items.len == 0) {
@@ -2060,9 +2127,61 @@ pub fn listOffsets(
     start: Options.Start,
     isolation: protocol.Isolation,
 ) !void {
+    try listOffsetsAt(c, arena, topic, cursors, listOffsetTimestamp(start), isolation);
+}
+
+fn listOffsetTimestamp(start: Options.Start) i64 {
+    return switch (start) {
+        .earliest => -2,
+        .latest => -1,
+        else => unreachable,
+    };
+}
+
+fn resolveStart(c: *client.Client, arena: *std.heap.ArenaAllocator, cursors: []Cursor, opts: Options) !void {
+    switch (opts.start) {
+        .offset => unreachable,
+        .earliest, .latest => try listOffsets(c, arena, opts.topic, cursors, opts.start, opts.isolation),
+        .relative => {
+            try listOffsets(c, arena, opts.topic, cursors, .latest, opts.isolation);
+            const starts = try std.heap.page_allocator.dupe(Cursor, cursors);
+            defer std.heap.page_allocator.free(starts);
+            for (starts) |*cursor| cursor.offset = -1;
+            try listOffsets(c, arena, opts.topic, starts, .earliest, opts.isolation);
+            for (cursors, starts) |*cursor, start| {
+                cursor.offset = @max(start.offset, cursor.offset + opts.offset);
+                cursor.updateLeader(c);
+            }
+        },
+        .time => {
+            const cutoff = @max(0, std.Io.Timestamp.now(c.io, .real).toMilliseconds() -| opts.offset);
+            try listOffsets(c, arena, opts.topic, cursors, .latest, opts.isolation);
+            const matches = try std.heap.page_allocator.dupe(Cursor, cursors);
+            defer std.heap.page_allocator.free(matches);
+            for (matches) |*cursor| cursor.offset = -1;
+            try listOffsetsAt(c, arena, opts.topic, matches, cutoff, opts.isolation);
+            for (cursors, matches) |*cursor, match| {
+                const end = cursor.offset;
+                cursor.* = match;
+                if (match.offset == no_timestamp_offset) cursor.offset = end;
+            }
+        },
+    }
+}
+
+const no_timestamp_offset = -3;
+
+fn listOffsetsAt(
+    c: *client.Client,
+    arena: *std.heap.ArenaAllocator,
+    topic: []const u8,
+    cursors: []Cursor,
+    timestamp: i64,
+    isolation: protocol.Isolation,
+) !void {
     var retry: client.Retry = .{};
     while (true) {
-        listOffsetsOnce(c, arena.allocator(), topic, cursors, start, isolation, false) catch |err| {
+        listOffsetsOnce(c, arena.allocator(), topic, cursors, timestamp, isolation, false) catch |err| {
             if (err != error.RetryFetch) return err;
             if (!retry.pause(c)) {
                 _ = try c.groupRemainingMs();
@@ -2082,13 +2201,13 @@ fn listOffsetsOnce(
     alloc: std.mem.Allocator,
     topic: []const u8,
     cursors: []Cursor,
-    start: Options.Start,
+    timestamp: i64,
     isolation: protocol.Isolation,
     idle_fence: bool,
 ) !void {
     var leaders: std.AutoHashMapUnmanaged(i32, void) = .empty;
     for (cursors) |cursor| {
-        if (cursor.offset < 0 and !(idle_fence and cursor.offset == failed_idle_fence_offset)) try leaders.put(alloc, cursor.leader, {});
+        if (cursor.offset == -1) try leaders.put(alloc, cursor.leader, {});
     }
     defer leaders.deinit(alloc);
 
@@ -2097,9 +2216,9 @@ fn listOffsetsOnce(
     while (it.next()) |leader_ptr| {
         const leader = leader_ptr.*;
         var parts: std.ArrayListUnmanaged(ListPart) = .empty;
-        for (cursors) |*cursor| if (cursor.offset < 0 and !(idle_fence and cursor.offset == failed_idle_fence_offset) and cursor.leader == leader)
+        for (cursors) |*cursor| if (cursor.offset == -1 and cursor.leader == leader)
             try parts.append(alloc, .{ .pidx = cursor.pidx, .cursor = cursor, .idle_fence = idle_fence });
-        listOffsetsLeader(c, alloc, topic, parts.items, start, isolation) catch |err| {
+        listOffsetsLeaderAt(c, alloc, topic, parts.items, timestamp, isolation) catch |err| {
             if (err == error.RetryFetch) {
                 c.dropNode(leader);
                 needs_retry = true;
@@ -2121,10 +2240,21 @@ fn listOffsetsLeader(
     start: Options.Start,
     isolation: protocol.Isolation,
 ) !void {
+    try listOffsetsLeaderAt(c, alloc, topic, parts, listOffsetTimestamp(start), isolation);
+}
+
+fn listOffsetsLeaderAt(
+    c: *client.Client,
+    alloc: std.mem.Allocator,
+    topic: []const u8,
+    parts: []const ListPart,
+    timestamp: i64,
+    isolation: protocol.Isolation,
+) !void {
     const Ctx = struct {
         topic: []const u8,
         parts: []const ListPart,
-        start: Options.Start,
+        timestamp: i64,
         isolation: protocol.Isolation,
     };
     const body = struct {
@@ -2137,7 +2267,7 @@ fn listOffsetsLeader(
             for (ctx.parts) |part| {
                 try e.i32v(part.pidx);
                 try e.i32v(-1);
-                try e.i64v(if (ctx.start == .earliest) -2 else -1);
+                try e.i64v(ctx.timestamp);
                 try e.tagBuffer();
             }
             try e.tagBuffer();
@@ -2157,7 +2287,7 @@ fn listOffsetsLeader(
     const resp = c.sendRequestAlloc(alloc, conn, protocol.api_key.list_offsets, protocol.version.list_offsets, Ctx{
         .topic = topic,
         .parts = parts,
-        .start = start,
+        .timestamp = timestamp,
         .isolation = isolation,
     }, body) catch |err| {
         c.dropConn(key);
@@ -2195,8 +2325,8 @@ fn listOffsetsLeader(
                 return error.FetchFailed;
             }
             for (parts) |part| {
-                if (part.pidx == pidx and offset >= 0) {
-                    part.cursor.offset = offset;
+                if (part.pidx == pidx and (offset >= 0 or (timestamp >= 0 and offset == -1))) {
+                    part.cursor.offset = if (offset < 0) no_timestamp_offset else offset;
                     part.cursor.position_epoch = -1;
                     part.cursor.validate_position = false;
                     resolved += 1;
@@ -2737,7 +2867,7 @@ fn decodeFetch(
                     .min_offset = part.cursor.offset,
                     .range = &range,
                     .stats = opts.stats,
-                    .format = opts.format,
+                    .format = if (opts.controls) |controls| controls.format else opts.format,
                     .topic = opts.topic,
                     .pidx = pidx,
                     .color = opts.color,
@@ -3065,6 +3195,75 @@ test "offset reset evicts the ListOffsets socket after timeout or EOF and reconn
         try retry.await(io);
         try std.testing.expectEqual(@as(i64, reset_offset), cursor.offset);
     }
+}
+
+test "timestamp misses fall back to end before a concurrent append" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const host = "127.0.0.1";
+    const broker = 1;
+    const FakeBroker = struct {
+        fn serve(peer: *std.Io.net.Stream) !void {
+            var rbuf: [256]u8 = undefined;
+            var wbuf: [256]u8 = undefined;
+            var r = peer.reader(io, &rbuf);
+            var w = peer.writer(io, &wbuf);
+            var e = Encoder.init(alloc);
+            defer e.deinit();
+            for (0..2) |request| {
+                var buf: [128]u8 = undefined;
+                const len = try r.interface.takeInt(u32, .big);
+                const body = try r.interface.readSliceShort(buf[0..len]);
+                try std.testing.expectEqual(len, body);
+                try std.testing.expectEqual(protocol.api_key.list_offsets, std.mem.readInt(i16, buf[0..2], .big));
+                const ts = std.mem.readInt(i64, buf[len - 11 ..][0..8], .big);
+                // The log end grows from 7 to 8 between requests, while
+                // neither lookup has a record matching the timestamp.
+                const offset: i64 = if (ts == -1) 7 + @as(i64, @intCast(request)) else -1;
+                e.reset();
+                try e.i32v(std.mem.readInt(i32, buf[4..8], .big));
+                try e.tagBuffer();
+                try e.i32v(0);
+                try e.compactArrayLen(1);
+                try e.compactString("t");
+                try e.compactArrayLen(1);
+                try e.i32v(0);
+                try e.i16v(0);
+                try e.i64v(-1);
+                try e.i64v(offset);
+                try e.i32v(0);
+                try e.tagBuffer();
+                try e.tagBuffer();
+                try e.tagBuffer();
+                try w.interface.writeInt(u32, @intCast(e.written().len), .big);
+                try w.interface.writeAll(e.written());
+                try w.interface.flush();
+            }
+        }
+    };
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+    var c = client.Client.init(alloc, io, &env, &cfg);
+    defer c.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const addr = try std.Io.net.IpAddress.parseIp4(host, 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    try c.conns.ensureUnusedCapacity(alloc, 1);
+    const conn = try transport.connect(io, alloc, &env, host, port, null, null);
+    conn.list_offsets_supported = true;
+    c.conns.putAssumeCapacity(client.Client.connKey(broker, 0), conn);
+    var peer = try server.accept(io);
+    defer peer.close(io);
+    var job = try io.concurrent(FakeBroker.serve, .{&peer});
+    defer job.cancel(io) catch {};
+    var cursors = [_]Cursor{.{ .pidx = 0, .leader = broker, .offset = -1 }};
+    try resolveStart(&c, &arena, &cursors, .{ .topic = "t", .start = .time });
+    try job.await(io);
+    try std.testing.expectEqual(@as(i64, 7), cursors[0].offset);
 }
 
 fn reportOffsetRange(c: *client.Client, alloc: std.mem.Allocator, opts: Options, cursor: *Cursor) !void {

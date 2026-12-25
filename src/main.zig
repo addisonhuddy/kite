@@ -40,11 +40,13 @@ fn out(comptime fmt: []const u8, args: anytype) void {
 
 /// Live stderr status line to erase before printing a fatal error.
 var live_stats: ?*stats_mod.Stats = null;
+var live_input: ?*term.LiveInput = null;
 
 /// Active transactional client to abort before exiting on a fatal error.
 var active_txn: ?*client.Client = null;
 
 fn fatalExit(code: u8, comptime fmt: []const u8, args: anytype) noreturn {
+    restoreLiveInput();
     if (live_stats) |s| s.clearLine();
     if (active_txn) |c| {
         active_txn = null;
@@ -172,14 +174,18 @@ pub fn main(init: std.process.Init) !void {
             showHelpPage(init, alloc, if (command) |cmd| cmd.helpPage() else cli_args.overview_help);
             return;
         },
+        .action_help => |page| {
+            showHelpPage(init, alloc, page);
+            return;
+        },
         .version => {
             writeText(init, std.Io.File.stdout(), "kite " ++ cli_args.version ++ "\n");
             return;
         },
     };
     switch (command_args.command) {
-        .consume => {
-            runConsume(init, command_args.rest, alloc);
+        .consume, .tail, .peek, .replay => {
+            runConsume(init, command_args.command, command_args.rest, alloc);
             return;
         },
         .cluster => {
@@ -1161,14 +1167,14 @@ test "consume hint arguments preserve explicit connection options" {
     try std.testing.expectEqualStrings("'sales group' @staging --bootstrap '[::1]:9092,localhost:9092' --config 'broker'\\''s config.yaml'", args);
 }
 
-fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.Allocator) noreturn {
-    const parsed = cli_args.parseConsume(alloc, args);
+fn runConsume(init: std.process.Init, command: cli_args.Command, args: []const []const u8, alloc: std.mem.Allocator) noreturn {
+    const parsed = cli_args.parseConsumeCommand(alloc, command, args);
     const consume = switch (parsed) {
         .help => {
-            showHelpPage(init, alloc, cli_args.consume_help);
+            showHelpPage(init, alloc, command.helpPage());
             std.process.exit(0);
         },
-        .err => |message| parseFatal(init, message, cli_args.consume_usage),
+        .err => |message| parseFatal(init, message, if (command == .consume) cli_args.consume_usage else cli_args.errCat(alloc, &.{ "Usage: kite ", @tagName(command), " [OPTIONS] [@CLUSTER] TOPIC\n" })),
         .ok => |value| value,
     };
     const topic_name = consume.topic;
@@ -1187,7 +1193,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     connectAndResolve(&cli, alloc, topic_name, "read", target, .fail);
 
     const stdout_tty = std.Io.File.stdout().isTty(init.io) catch false;
-    const stdout_color = term.detect(init.io, std.Io.File.stdout(), init.environ_map);
+    const stdout_color = stdout_tty and term.detect(init.io, std.Io.File.stdout(), init.environ_map);
     const stderr_tty = std.Io.File.stderr().isTty(init.io) catch false;
     // An explicit record cap or --follow disables the default piped idle bound.
     const idle_ms: ?u64 = if (consume.follow)
@@ -1219,7 +1225,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
     stats.waiting = if (consume.group != null) .group_assignment else switch (consume.start) {
         .latest => .latest,
         .earliest => .earliest,
-        .offset => .offset,
+        .offset, .relative, .time => .offset,
     };
     if (verbose) {
         var line: [128]u8 = undefined;
@@ -1228,6 +1234,18 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         std.debug.print("kite: consuming '{s}'{s}\n", .{ topic_name, w.buffered() });
     }
     installSignalHandlers();
+    const tty = if (!quiet and consume.max_records != 0 and stderr_tty) openConfirmTerminal(init.io) else null;
+    const input_file: ?std.Io.File = if (tty) |file| file else if (!quiet and consume.max_records != 0 and stderr_tty and
+        (std.Io.File.stdin().isTty(init.io) catch false)) .stdin() else null;
+    var input = if (input_file) |file| term.LiveInput.init(file.handle) else null;
+    var controls: consumer.LiveControls = undefined;
+    if (input) |*keys| {
+        live_input = keys;
+        stats.live_heatstrip = true;
+        controls = .{ .input = keys, .format = consume.common.format, .stdout_tty = stdout_tty };
+        installLiveSuspendHandler();
+        std.posix.sigaction(.CONT, &.{ .handler = .{ .handler = onLiveContinue }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
+    }
     if (consume.max_records != 0 and !stdoutClosed()) stats.maybeRender();
     var diagnostics: consumer.Diagnostics = .{};
     const consumed = consumer.run(&cli, .{
@@ -1242,6 +1260,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         .idle_ms = idle_ms,
         .idle_fence = consume.idle_ms != null,
         .format = consume.common.format,
+        .controls = if (input != null) &controls else null,
         .stats = &stats,
         .diagnostics = &diagnostics,
         .stop = &interrupted,
@@ -1254,6 +1273,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         error.GroupNotFound => missingGroup(alloc, target, consume.group.?),
         error.OffsetOutOfRange => fatalErr(&cli, "cannot start consuming"),
         error.WriteFailed => {
+            restoreLiveInput();
             const write_err = stdout.err orelse error.Unexpected;
             if (write_err == error.BrokenPipe or stdoutClosed()) {
                 stats.clearLine();
@@ -1265,6 +1285,8 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         error.FinalCommitFailed => fatalErr(&cli, "final commit failed"),
         else => fatalErr(&cli, "consume failed"),
     };
+    restoreLiveInput();
+    if (tty) |file| file.close(init.io);
     stats.beforeOutput();
     stdout.flush() catch |err| switch (err) {
         error.BrokenPipe => {
@@ -1341,7 +1363,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
             if (diagnostics.saved or ((diagnostics.fresh or diagnostics.saved_offsets_reset) and consume.start == .latest)) {
                 const preview_args = consumeHintArgs(alloc, topic_name, consume.common) catch fatal("out of memory", .{});
                 const isolation_arg = if (consume.isolation == .read_uncommitted) " --read-uncommitted" else "";
-                note("preview history without changing group offsets: kite consume -B -n 10 --idle 3s {s}{s}", .{ preview_args, isolation_arg });
+                note("preview history without changing group offsets: kite consume -o start -n 10 --idle 3s {s}{s}", .{ preview_args, isolation_arg });
             }
             if (diagnostics.pending) {
                 if (diagnostics.unstable_commit)
@@ -1350,7 +1372,7 @@ fn runConsume(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
                     note("some assigned partitions did not resolve their starting offsets", .{});
             }
         } else if (!stats.live and consume.start == .latest) {
-            note("no records arrived; consume starts at the latest offset, use -B to read existing records", .{});
+            note("no records arrived; consume starts at the latest offset, use -o start to read existing records", .{});
         }
         if (std.mem.eql(u8, reason, "idle timeout") and diagnostics.hidden_records)
             note("open transactions are hiding records; use --follow to wait for them to resolve", .{});
@@ -1554,8 +1576,8 @@ fn updateErr(cli: *client.Client, alloc: std.mem.Allocator, target: ErrorTarget,
 
 fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.Allocator) noreturn {
     const opts = switch (cli_args.parseGroup(alloc, args)) {
-        .help => {
-            showHelpPage(init, alloc, cli_args.group_help);
+        .help => |page| {
+            showHelpPage(init, alloc, page);
             std.process.exit(0);
         },
         .err => |m| parseFatal(init, m, cli_args.group_usage),
@@ -1962,8 +1984,8 @@ test "group lag handles missing and truncated offsets" {
 fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.Allocator) noreturn {
     const parsed = cli_args.parseTopic(alloc, args);
     const topic = switch (parsed) {
-        .help => {
-            showHelpPage(init, alloc, cli_args.topic_help);
+        .help => |page| {
+            showHelpPage(init, alloc, page);
             std.process.exit(0);
         },
         .err => |message| parseFatal(init, message, cli_args.topic_usage),
@@ -2569,6 +2591,27 @@ fn stdoutClosed() bool {
 
 fn onInterrupt(_: std.posix.SIG) callconv(.c) void {
     interrupted.store(true, .release);
+}
+
+fn restoreLiveInput() void {
+    if (live_input) |input| input.restore();
+    live_input = null;
+}
+
+fn installLiveSuspendHandler() void {
+    std.posix.sigaction(.TSTP, &.{ .handler = .{ .handler = onLiveSuspend }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
+}
+
+fn onLiveSuspend(_: std.posix.SIG) callconv(.c) void {
+    if (live_input) |input| input.restore();
+    if (live_stats) |stats| stats.invalidateLive();
+    std.posix.sigaction(.TSTP, &.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
+    std.posix.raise(.TSTP) catch {};
+}
+
+fn onLiveContinue(_: std.posix.SIG) callconv(.c) void {
+    installLiveSuspendHandler();
+    if (live_input) |input| input.activate();
 }
 
 /// SIGINT/SIGTERM request a graceful stop (summary still printed); SIGPIPE

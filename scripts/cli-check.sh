@@ -53,6 +53,8 @@ cmp -s "$TMP/root-help.out" "$TMP/root-short-help.out" || {
     exit 1
 }
 run_case consume-help 0 nonempty empty consume --help
+grep -q -- '--heatstrip.*live partition activity' "$TMP/consume-help.out"
+grep -q -- 'h  Show or hide the partition heatstrip' "$TMP/consume-help.out"
 grep -q -- '--max MAX.*can wait indefinitely' "$TMP/consume-help.out" &&
     grep -q -- 'Pair with --idle 3s to bound empty reads' "$TMP/consume-help.out" || {
     echo "FAIL consume help omits how --max affects idle waits"
@@ -95,7 +97,7 @@ if command -v fish >/dev/null; then
     echo "PASS fish quickstart syntax"
 fi
 grep -Fq -- 'kite produce --format value events' "$TMP/produce-help.out" &&
-    grep -Fq -- 'kite produce --json events' "$TMP/produce-help.out" || {
+    grep -Fq -- 'kite produce --format json events' "$TMP/produce-help.out" || {
     echo "FAIL produce help omits raw JSON or JSON envelope example"; exit 1
 }
 for text in 'If stderr is a terminal and /dev/tty is available' \
@@ -112,6 +114,18 @@ run_case topic-help 0 nonempty empty topic --help
 run_case group-help 0 nonempty empty group --help
 run_case group-list-help 0 nonempty empty group list --help
 run_case group-describe-help 0 nonempty empty group describe --help
+for action in list create delete update; do
+    run_case "topic-$action-help" 0 nonempty empty topic "$action" --help
+    grep -q "^Usage: kite topic $action " "$TMP/topic-$action-help.out"
+done
+grep -q '^Usage: kite group describe ' "$TMP/group-describe-help.out"
+! grep -q -- '--all' "$TMP/group-describe-help.out"
+for verb in tail peek replay; do
+    run_case "$verb-help" 0 nonempty empty "$verb" --help
+    grep -q '^Core:' "$TMP/$verb-help.out"
+    grep -q '^Advanced/Protocol:' "$TMP/$verb-help.out"
+    ! grep -Eq -- '(^| )(-B|--json|--csv|--from-beginning|-t)( |,|$)' "$TMP/$verb-help.out"
+done
 run_case group-missing-name 1 empty "missing GROUP" group describe
 run_case group-unknown-action 1 empty "want list or describe" group reset
 run_case group-describe-all 1 empty "kite: --all is only valid for group list" group describe g --all
@@ -155,7 +169,11 @@ cmp "$TMP/root-help.out" "$TMP/leading-help-unknown-command.out"
             case "$flag" in
                 -h|--help)
                     run_case "$name" 0 nonempty empty "$flag" "${command[@]}"
-                    cmp "$TMP/${command[0]}-help.out" "$TMP/$name.out"
+                    help_page=${command[0]}
+                    if [ "$help_page" = topic ]; then
+                        help_page="topic-${command[1]}"
+                    fi
+                    cmp "$TMP/$help_page-help.out" "$TMP/$name.out"
                     ;;
                 -V|--version)
                     run_case "$name" 1 empty "kite: --version does not take arguments" "$flag" "${command[@]}"
@@ -188,16 +206,16 @@ run_case unknown-option 1 empty "kite: unknown option '--bogus'" produce --bogus
 run_case missing-header 1 empty "kite: -H requires a value" produce -H
 run_case malformed-header 1 empty "kite: malformed header 'nocolon'" produce -H nocolon demo
 run_case missing-key 1 empty "kite: --key requires a value" produce --key
-run_case key-without-csv 1 empty "kite: --key requires --csv" produce --key id demo
+run_case key-without-csv 1 empty "kite: --key requires --format csv" produce --key id demo
 run_case missing-txn 1 empty "kite: --txn requires a value" produce --txn
 run_case empty-txn 1 empty "kite: --txn must not be empty" produce --txn= demo
 run_case txn-in-consume 1 empty "kite: '--txn' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --txn tx1 demo
 run_case require-existing-no-topic 1 empty "kite: missing TOPIC" produce --require-existing
 run_case require-existing-in-consume 1 empty "kite: '--require-existing' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --require-existing demo
 run_case extra-topic 1 empty "kite: unexpected argument 'b'" produce a b
-run_case offset-text 1 empty "kite: --offset: 'abc' is not a non-negative integer" consume --offset abc demo
-run_case offset-negative 1 empty "kite: --offset: '-1' is not a non-negative integer" consume --offset -1 demo
-run_case offset-overflow 1 empty "kite: --offset: '99999999999999999999' is not a non-negative integer" consume --offset 99999999999999999999 demo
+run_case offset-text 1 empty "kite: --offset: invalid position 'abc'" consume --offset abc demo
+run_case offset-negative 1 empty "kite: --offset: invalid position '-1x'" consume --offset -1x demo
+run_case offset-overflow 1 empty "kite: --offset: invalid position '99999999999999999999'" consume --offset 99999999999999999999 demo
 run_case partition-text 1 empty "kite: --partition: 'x' is not a non-negative integer" consume --partition x demo
 run_case count-text 1 empty "kite: -n: 'x' is not a non-negative integer" consume -n x demo
 run_case timeout-negative 1 empty "kite: -t: '-5' is not a duration (want e.g. 3000, 3s, 500ms, 1m)" consume -t -5 demo
@@ -236,7 +254,7 @@ run_case config-file-missing 1 empty "kite: config file 'nope.properties' not fo
 run_case version 0 nonempty empty --version
 run_case version-short 0 nonempty empty -V
 run_case version-extra 1 empty "unknown option '--bogus'" --version --bogus
-run_case option-looking-value 1 empty "requires --csv" produce --key -c demo
+run_case option-looking-value 1 empty "requires --format csv" produce --key -c demo
 
 # -b / BOOTSTRAP_SERVERS bypass the properties-file search entirely and
 # reach the connect step (which fails fast against a closed port).
