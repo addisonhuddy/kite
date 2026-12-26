@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/main/install.sh |
 kite --version
 ```
 
-To pin v0.6.1, pass `--version v0.6.1` after `sh -s --`.
+To pin v0.6.2, pass `--version v0.6.2` after `sh -s --`.
 The installer verifies release checksums. Binaries are available for Linux
 and macOS on x86_64 and arm64. See [Releases](https://github.com/addisonhuddy/kite/releases)
 and [installation options](https://github.com/addisonhuddy/kite/wiki/Installation) for pinned installs,
