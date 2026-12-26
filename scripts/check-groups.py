@@ -12,7 +12,10 @@ import sys
 import termios
 import time
 
-kite, directory = sys.argv[1:]
+kite, directory, *args = sys.argv[1:]
+suite = args[0] if args else "all"
+if len(args) > 1 or suite not in ("all", "membership", "transactions"):
+    sys.exit("usage: check-groups.py KITE LOG_DIR [all|membership|transactions]")
 root = Path(directory)
 workers = []
 
@@ -345,6 +348,33 @@ def check_transaction_isolation():
     print("PASS Kafka transaction isolation, stable latest and group commits", flush=True)
 
 
+def check_transactions():
+    transactional = "kite-group-transactional"
+    run("topic", "create", "-p", "1", transactional)
+    result = subprocess.run([
+        "docker", "exec", "kite-e2e-kafka", "/opt/kafka/bin/kafka-producer-perf-test.sh",
+        "--topic", transactional, "--num-records", "20", "--record-size", "16",
+        "--throughput", "-1", "--transactional-id", "kite-txn-writer",
+        "--transaction-duration-ms", "100", "--producer-props", "bootstrap.servers=localhost:9092",
+    ], text=True, capture_output=True, timeout=90)
+    assert result.returncode == 0, result.stderr
+    records = consume("kite-txn", transactional, "-B", "--idle", "10s")
+    assert len(records) == 20, len(records)
+    description = rows(run("group", "describe", "kite-txn", "--json"))
+    assert len(description) == 1 and description[0]["lag"] == 0, description
+    assert description[0]["end"] > 20, description
+    print("PASS groups transactional control markers commit fetch position and lag zero", flush=True)
+
+    prepare_transaction_fixture()
+    check_transactional_offsets()
+    check_partial_transactional_offsets()
+    check_transaction_isolation()
+
+
+if suite == "transactions":
+    check_transactions()
+    sys.exit(0)
+
 try:
     topic = "kite-group-resume"
     run("topic", "create", "-p", "1", topic)
@@ -474,26 +504,8 @@ try:
     assert [r["offset"] for r in replay] == list(range(64)), [r["offset"] for r in replay]
     print("PASS groups broken pipe replays uncommitted round without skips", flush=True)
 
-    transactional = "kite-group-transactional"
-    run("topic", "create", "-p", "1", transactional)
-    result = subprocess.run([
-        "docker", "exec", "kite-e2e-kafka", "/opt/kafka/bin/kafka-producer-perf-test.sh",
-        "--topic", transactional, "--num-records", "20", "--record-size", "16",
-        "--throughput", "-1", "--transactional-id", "kite-txn-writer",
-        "--transaction-duration-ms", "100", "--producer-props", "bootstrap.servers=localhost:9092",
-    ], text=True, capture_output=True, timeout=90)
-    assert result.returncode == 0, result.stderr
-    records = consume("kite-txn", transactional, "-B", "--idle", "10s")
-    assert len(records) == 20, len(records)
-    description = rows(run("group", "describe", "kite-txn", "--json"))
-    assert len(description) == 1 and description[0]["lag"] == 0, description
-    assert description[0]["end"] > 20, description
-    print("PASS groups transactional control markers commit fetch position and lag zero", flush=True)
-
-    prepare_transaction_fixture()
-    check_transactional_offsets()
-    check_partial_transactional_offsets()
-    check_transaction_isolation()
+    if suite == "all":
+        check_transactions()
 
     result = subprocess.run([
         "docker", "exec", "kite-e2e-kafka", "/opt/kafka/bin/kafka-console-consumer.sh",
