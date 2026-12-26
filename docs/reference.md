@@ -11,6 +11,28 @@ kite supports PLAINTEXT, TLS, and SASL (PLAIN and SCRAM-SHA-256/512).
 For compatible brokers, `kite topic list` requires Metadata v12 after the
 connection handshake. Produce and Fetch are checked for their respective commands.
 
+## Client settings
+
+Set these in a properties file or a cluster config, under the Kafka names.
+
+| Key | Kite default | Java 4.0 default | Notes |
+| --- | --- | --- | --- |
+| `client.id` | `kite` | empty | Sent with every request. |
+| `acks` | `all` | `all` | `0`, `1` or `all`; `0` and `1` need `enable.idempotence=false`. With `0`, a record counts as acknowledged once sent and may be lost. |
+| `linger.ms` | `50` | `5` | Kite override: larger batches for piped input. |
+| `batch.size` | `1048576` | `16384` | Kite override, as above. |
+| `request.timeout.ms` | `30000` | `30000` | |
+| `delivery.timeout.ms` | `120000` | `120000` | Raised to at least `linger.ms` + `request.timeout.ms`. |
+| `retry.backoff.ms` | `100` | `100` | Doubles on each retry, with ±20% jitter. |
+| `retry.backoff.max.ms` | `1000` | `1000` | |
+| `fetch.max.bytes` | `52428800` | `52428800` | Per Fetch response. |
+| `max.partition.fetch.bytes` | `1048576` | `1048576` | Per partition; a larger first batch is still returned. |
+| `auto.commit.interval.ms` | `5000` | `5000` | Minimum gap between group commits; exit and revocation commit at once. |
+
+Consume also defaults to `isolation.level=read_committed` (Java:
+`read_uncommitted`), so aborted and open transactions stay hidden; pass
+`--read-uncommitted` to see them.
+
 ## Topic and group commands
 
 Use `kite group list --format tsv` for headerless output on terminals.
