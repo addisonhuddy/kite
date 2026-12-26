@@ -267,7 +267,15 @@ pub fn main(init: std.process.Init) !void {
     var cli = client.Client.init(std.heap.page_allocator, io, init.environ_map, &cfg);
     cli.operation = .produce;
     const error_target = ErrorTarget.init(&source, produce.common, init.environ_map);
-    connectAndResolve(&cli, alloc, topic, "write", error_target, if (produce.require_existing) .require_existing else .create);
+    const missing: MissingTopic = if (produce.require_existing)
+        .require_existing
+    else if (produce.create)
+        .create
+    else if (cfg.allow_auto_create_topics)
+        .auto_create
+    else
+        .fail;
+    connectAndResolve(&cli, alloc, topic, "write", error_target, missing);
     if (produce.txn) |txn_id| {
         installSignalHandlers();
         cli.initTransaction(txn_id) catch |err| produceFatal(&cli, err);
@@ -1071,11 +1079,8 @@ test "produce creation target names the selected cluster and bootstrap endpoints
     try std.testing.expectEqualStrings("the cluster at broker:9092,[::1]:9092", unnamed);
 }
 
-/// True when a missing topic should be created: automatically when stderr
-/// is not a terminal or /dev/tty cannot be opened, else
-/// only when the user confirms at the /dev/tty prompt.
-fn shouldCreateTopic(cli: *client.Client, topic: []const u8, target: ?[]const u8) bool {
-    const tty = openConfirmTerminal(cli.io) orelse return true;
+fn shouldCreateTopic(cli: *client.Client, topic: []const u8, target: ?[]const u8, without_terminal: bool) bool {
+    const tty = openConfirmTerminal(cli.io) orelse return without_terminal;
     defer tty.close(cli.io);
     const label = formatCreationTarget(cli.alloc, cli.cfg, target) catch oom();
     defer cli.alloc.free(label);
@@ -1085,7 +1090,7 @@ fn shouldCreateTopic(cli: *client.Client, topic: []const u8, target: ?[]const u8
 /// Create the missing topic, then poll metadata until the brokers agree on
 /// its partition->leader table (a fresh topic reports no leader briefly).
 fn createAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget) void {
-    if (!shouldCreateTopic(cli, topic, target.name))
+    if (!shouldCreateTopic(cli, topic, target.name, true))
         fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), " and was not created")});
     // TopicAlreadyExists counts as success: someone else won the race.
     _ = cli.createTopic(topic, .{}) catch |err| switch (err) {
@@ -1132,14 +1137,22 @@ const MissingTopic = enum {
     fail,
     require_existing,
     create,
+    auto_create,
 };
 
 /// Bootstrap and fetch topic metadata, exiting with a mode-aware message.
 fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget, missing: MissingTopic) void {
+    var allow_auto_topic_creation = missing == .auto_create;
+    if (allow_auto_topic_creation) {
+        if (openConfirmTerminal(cli.io)) |tty| {
+            tty.close(cli.io);
+            allow_auto_topic_creation = false;
+        }
+    }
     cli.bootstrap() catch fatalErr(cli, "could not reach any bootstrap server");
     var retry: client.Retry = .{};
     while (true) {
-        cli.refreshMetadata(topic) catch |err| switch (err) {
+        cli.refreshMetadataWithAutoCreate(topic, allow_auto_topic_creation) catch |err| switch (err) {
             error.MetadataUnavailable => {
                 if (retry.pause(cli)) continue;
                 fatalErr(cli, "metadata lookup failed");
@@ -1148,6 +1161,18 @@ fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []con
                 .fail => fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), "")}),
                 .require_existing => fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), " (--require-existing prevents creation)")}),
                 .create => createAndResolve(cli, alloc, topic, access, target),
+                .auto_create => {
+                    if (allow_auto_topic_creation) {
+                        // Kafka also returns UNKNOWN_TOPIC_OR_PARTITION while auto-creation is in flight.
+                        if (retry.pause(cli)) continue;
+                        fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), "")});
+                    }
+                    if (!shouldCreateTopic(cli, topic, target.name, false))
+                        fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), " and was not created")});
+                    allow_auto_topic_creation = true;
+                    retry = .{};
+                    continue;
+                },
             },
             error.TopicAuthorizationFailed => fatal(
                 "not authorized to {s} topic '{s}' (check ACLs for this principal; on managed clusters this is also what a missing topic looks like)",
