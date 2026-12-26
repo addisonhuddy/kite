@@ -1253,14 +1253,15 @@ pub fn leaveGroupResponse(d: *Decoder) ProtoError!ErrorCode {
     return code;
 }
 
-pub fn consumerSubscription(e: *Encoder, topics: []const []const u8) ProtoError!void {
+pub fn consumerSubscription(e: *Encoder, topics: []const []const u8, marker: bool) ProtoError!void {
     try e.i16v(0);
     try e.i32v(std.math.cast(i32, topics.len) orelse return error.Overflow);
     for (topics) |topic| {
         if (topic.len > std.math.maxInt(i16)) return error.Overflow;
         try e.string(topic);
     }
-    try e.i32v(-1);
+    try e.i32v(if (marker) 1 else -1);
+    if (marker) try e.u8v(1);
 }
 
 fn legacyCount(d: *Decoder, min_item_size: usize) ProtoError!usize {
@@ -2159,7 +2160,7 @@ test "classic subscription and range assignment handle topic overlap and empty m
     const a = arena.allocator();
     var e = Encoder.init(a);
     defer e.deinit();
-    try consumerSubscription(&e, &.{ "a", "b" });
+    try consumerSubscription(&e, &.{ "a", "b" }, false);
     try std.testing.expectEqualSlices(u8, "\x00\x00\x00\x00\x00\x02\x00\x01a\x00\x01b\xff\xff\xff\xff", e.written());
     var d = Decoder.init(e.written());
     const names = try readConsumerSubscription(&d, a);

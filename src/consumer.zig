@@ -499,6 +499,7 @@ const GroupSession = struct {
     classic_joining: bool = false,
     classic_member: ?[]const u8 = null,
     classic_topics: []const client.Client.TopicInfo = &.{},
+    classic_subscription_marker: bool = false,
     regex: ?Regex = null,
     last_regex_refresh: std.Io.Timestamp = .zero,
     topic_names: std.AutoHashMapUnmanaged([16]u8, []const u8) = .empty,
@@ -1096,7 +1097,7 @@ const GroupSession = struct {
         const names = try s.classicTopics(alloc, metadata orelse &.{});
         var e = Encoder.init(alloc);
         defer e.deinit();
-        try protocol.consumerSubscription(&e, names);
+        try protocol.consumerSubscription(&e, names, s.classic_subscription_marker);
         const joined = try s.c.joinGroup(alloc, .{
             .group = s.opts.group.?,
             .member_id = s.classic_member orelse "",
@@ -1135,7 +1136,15 @@ const GroupSession = struct {
         if (assigned.len != 0 and metadata == null) metadata = try s.c.listTopics();
         var topic_assignment: std.ArrayList(protocol.TopicAssignment) = .empty;
         for (assigned) |topic| {
-            if (!subscribesTo(names, topic.name)) continue;
+            if (!subscribesTo(names, topic.name)) {
+                if (!s.joined_once and s.opts.group_instance_id != null and !s.classic_subscription_marker) {
+                    s.classic_subscription_marker = true;
+                    s.epoch = joined.generation;
+                    s.last_heartbeat = .now(s.c.io, .awake);
+                    return error.RebalanceInProgress;
+                }
+                continue;
+            }
             const info = classicTopicInfo(metadata.?, topic.name);
             if (info.partitions == 0) continue;
             const id = info.id;
@@ -1186,6 +1195,7 @@ const GroupSession = struct {
         defer freeTopicInfo(s.c, metadata);
         const names = try s.classicTopics(alloc, metadata);
         if (!classicTopicsChanged(s.classic_topics, names, metadata)) return;
+        s.classic_subscription_marker = !s.classic_subscription_marker;
         s.classic_joining = true;
         s.heartbeat_due = true;
     }
