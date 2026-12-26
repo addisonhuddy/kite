@@ -22,8 +22,17 @@ NAME=kite-e2e-kafka
 TIMEOUT=${KITE_E2E_TIMEOUT:-120}
 TMP=$(mktemp -d)
 status=1
+tasks=()
+pids=()
 
 cleanup() {
+    local pid
+    for pid in "${pids[@]}"; do
+        kill -- "-$pid" 2>/dev/null || true
+    done
+    for pid in "${pids[@]}"; do
+        wait "$pid" 2>/dev/null || true
+    done
     rm -rf "$TMP"
     if [ "${KITE_E2E_KEEP:-0}" = 1 ]; then
         echo "keeping container $NAME (KITE_E2E_KEEP=1)"
@@ -39,14 +48,15 @@ trap cleanup EXIT
 
 fail() { echo "FAIL $1"; exit 1; }
 
-tasks=()
-pids=()
 start_task() {
     local name=$1
     shift
-    "$@" </dev/null >"$TMP/$name.log" 2>&1 &
-    tasks+=("$name")
+    # Give each task a process group so cleanup can also stop its children.
+    set -m
+    (set +m; "$@") </dev/null >"$TMP/$name.log" 2>&1 &
     pids+=("$!")
+    set +m
+    tasks+=("$name")
 }
 
 wait_tasks() {
@@ -54,6 +64,7 @@ wait_tasks() {
     for i in "${!pids[@]}"; do
         rc=0
         wait "${pids[i]}" || rc=$?
+        unset 'pids[i]'
         results+=("$rc")
     done
     for i in "${!tasks[@]}"; do
@@ -64,7 +75,6 @@ wait_tasks() {
         fi
     done
     tasks=()
-    pids=()
     [ "$failed" -eq 0 ] || fail "one or more $shard tasks failed"
 }
 
