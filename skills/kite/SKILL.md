@@ -3,7 +3,7 @@ name: kite
 description: Use the kite Kafka CLI to inspect topics, preview or stream records, replay retained history, produce records, manage topics, or check consumer group offsets and lag.
 ---
 
-# kite v0.6.0
+# kite v0.6.1
 
 Use a reachable Apache Kafka 4.0+ broker and credentials authorized for the task. Install the CLI with Homebrew:
 
@@ -11,10 +11,10 @@ Use a reachable Apache Kafka 4.0+ broker and credentials authorized for the task
 brew install addisonhuddy/tap/kite
 ```
 
-Or use the standalone installer to pin v0.6.0:
+Or use the standalone installer to pin v0.6.1:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/v0.6.0/install.sh | sh -s -- --version v0.6.0
+curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/v0.6.1/install.sh | sh -s -- --version v0.6.1
 ```
 
 Verify with `kite --version`. Run `kite --help` or action-specific help such as `kite topic create --help`.
@@ -69,6 +69,6 @@ Produce reads stdin and does not write to stdout. Use `--format value` for raw t
 
 ## References
 
-- [Agent reference (llms.txt)](https://github.com/addisonhuddy/kite/blob/v0.6.0/llms.txt)
-- [Connecting and CLI reference](https://github.com/addisonhuddy/kite/blob/main/docs/reference.md) and [config examples](https://github.com/addisonhuddy/kite/tree/v0.6.0/examples/config)
+- [Agent reference (llms.txt)](https://github.com/addisonhuddy/kite/blob/v0.6.1/llms.txt)
+- [Connecting and CLI reference](https://github.com/addisonhuddy/kite/blob/main/docs/reference.md) and [config examples](https://github.com/addisonhuddy/kite/tree/v0.6.1/examples/config)
 - [Consuming](https://github.com/addisonhuddy/kite/blob/main/docs/consuming.md) and [producing](https://github.com/addisonhuddy/kite/blob/main/docs/producing.md)
