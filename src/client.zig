@@ -2453,6 +2453,20 @@ pub const Client = struct {
         return waiting;
     }
 
+    /// produceDrainReady, then retry anything it had to leave behind: with
+    /// stdin quiet, nothing else would resend it before its delivery timeout.
+    pub fn produceIdle(c: *Client, topic: []const u8) !bool {
+        const waiting = try c.produceDrainReady(topic);
+        for (c.outstanding.items) |o| {
+            if (o.corr >= 0) {
+                if (c.conns.get(o.ckey)) |conn| if (conn.responseStatus() != .failed) continue;
+            }
+            try c.produceDrain(topic);
+            return false;
+        }
+        return waiting;
+    }
+
     /// Receive responses for the oldest outstanding requests while
     /// outstanding_bytes exceeds `floor` (floor 0 drains all), then retry
     /// retriable partitions. Requests left outstanding stay in flight so the
@@ -2601,6 +2615,7 @@ pub const Client = struct {
             }
             budget.started = oldest;
             if (!budget.pause(c)) break;
+            if (c.produce_stop) |flag| if (flag.load(.acquire)) return error.Interrupted;
             c.produce_retries += retry.items.len;
             c.vlog("retrying {d} batch(es) after metadata refresh", .{retry.items.len});
             {
@@ -3337,6 +3352,28 @@ const MockProduce = struct {
         c.control = try m.connect(env);
     }
 };
+
+test "an idle producer resends a rejected batch without more input" {
+    const alloc = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{}, .retry_backoff_ms = 1 };
+    var mock = try MockProduce.init(.{ .rejections = .{ 1, 0 } });
+    defer mock.deinit();
+    var c = Client.init(alloc, std.testing.io, &env, &cfg);
+    defer c.deinit();
+    try mock.attach(&c, &env);
+
+    const records: []const []const protocol.Record = &.{&.{.{ .value = "value" }}};
+    try c.produceEnqueue("topic", &.{0}, records);
+    for (0..5000) |_| {
+        _ = try c.produceIdle("topic");
+        if (c.outstanding.items.len == 0) break;
+        c.sleep(1);
+    }
+    try std.testing.expectEqual(1, c.acked_records);
+    try std.testing.expectEqual(1, c.produce_retries);
+}
 
 test "an expiring batch does not shorten the delivery window of a newer one" {
     const alloc = std.testing.allocator;

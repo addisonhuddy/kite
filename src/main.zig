@@ -2820,7 +2820,7 @@ const ProduceStdin = struct {
         while (true) {
             if (c.produce_stop) |stop| if (stop.load(.acquire)) return error.ReadFailed;
             const waiting = if (c.outstanding_bytes != 0)
-                c.produceDrainReady(self.topic) catch |err| produceFatal(c, err)
+                c.produceIdle(self.topic) catch |err| produceFatal(c, err)
             else
                 false;
             var timeout: i32 = if (deadline) |end| blk: {
