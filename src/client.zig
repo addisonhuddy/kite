@@ -2571,7 +2571,7 @@ pub const Client = struct {
                                 o.counts[left] = count;
                                 left += 1;
                                 // Replay later sequences behind the failed batch.
-                                if (c.inflight.get(pi).?.n > 1) c.dropConn(o.ckey);
+                                if (c.producer_inited and c.inflight.get(pi).?.n > 1) c.dropConn(o.ckey);
                             } else {
                                 c.releaseConn(pi);
                                 if (failed == null) failed = .{ .pidx = pi, .batch_len = b.len, .result = result };
@@ -3256,6 +3256,64 @@ test "idempotent produce waits for the first ack before pipelining a partition" 
         try std.testing.expect(o.corr >= 0);
         try std.testing.expect(c.conns.get(o.ckey).?.closed);
     }
+}
+
+test "non-idempotent partial failure preserves later replies on the broker socket" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{}, .enable_idempotence = false };
+    var c = Client.init(alloc, io, &env, &cfg);
+    defer c.deinit();
+    for (0..2) |i| try c.partitions.append(alloc, .{ .index = @intCast(i), .leader = 1 });
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const conn = try transport.connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), null, null);
+    const key = Client.connKey(1, 0);
+    try c.conns.put(alloc, key, conn);
+    const peer = try server.accept(io);
+    defer peer.close(io);
+
+    const records: []const protocol.Record = &.{.{ .value = "value" }};
+    try c.produceEnqueue("topic", &.{0}, &.{records});
+    try c.produceEnqueue("topic", &.{ 0, 1 }, &.{ records, records });
+    try std.testing.expectEqual(2, c.inflight.get(0).?.n);
+
+    var frame = Encoder.init(alloc);
+    defer frame.deinit();
+    var wbuf: [256]u8 = undefined;
+    var writer = peer.writer(io, &wbuf);
+    for (c.outstanding.items, 0..) |o, i| {
+        frame.reset();
+        try frame.i32v(o.corr);
+        try frame.tagBuffer();
+        if (i == 0) {
+            try encodeProduceResponse(&frame, 0, .not_leader_or_follower, -1);
+        } else {
+            try frame.compactArrayLen(1);
+            try frame.compactString("topic");
+            try frame.compactArrayLen(2);
+            try encodeProducePartitionResponse(&frame, 0, .none, 0);
+            try encodeProducePartitionResponse(&frame, 1, .none, 0);
+            try frame.tagBuffer();
+            try frame.i32v(0);
+            try frame.tagBuffer();
+        }
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(frame.written().len), .big);
+        try writer.interface.writeAll(&len);
+        try writer.interface.writeAll(frame.written());
+    }
+    try writer.interface.flush();
+
+    try std.testing.expect(!try c.produceDrainReady("topic"));
+    try std.testing.expect(c.conns.contains(key));
+    try std.testing.expectEqual(2, c.acked_records);
+    try std.testing.expectEqual(1, c.outstanding.items.len);
+    try std.testing.expectEqualSlices(i32, &.{0}, c.outstanding.items[0].pidx[0..c.outstanding.items[0].pending]);
 }
 
 test "idle produce drain defers retries without waiting for other broker replies" {
