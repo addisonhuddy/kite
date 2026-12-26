@@ -27,12 +27,14 @@ pids=()
 
 cleanup() {
     local pid
-    for pid in "${pids[@]}"; do
-        kill -- "-$pid" 2>/dev/null || true
-    done
-    for pid in "${pids[@]}"; do
-        wait "$pid" 2>/dev/null || true
-    done
+    if [ "${#pids[@]}" -gt 0 ]; then
+        for pid in "${pids[@]}"; do
+            kill -- "-$pid" 2>/dev/null || true
+        done
+        for pid in "${pids[@]}"; do
+            wait "$pid" 2>/dev/null || true
+        done
+    fi
     rm -rf "$TMP"
     if [ "${KITE_E2E_KEEP:-0}" = 1 ]; then
         echo "keeping container $NAME (KITE_E2E_KEEP=1)"
