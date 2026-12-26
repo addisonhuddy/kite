@@ -4013,7 +4013,7 @@ test "group idle startup fetches queued records from the leader without a rack" 
 
             var batch = Encoder.init(alloc);
             defer batch.deinit();
-            try protocol.encodeRecordBatch(&batch, &.{.{ .value = "queued" }}, 0, -1, -1, -1, false);
+            try protocol.encodeRecordBatch(&batch, &.{.{ .value = "queued" }}, 0, -1, -1, -1, false, .none);
             var e = Encoder.init(alloc);
             defer e.deinit();
             try e.i32v(correlation_id);
