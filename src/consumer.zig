@@ -148,6 +148,7 @@ pub const Cursor = struct {
     emitted_epoch: i32 = -1,
     validate_position: bool = false,
     leader_stale: bool = false,
+    topic_id_stale: bool = false,
     awaiting_position: bool = false,
     offsets_fetched: bool = false,
     position_attempted: bool = false,
@@ -935,6 +936,10 @@ const GroupSession = struct {
         var withheld = false;
         for (s.owned.items) |cursor| {
             if (pendingCommit(cursor)) |offset| {
+                if (cursor.topic_id_stale) {
+                    withheld = withheld or force;
+                    continue;
+                }
                 const name = s.cursorTopic(cursor);
                 if (metadata) |topics| if (classicTopicInfo(topics, name) == null) {
                     withheld = true;
@@ -967,7 +972,7 @@ const GroupSession = struct {
         s.commit_recovery_deadline = null;
         s.last_commit = std.Io.Timestamp.now(s.c.io, .awake);
         for (s.owned.items) |*cursor| if (pendingCommit(cursor.*)) |offset| {
-            if (!by_topic.contains(s.cursorTopic(cursor.*))) continue;
+            if (cursor.topic_id_stale or !by_topic.contains(s.cursorTopic(cursor.*))) continue;
             cursor.committed = offset;
             cursor.empty_fetch_only = false;
             s.clearCaughtUpLoss(cursor.pidx, offset, cursor.topic_id);
@@ -1704,6 +1709,19 @@ const GroupSession = struct {
         };
     }
 
+    fn refreshOwnedTopicLeaders(s: *GroupSession, id: [16]u8, round: usize) !bool {
+        for (s.owned.items) |cursor| {
+            if (!std.mem.eql(u8, &cursor.topic_id, &id)) continue;
+            return s.refreshTopicLeaders(s.cursorTopic(cursor), id) catch |err| {
+                for (s.owned.items) |*part| {
+                    if (std.mem.eql(u8, &part.topic_id, &id)) part.fetch_round = round;
+                }
+                return err;
+            };
+        }
+        return false;
+    }
+
     fn refreshTopicLeaders(s: *GroupSession, topic: []const u8, id: [16]u8) !bool {
         s.c.refreshMetadata(topic) catch |err| {
             if (err != error.TopicNotFound) return err;
@@ -1719,6 +1737,7 @@ const GroupSession = struct {
             if (!std.mem.eql(u8, &cursor.topic_id, &id) or !std.mem.eql(u8, s.cursorTopic(cursor.*), topic)) continue;
             cursor.updateLeader(s.c);
             cursor.leader_stale = false;
+            cursor.topic_id_stale = false;
         }
         return false;
     }
@@ -2320,6 +2339,38 @@ test "group Fetch visits each topic and leader batch before polling it again" {
     try std.testing.expectEqual(6, round);
 }
 
+test "group fetch recovery skips revoked topics and yields failed refreshes to healthy topics" {
+    const alloc = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+    var c = client.Client.init(alloc, std.testing.io, &env, &cfg);
+    defer c.deinit();
+    const stale_id: [16]u8 = @splat(1);
+    var cursors = [_]Cursor{
+        .{ .topic = "missing", .topic_id = stale_id, .pidx = 0, .leader = 1, .offset = 4, .emitted = 4, .leader_stale = true, .topic_id_stale = true },
+        .{ .topic = "missing", .topic_id = stale_id, .pidx = 1, .leader = 1, .offset = 0, .leader_stale = true },
+        .{ .topic = "healthy", .topic_id = @splat(2), .pidx = 0, .leader = 1, .offset = 0 },
+    };
+    var group: GroupSession = .{
+        .c = &c,
+        .opts = .{ .topic = "missing", .group = "g" },
+        .member = @splat('m'),
+        .last_heartbeat = .zero,
+        .last_record = .zero,
+        .owned = .fromOwnedSlice(&cursors),
+    };
+    var round: usize = 3;
+    try std.testing.expectError(error.MetadataFailed, group.refreshOwnedTopicLeaders(stale_id, round));
+    try std.testing.expectEqual(@as(?usize, 2), group.nextGroupFetch(&round));
+    try std.testing.expectEqual(@as(usize, 3), round);
+    try group.commit(alloc, false);
+    try std.testing.expectEqual(@as(?i64, 4), pendingCommit(cursors[0]));
+    try std.testing.expectError(error.MetadataUnavailable, group.commit(alloc, true));
+    group.owned.items = cursors[2..];
+    try std.testing.expect(!try group.refreshOwnedTopicLeaders(stale_id, round));
+}
+
 test "group startup budget excludes paused time but still expires after resuming" {
     var c: client.Client = undefined;
     const paused_at = std.Io.Timestamp.fromNanoseconds(std.time.ns_per_s);
@@ -2492,7 +2543,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     var commit_retry: client.Retry = .{};
     var beat_timeouts: u32 = 0;
     var exit_error: ?anyerror = null;
-    var stale_topic: ?struct { name: []const u8, id: [16]u8 } = null;
+    var stale_topic: ?[16]u8 = null;
     while (true) {
         if (session.startup_paused_at != null) session.accountStartupPause(.now(c.io, .awake), true);
         _ = arena.reset(.{ .retain_with_limit = round_arena_retain_limit });
@@ -2566,18 +2617,17 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             break;
         }
         if (stale_topic) |stale| {
+            stale_topic = null;
             session.beginRound();
-            const replaced = session.refreshTopicLeaders(stale.name, stale.id) catch |err| {
+            const replaced = session.refreshOwnedTopicLeaders(stale, fetch_round) catch |err| recover: {
                 if (err == error.WaitHookAborted) continue;
                 if (!session.recoverEpoch(err)) {
                     exit_error = err;
                     break;
                 }
-                _ = retry.pause(c);
-                continue;
+                break :recover false;
             };
-            stale_topic = null;
-            if (replaced) continue;
+            if (replaced or session.epoch == 0 or session.classic_joining) continue;
         }
         if (opts.follow and session.commit_recovery_deadline != null) {
             session.commit(arena.allocator(), true) catch |err| {
@@ -2636,13 +2686,13 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         const topic = session.cursorTopic(session.owned.items[selected]);
         const topic_id = session.owned.items[selected].topic_id;
         if (session.owned.items[selected].leader_stale) {
-            if (session.refreshTopicLeaders(topic, topic_id) catch |err| {
+            if (session.refreshOwnedTopicLeaders(topic_id, fetch_round) catch |err| {
                 if (err == error.WaitHookAborted) continue;
                 if (!session.recoverEpoch(err)) {
                     exit_error = err;
                     break;
                 }
-                _ = retry.pause(c);
+                if (!session.hasReadyPartition()) _ = retry.pause(c);
                 continue;
             }) continue;
         }
@@ -2687,7 +2737,12 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         const fetched_at = std.Io.Timestamp.now(c.io, .awake);
         if (progress) session.last_record = fetched_at;
         if (std.mem.indexOfScalar(FetchOutcome, outcomes, .unknown_topic_id) != null) {
-            stale_topic = .{ .name = topic, .id = topic_id };
+            for (session.owned.items) |*cursor| {
+                if (!std.mem.eql(u8, &cursor.topic_id, &topic_id)) continue;
+                cursor.topic_id_stale = true;
+                cursor.leader_stale = true;
+            }
+            stale_topic = topic_id;
             continue;
         }
         session.finishStartupIfReady(fetched_at) catch |err| {
