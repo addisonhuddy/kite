@@ -1094,9 +1094,7 @@ const MissingTopic = enum {
     create,
 };
 
-/// Bootstrap and fetch topic metadata, exiting with a mode-aware message.
-fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget, missing: MissingTopic) void {
-    cli.bootstrap() catch fatalErr(cli, "could not reach any bootstrap server");
+fn resolveTopic(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget, missing: MissingTopic) void {
     var retry: client.Retry = .{};
     while (true) {
         cli.refreshMetadata(topic) catch |err| switch (err) {
@@ -1117,6 +1115,11 @@ fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []con
         };
         return;
     }
+}
+
+fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget, missing: MissingTopic) void {
+    cli.bootstrap() catch fatalErr(cli, "could not reach any bootstrap server");
+    resolveTopic(cli, alloc, topic, access, target, missing);
 }
 
 fn writeShellArg(w: *std.Io.Writer, arg: []const u8) std.Io.Writer.Error!void {
@@ -1194,10 +1197,12 @@ fn runConsume(init: std.process.Init, command: cli_args.Command, args: []const [
     var cli = client.Client.init(client_alloc, init.io, init.environ_map, &cfg);
     cli.operation = .consume;
     const target = ErrorTarget.init(&dummy_source, consume.common, init.environ_map);
-    if (consume.topic_regex != null) {
-        cli.bootstrap() catch fatalErr(&cli, "could not reach any bootstrap server");
-    } else {
-        connectAndResolve(&cli, alloc, topic_name, "read", target, .fail);
+    cli.bootstrap() catch fatalErr(&cli, "could not reach any bootstrap server");
+    if (consume.topic_regex == null) {
+        if (consume.topics.len > 1) {
+            for (consume.topics[1..]) |topic| resolveTopic(&cli, alloc, topic, "read", target, .fail);
+        }
+        resolveTopic(&cli, alloc, topic_name, "read", target, .fail);
     }
 
     const stdout_tty = std.Io.File.stdout().isTty(init.io) catch false;
