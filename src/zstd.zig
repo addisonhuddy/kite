@@ -416,8 +416,9 @@ fn reserve(alloc: std.mem.Allocator, out: *Out, extra: usize, block_start: usize
 
 /// Decompress every frame in `input`, producing at most `limit` bytes.
 pub fn decompress(alloc: std.mem.Allocator, input: []const u8, limit: usize) Error![]u8 {
-    const d = try alloc.create(Decoder);
-    defer alloc.destroy(d);
+    // Not from `alloc`: an arena would keep the scratch for every batch.
+    const d = try std.heap.page_allocator.create(Decoder);
+    defer std.heap.page_allocator.destroy(d);
     var out: Out = .empty;
     errdefer out.deinit(alloc);
     var pos: usize = 0;

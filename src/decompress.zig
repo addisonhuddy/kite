@@ -496,6 +496,15 @@ test "decompresses concatenated, skippable, raw and rle zstd frames" {
     try std.testing.expectEqualStrings("abczzzz", result);
 }
 
+test "zstd decoder scratch does not stay on the caller's allocator" {
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = counting.allocator();
+    const input = [_]u8{ 0x28, 0xb5, 0x2f, 0xfd, 0x20, 3, 0x19, 0, 0, 'a', 'b', 'c' };
+    const result = try decompress(a, 4, &input);
+    defer a.free(result);
+    try std.testing.expect(counting.allocated_bytes < 1024);
+}
+
 test "corrupted zstd never crashes the decoder" {
     const a = std.testing.allocator;
     var frame: [zstd_hex.len / 2]u8 = undefined;
