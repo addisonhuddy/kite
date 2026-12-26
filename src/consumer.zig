@@ -608,16 +608,18 @@ const GroupSession = struct {
 
     fn finishStartupIfReady(s: *GroupSession, now: std.Io.Timestamp) !void {
         const deadline = s.startup_deadline orelse return;
+        const ready = s.assignment_seen and for (s.owned.items) |cursor| {
+            if (cursor.initial_fetch_pending or cursor.awaiting_position) break false;
+        } else true;
+        if (ready) {
+            s.startup_deadline = null;
+            s.last_record = now;
+            return;
+        }
         if (now.nanoseconds >= deadline.nanoseconds) {
             s.c.setErr("consumer group: startup timed out waiting for assignment, positions, or first Fetch", .{});
-            return error.GroupStartupExpired;
+            return error.GroupStartupTimeout;
         }
-        if (!s.assignment_seen) return;
-        for (s.owned.items) |cursor| {
-            if (cursor.initial_fetch_pending or cursor.awaiting_position) return;
-        }
-        s.startup_deadline = null;
-        s.last_record = now;
     }
 
     fn hasReadyPartition(s: *GroupSession) bool {
@@ -1694,7 +1696,7 @@ test "group idle starts after successful first fetches and ignores later recover
     try std.testing.expect(session.owned.items[0].fetch_recovery_deadline != null);
     try session.finishStartupIfReady(now);
     try std.testing.expect(session.idleDeadline() == null);
-    try std.testing.expectError(error.GroupStartupExpired, session.finishStartupIfReady(startup_deadline));
+    try std.testing.expectError(error.GroupStartupTimeout, session.finishStartupIfReady(startup_deadline));
     try std.testing.expect(!session.applyFetchOutcomes(&parts, &.{.offset_reset}));
     try session.finishStartupIfReady(now);
     try std.testing.expect(session.idleDeadline() == null);
@@ -1706,6 +1708,27 @@ test "group idle starts after successful first fetches and ignores later recover
     try std.testing.expect(session.idleExpired(now.addDuration(.fromMilliseconds(1))));
     session.beginRound();
     try std.testing.expect(try c.groupRemainingMs() > 1000);
+}
+
+test "completed group startup starts idle even after the startup deadline" {
+    var c: client.Client = undefined;
+    const deadline = std.Io.Timestamp.fromNanoseconds(std.time.ns_per_s);
+    const now = deadline.addDuration(.fromMilliseconds(1));
+    var session: GroupSession = .{
+        .c = &c,
+        .opts = .{ .topic = "t", .idle_ms = 10 },
+        .member = @splat('m'),
+        .last_heartbeat = deadline,
+        .last_record = .zero,
+        .startup_deadline = deadline,
+        .assignment_seen = true,
+    };
+    defer session.owned.deinit(std.testing.allocator);
+    try session.owned.append(std.testing.allocator, .{ .pidx = 0, .leader = 1, .offset = 1, .initial_fetch_pending = false });
+
+    try session.finishStartupIfReady(now);
+    try std.testing.expect(session.startup_deadline == null);
+    try std.testing.expectEqual(now.addDuration(.fromMilliseconds(10)), session.idleDeadline().?);
 }
 
 test "failed final commits preserve pending progress and report replay" {
