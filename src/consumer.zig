@@ -153,6 +153,7 @@ pub const Cursor = struct {
     discovery_fetch_pending: bool = false,
     empty_fetch_only: bool = false,
     fetch_recovery_deadline: ?std.Io.Timestamp = null,
+    fetch_round: usize = 0,
 
     fn updateLeader(cursor: *Cursor, c: *client.Client) void {
         const part = c.partitionInfo(cursor.pidx) orelse {
@@ -677,6 +678,35 @@ const GroupSession = struct {
     fn hasReadyPartition(s: *GroupSession) bool {
         for (s.owned.items) |cursor| if (s.fetchReady(cursor) and !cursor.leader_stale) return true;
         return false;
+    }
+
+    fn nextGroupFetch(s: *GroupSession, round: *usize) ?usize {
+        const cursors = s.owned.items;
+        for (0..2) |_| {
+            for (0..cursors.len) |offset| {
+                const i = (round.* +% offset) % cursors.len;
+                if (cursors[i].fetch_round == round.* or !s.fetchReady(cursors[i])) continue;
+                cursors[i].fetch_round = round.*;
+                return i;
+            }
+            round.* += 1;
+        }
+        return null;
+    }
+
+    fn groupFetchParts(s: *GroupSession, alloc: std.mem.Allocator, selected: usize, round: usize) ![]FetchPart {
+        const cursors = s.owned.items;
+        const first = cursors[selected];
+        var parts: std.ArrayList(FetchPart) = .empty;
+        for (0..cursors.len) |offset| {
+            const i = (selected + offset) % cursors.len;
+            const cursor = &cursors[i];
+            if (i != selected and cursor.fetch_round == round) continue;
+            if (cursor.leader != first.leader or cursor.leader_stale or cursor.awaiting_position or !std.mem.eql(u8, &cursor.topic_id, &first.topic_id)) continue;
+            try parts.append(alloc, .{ .pidx = cursor.pidx, .cursor = cursor });
+            cursor.fetch_round = round;
+        }
+        return parts.items;
     }
 
     fn fetchReady(s: *GroupSession, cursor: Cursor) bool {
@@ -2185,6 +2215,40 @@ test "group idle starts after successful first fetches and ignores later recover
     try std.testing.expect(try c.groupRemainingMs() > 1000);
 }
 
+test "group Fetch visits each topic and leader batch before polling it again" {
+    var c: client.Client = undefined;
+    var session: GroupSession = .{ .c = &c, .opts = .{ .topic = "a", .idle_ms = 1 }, .member = @splat('m'), .last_heartbeat = .zero, .last_record = .zero };
+    var round: usize = 1;
+    try std.testing.expectEqual(null, session.nextGroupFetch(&round));
+
+    var cursors = [_]Cursor{
+        .{ .topic_id = @splat(1), .pidx = 0, .leader = 1, .offset = 0 },
+        .{ .topic_id = @splat(1), .pidx = 1, .leader = 1, .offset = 0 },
+        .{ .topic_id = @splat(2), .pidx = 0, .leader = 1, .offset = 0, .initial_fetch_pending = true },
+        .{ .topic_id = @splat(1), .pidx = 2, .leader = 2, .offset = 0 },
+        .{ .topic_id = @splat(1), .pidx = 3, .leader = 1, .offset = -1, .awaiting_position = true },
+    };
+    session.owned.items = &cursors;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    round = 5;
+    const first = session.nextGroupFetch(&round).?;
+    try std.testing.expectEqual(0, first);
+    try std.testing.expectError(error.OutOfMemory, session.groupFetchParts(std.testing.failing_allocator, first, round));
+    const batch = try session.groupFetchParts(arena.allocator(), first, round);
+    try std.testing.expectEqual(2, batch.len);
+    try std.testing.expectEqual(&cursors[1], batch[1].cursor);
+    const second = session.nextGroupFetch(&round).?;
+    try std.testing.expectEqual(2, second);
+    try std.testing.expectEqual(1, (try session.groupFetchParts(arena.allocator(), second, round)).len);
+    const third = session.nextGroupFetch(&round).?;
+    try std.testing.expectEqual(3, third);
+    try std.testing.expectEqual(1, (try session.groupFetchParts(arena.allocator(), third, round)).len);
+    try std.testing.expectEqual(5, round);
+    try std.testing.expectEqual(1, session.nextGroupFetch(&round).?);
+    try std.testing.expectEqual(6, round);
+}
+
 test "group startup budget excludes paused time but still expires after resuming" {
     var c: client.Client = undefined;
     const paused_at = std.Io.Timestamp.fromNanoseconds(std.time.ns_per_s);
@@ -2351,7 +2415,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     var scratch: std.Io.Writer.Allocating = .init(c.alloc);
     defer scratch.deinit();
     var count: u64 = 0;
-    var leader_index: usize = 0;
+    var fetch_round: usize = 1;
     var retry: client.Retry = .{};
     var commit_retry: client.Retry = .{};
     var beat_timeouts: u32 = 0;
@@ -2477,15 +2541,11 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             };
         }
         session.beginRound();
-        const selected = for (0..session.owned.items.len) |offset| {
-            const idx = (leader_index +% offset) % session.owned.items.len;
-            if (session.fetchReady(session.owned.items[idx])) break idx;
-        } else {
+        const selected = session.nextGroupFetch(&fetch_round) orelse {
             session.render();
             if (!session.positions_pending_initial) _ = retry.pause(c);
             continue;
         };
-        leader_index = selected +% 1;
         const topic = session.cursorTopic(session.owned.items[selected]);
         const topic_id = session.owned.items[selected].topic_id;
         if (session.owned.items[selected].leader_stale) {
@@ -2498,14 +2558,6 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                 _ = retry.pause(c);
                 continue;
             };
-        }
-        const leader = session.owned.items[selected].leader;
-        var parts: std.ArrayList(FetchPart) = .empty;
-        for (0..session.owned.items.len) |offset| {
-            const cursor = &session.owned.items[(selected + offset) % session.owned.items.len];
-            if (cursor.leader == leader and !cursor.leader_stale and !cursor.awaiting_position and std.mem.eql(u8, &cursor.topic_id, &topic_id)) {
-                try parts.append(arena.allocator(), .{ .pidx = cursor.pidx, .cursor = cursor });
-            }
         }
         var fetch_opts = opts;
         fetch_opts.topic = topic;
@@ -2524,8 +2576,9 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             break;
         }
         fetch_opts.fetch_idle_deadline = session.idleDeadline();
+        const parts = try session.groupFetchParts(arena.allocator(), selected, fetch_round);
         var progress = false;
-        const outcomes = fetchLeader(c, arena.allocator(), fetch_opts, parts.items, out, &scratch, &count, &progress, &session) catch |err| {
+        const outcomes = fetchLeader(c, arena.allocator(), fetch_opts, parts, out, &scratch, &count, &progress, &session) catch |err| {
             if (err == error.FetchIdleExpired) {
                 idle_stopped = true;
                 break;
@@ -2538,7 +2591,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             exit_error = err;
             break;
         };
-        const failed = session.applyFetchOutcomes(parts.items, outcomes);
+        const failed = session.applyFetchOutcomes(parts, outcomes);
         session.position_fetch_due = false;
         try session.flushOutput(out);
         if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;
