@@ -3453,8 +3453,6 @@ fn handleTruncation(c: *client.Client, alloc: std.mem.Allocator, opts: Options, 
         c.setErr("partition {d}: log truncation detected at offset {d} from leader epoch {d}, broker returned epoch {d} ending at {d}", .{ part.pidx, cursor.offset, cursor.position_epoch, epoch, end });
         return error.FetchFailed;
     };
-    // An idle fence drain has no time to look up a reset position.
-    if (part.end_offset != null and (epoch < 0 or end < 0)) return false;
     if (epoch < 0 or end < 0) {
         resetOffset(c, alloc, opts, cursor, start) catch |err| {
             if (err != error.RetryFetch) return err;
