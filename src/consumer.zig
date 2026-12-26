@@ -498,7 +498,7 @@ const GroupSession = struct {
     classic: bool = false,
     classic_joining: bool = false,
     classic_member: ?[]const u8 = null,
-    classic_topics: []const []const u8 = &.{},
+    classic_topics: []const client.Client.TopicInfo = &.{},
     regex: ?Regex = null,
     last_regex_refresh: std.Io.Timestamp = .zero,
     topic_names: std.AutoHashMapUnmanaged([16]u8, []const u8) = .empty,
@@ -1041,6 +1041,23 @@ const GroupSession = struct {
         return false;
     }
 
+    fn classicTopicInfo(metadata: []const client.Client.TopicInfo, name: []const u8) client.Client.TopicInfo {
+        for (metadata) |topic| {
+            if (std.mem.eql(u8, topic.name, name)) return topic;
+        }
+        return .{ .name = name, .partitions = 0, .replication_factor = 0, .internal = false };
+    }
+
+    fn classicTopicsChanged(previous: []const client.Client.TopicInfo, names: []const []const u8, metadata: []const client.Client.TopicInfo) bool {
+        if (previous.len != names.len) return true;
+        for (previous) |old| {
+            if (!subscribesTo(names, old.name)) return true;
+            const current = classicTopicInfo(metadata, old.name);
+            if (old.partitions != current.partitions or !std.mem.eql(u8, &old.id, &current.id)) return true;
+        }
+        return false;
+    }
+
     fn classicBeat(s: *GroupSession, alloc: std.mem.Allocator) !void {
         const sent = std.Io.Timestamp.now(s.c.io, .awake);
         s.c.group_deadline = sent.addDuration(.fromMilliseconds(classic_heartbeat_interval_ms));
@@ -1112,21 +1129,25 @@ const GroupSession = struct {
         var topic_assignment: std.ArrayList(protocol.TopicAssignment) = .empty;
         for (assigned) |topic| {
             if (!subscribesTo(names, topic.name)) continue;
-            const id = for (metadata.?) |info| {
-                if (std.mem.eql(u8, info.name, topic.name)) break info.id;
-            } else continue;
+            const info = classicTopicInfo(metadata.?, topic.name);
+            if (info.partitions == 0) continue;
+            const id = info.id;
             _ = try s.rememberTopic(id, topic.name);
             try topic_assignment.append(alloc, .{ .topic_id = id, .partitions = topic.partitions });
         }
-        if (s.opts.topic_regex != null) {
-            var new_topics: std.ArrayList([]const u8) = .empty;
+        if (metadata == null) metadata = try s.c.listTopics();
+        {
+            const current = try s.c.alloc.alloc(client.Client.TopicInfo, names.len);
+            var copied: usize = 0;
             errdefer {
-                for (new_topics.items) |name| s.c.alloc.free(name);
-                new_topics.deinit(s.c.alloc);
+                for (current[0..copied]) |topic| s.c.alloc.free(topic.name);
+                s.c.alloc.free(current);
             }
-            try new_topics.ensureTotalCapacity(s.c.alloc, names.len);
-            for (names) |name| new_topics.appendAssumeCapacity(try s.c.alloc.dupe(u8, name));
-            const current = try new_topics.toOwnedSlice(s.c.alloc);
+            for (names, current) |name, *topic| {
+                topic.* = classicTopicInfo(metadata.?, name);
+                topic.name = try s.c.alloc.dupe(u8, name);
+                copied += 1;
+            }
             s.freeClassicTopics();
             s.classic_topics = current;
         }
@@ -1144,24 +1165,20 @@ const GroupSession = struct {
     }
 
     fn freeClassicTopics(s: *GroupSession) void {
-        for (s.classic_topics) |name| s.c.alloc.free(name);
+        for (s.classic_topics) |topic| s.c.alloc.free(topic.name);
         s.c.alloc.free(s.classic_topics);
         s.classic_topics = &.{};
     }
 
-    fn refreshClassicRegex(s: *GroupSession, alloc: std.mem.Allocator) !void {
-        if (!s.classic or s.opts.topic_regex == null or s.classic_joining) return;
+    fn refreshClassicSubscriptions(s: *GroupSession, alloc: std.mem.Allocator) !void {
+        if (!s.classic or s.classic_joining) return;
         const now = std.Io.Timestamp.now(s.c.io, .awake);
         if (s.last_regex_refresh.durationTo(now).toMilliseconds() < default_follow_metadata_ms) return;
         s.last_regex_refresh = now;
         const metadata = try s.c.listTopics();
         defer freeTopicInfo(s.c, metadata);
         const names = try s.classicTopics(alloc, metadata);
-        if (names.len == s.classic_topics.len) {
-            for (names, s.classic_topics) |name, old| {
-                if (!std.mem.eql(u8, name, old)) break;
-            } else return;
-        }
+        if (!classicTopicsChanged(s.classic_topics, names, metadata)) return;
         try s.commit(alloc, true);
         s.classic_joining = true;
         s.heartbeat_due = true;
@@ -1668,6 +1685,20 @@ test "classic cached assignments must belong to the current subscription" {
     try std.testing.expect(GroupSession.subscribesTo(names, "current"));
     try std.testing.expect(!GroupSession.subscribesTo(names, "previous"));
     try std.testing.expect(!GroupSession.subscribesTo(&.{}, "previous"));
+}
+
+test "classic subscriptions detect growth and deletion regardless of metadata order" {
+    const initial: [2]client.Client.TopicInfo = .{
+        .{ .name = "a", .partitions = 1, .replication_factor = 1, .internal = false },
+        .{ .name = "b", .partitions = 1, .replication_factor = 1, .internal = false },
+    };
+    var metadata = [2]client.Client.TopicInfo{ initial[1], initial[0] };
+    try std.testing.expect(!GroupSession.classicTopicsChanged(&initial, &.{ "b", "a" }, &metadata));
+    metadata[0].partitions += 1;
+    try std.testing.expect(GroupSession.classicTopicsChanged(&initial, &.{ "a", "b" }, &metadata));
+    try std.testing.expect(GroupSession.classicTopicsChanged(&initial, &.{ "a", "b" }, metadata[1..]));
+    try std.testing.expect(GroupSession.classicTopicsChanged(&initial, &.{"a"}, metadata[1..]));
+    try std.testing.expect(!GroupSession.classicTopicsChanged(&.{}, &.{}, &metadata));
 }
 
 fn pendingCommit(cursor: Cursor) ?i64 {
@@ -2294,7 +2325,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                 beat_timeouts = 0;
             }
         }
-        session.refreshClassicRegex(arena.allocator()) catch |err| {
+        session.refreshClassicSubscriptions(arena.allocator()) catch |err| {
             if (err == error.WaitHookAborted) continue;
             if (!session.recoverEpoch(err)) {
                 exit_error = err;
