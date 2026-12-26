@@ -749,7 +749,7 @@ const GroupSession = struct {
             const i = (selected + offset) % cursors.len;
             const cursor = &cursors[i];
             if (i != selected and cursor.fetch_round == round) continue;
-            if (cursor.leader_stale or !s.fetchReady(cursor) or !sameTopic(cursor.*, first) or
+            if (cursor.leader_stale or !s.fetchReady(cursor.*) or !sameTopic(cursor.*, first) or
                 s.fetchTarget(cursor.*, now).node != target.node) continue;
             try parts.append(alloc, .{ .pidx = cursor.pidx, .cursor = cursor });
             cursor.fetch_round = round;
@@ -3272,24 +3272,10 @@ const FetchSession = struct {
 const FetchSessions = struct {
     const Key = struct {
         node: i32,
-        topic: []const u8,
         topic_id: [16]u8,
     };
 
-    const Context = struct {
-        pub fn hash(_: Context, key: Key) u64 {
-            var hasher = std.hash.Wyhash.init(@as(u32, @bitCast(key.node)));
-            hasher.update(&key.topic_id);
-            hasher.update(key.topic);
-            return hasher.final();
-        }
-
-        pub fn eql(_: Context, a: Key, b: Key) bool {
-            return a.node == b.node and std.mem.eql(u8, &a.topic_id, &b.topic_id) and std.mem.eql(u8, a.topic, b.topic);
-        }
-    };
-
-    brokers: std.HashMapUnmanaged(Key, FetchSession, Context, std.hash_map.default_max_load_percentage) = .empty,
+    brokers: std.AutoHashMapUnmanaged(Key, FetchSession) = .empty,
 
     fn deinit(sessions: *FetchSessions, alloc: std.mem.Allocator) void {
         var values = sessions.brokers.valueIterator();
@@ -3297,8 +3283,8 @@ const FetchSessions = struct {
         sessions.brokers.deinit(alloc);
     }
 
-    fn get(sessions: *FetchSessions, alloc: std.mem.Allocator, node: i32, topic: []const u8, topic_id: [16]u8) !*FetchSession {
-        const entry = try sessions.brokers.getOrPut(alloc, .{ .node = node, .topic = topic, .topic_id = topic_id });
+    fn get(sessions: *FetchSessions, alloc: std.mem.Allocator, node: i32, topic_id: [16]u8) !*FetchSession {
+        const entry = try sessions.brokers.getOrPut(alloc, .{ .node = node, .topic_id = topic_id });
         if (!entry.found_existing) entry.value_ptr.* = .{};
         return entry.value_ptr;
     }
@@ -3332,7 +3318,7 @@ const FetchSessions = struct {
             const key = client.Client.connKey(entry.key_ptr.node, 0);
             const conn = c.conns.get(key) orelse continue;
             if (conn.closed) continue;
-            const request = session.closeRequest(entry.key_ptr.topic, opts.isolation, c.cfg.client_rack);
+            const request = session.closeRequest(opts.topic, opts.isolation, c.cfg.client_rack);
             const version: i16 = if (request.topic_id != null) 13 else protocol.version.fetch;
             const reply = c.sendRequestAlloc(c.alloc, conn, protocol.api_key.fetch, version, request, encodeFetchBody) catch {
                 c.dropConn(key);
@@ -3342,6 +3328,26 @@ const FetchSessions = struct {
         }
     }
 };
+
+test "broker fetch sessions isolate identical partitions on different topics" {
+    const alloc = std.testing.allocator;
+    var sessions: FetchSessions = .{};
+    defer sessions.deinit(alloc);
+    const a: [16]u8 = @splat(1);
+    const b: [16]u8 = @splat(2);
+    (try sessions.get(alloc, 1, a)).accept(11);
+    (try sessions.get(alloc, 1, b)).accept(22);
+    (try sessions.get(alloc, 2, b)).accept(33);
+    try std.testing.expectEqual(11, (try sessions.get(alloc, 1, a)).id);
+    try std.testing.expectEqual(22, (try sessions.get(alloc, 1, b)).id);
+    sessions.resetTopic(a);
+    try std.testing.expectEqual(0, (try sessions.get(alloc, 1, a)).id);
+    try std.testing.expectEqual(0, (try sessions.get(alloc, 1, @splat(3))).id);
+    try std.testing.expectEqual(22, (try sessions.get(alloc, 1, b)).id);
+    sessions.resetBroker(1);
+    try std.testing.expectEqual(0, (try sessions.get(alloc, 1, b)).id);
+    try std.testing.expectEqual(33, (try sessions.get(alloc, 2, b)).id);
+}
 
 const EpochRequest = struct {
     topic: []const u8,
@@ -3487,7 +3493,7 @@ fn fetchBroker(
         return outcomes;
     };
     const id = opts.fetch_topic_id orelse if (session == null) c.topic_id else parts[0].cursor.topic_id;
-    const broker_session = try sessions.get(c.alloc, node, opts.topic, id);
+    const broker_session = try sessions.get(c.alloc, node, id);
     var wait_ms = opts.fetch_wait_ms orelse c.cfg.fetch_max_wait_ms;
     if (standalone_idle != null) {
         const remaining = c.groupRemainingMs() catch return error.FetchIdleExpired;
@@ -4859,7 +4865,7 @@ test "recreated topic with same or overlapping partitions resets cursors instead
     try session.owned.append(alloc, .{ .topic_id = old_id, .pidx = 0, .leader = broker, .offset = 42, .emitted = 42, .committed = 42 });
     try session.owned.append(alloc, .{ .topic_id = old_id, .pidx = 1, .leader = broker, .offset = 99, .emitted = 99, .committed = 99 });
     defer session.fetch_sessions.deinit(alloc);
-    const fetch_session = try session.fetch_sessions.get(alloc, broker, "t", old_id);
+    const fetch_session = try session.fetch_sessions.get(alloc, broker, old_id);
     fetch_session.accept(42);
 
     var srv = try io.concurrent(MockBroker.serveMetadata, .{ &server, port });
