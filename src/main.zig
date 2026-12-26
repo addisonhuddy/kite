@@ -1289,7 +1289,6 @@ fn runConsume(init: std.process.Init, command: cli_args.Command, args: []const [
         .partition = consume.partition,
         .max_records = consume.max_records,
         .idle_ms = idle_ms,
-        .idle_fence = consume.idle_ms != null,
         .format = consume.common.format,
         .controls = if (input != null) &controls else null,
         .stats = &stats,

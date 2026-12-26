@@ -529,13 +529,17 @@ pub const Client = struct {
             !(key == protocol.api_key.sasl_authenticate and ver < 2);
         const resp_tags = flexible and key != protocol.api_key.api_versions;
         try protocol.encodeRequest(&e, key, ver, flexible, "kite", ctx, body_fn);
-        if (comptime @typeInfo(@TypeOf(ctx)) == .@"struct" and @hasField(@TypeOf(ctx), "fetch_started")) {
-            if (ctx.fetch_started) |started| started.* = true;
+        const fetch_idle_deadline: ?std.Io.Timestamp = if (comptime @typeInfo(@TypeOf(ctx)) == .@"struct" and @hasField(@TypeOf(ctx), "fetch_idle_deadline"))
+            ctx.fetch_idle_deadline
+        else
+            null;
+        if (fetch_idle_deadline) |deadline| {
+            if (std.Io.Timestamp.now(c.io, .awake).nanoseconds >= deadline.nanoseconds) return error.FetchIdleExpired;
         }
-        return c.exchangeRequest(conn, alloc, key, e.written(), timeout, resp_tags);
+        return c.exchangeRequest(conn, alloc, key, e.written(), timeout, resp_tags, fetch_idle_deadline);
     }
 
-    noinline fn exchangeRequest(c: *Client, conn: *Conn, alloc: std.mem.Allocator, key: i16, request: []const u8, timeout: u64, resp_tags: bool) !Resp {
+    noinline fn exchangeRequest(c: *Client, conn: *Conn, alloc: std.mem.Allocator, key: i16, request: []const u8, timeout: u64, resp_tags: bool, fetch_idle_deadline: ?std.Io.Timestamp) !Resp {
         try transport.send(conn, request);
         const on_control = c.control != null and conn == c.control.?;
         const prev_control_busy = c.control_busy;
@@ -552,9 +556,16 @@ pub const Client = struct {
         const prev_hook = conn.net_reader.wait_hook;
         const prev_cancel = conn.net_reader.cancellation;
         if (active_hook) |hook| conn.net_reader.wait_hook = hook;
-        if (active_hook != null or c.group_deadline != null) {
-            const new_dl = c.group_deadline orelse std.Io.Timestamp.now(c.io, .awake).addDuration(.fromMilliseconds(@intCast(timeout)));
-            const dl = if (prev_cancel) |pc| (if (pc.deadline.nanoseconds < new_dl.nanoseconds) pc.deadline else new_dl) else new_dl;
+        var idle_cancel = false;
+        if (active_hook != null or c.group_deadline != null or fetch_idle_deadline != null) {
+            var dl = c.group_deadline orelse std.Io.Timestamp.now(c.io, .awake).addDuration(.fromMilliseconds(@intCast(timeout)));
+            if (prev_cancel) |pc| if (pc.deadline.nanoseconds < dl.nanoseconds) {
+                dl = pc.deadline;
+            };
+            if (fetch_idle_deadline) |deadline| if (deadline.nanoseconds <= dl.nanoseconds) {
+                dl = deadline;
+                idle_cancel = true;
+            };
             const stop = if (prev_cancel) |pc| pc.stop else null;
             conn.setReadCancellation(stop, dl);
         }
@@ -562,7 +573,10 @@ pub const Client = struct {
             conn.net_reader.wait_hook = prev_hook;
             conn.net_reader.cancellation = prev_cancel;
         }
-        return try transport.recv(conn, alloc, protocol.lastCorrelationId(), resp_tags);
+        return transport.recv(conn, alloc, protocol.lastCorrelationId(), resp_tags) catch |err| {
+            if (idle_cancel and err == error.IoTimedOut) return error.FetchIdleExpired;
+            return err;
+        };
     }
 
     fn requestTimeoutMs(c: *Client, server_wait_ms: u64) !u64 {

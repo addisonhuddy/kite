@@ -563,11 +563,10 @@ const consume_options_help =
     "With no limit, wait until Ctrl-C on a terminal. For a pipe or file, stop\n" ++
     "after 5s idle unless --max, --idle, or --follow is given.\n" ++
     "With --group, resume committed offsets; -o start/end only applies without one.\n" ++
-    "Group idle time starts with the first assignment heartbeat, including an\n" ++
-    "empty assignment; a member with zero partitions exits after that window.\n" ++
-    "With --group and --idle, if setup uses up the window before any Fetch,\n" ++
-    "Kite makes a bounded zero-wait check for records below pre-assignment end\n" ++
-    "offsets. It warns on stderr and skips partitions without a usable snapshot.\n" ++
+    "With --group and --idle, startup has up to 45s to join, resolve offsets,\n" ++
+    "and fetch once from each assigned partition. Startup errors fail the command.\n" ++
+    "Idle starts after startup (immediately for an empty assignment), resets only\n" ++
+    "on emitted records, and stops Fetches so Kite can flush, commit, and leave.\n" ++
     "Commits mean records reached stdout, not that a downstream reader processed\n" ++
     "them. Failed output is not committed; records may be replayed after a crash.\n" ++
     "Drain stdout within the group session timeout (45s default), or the broker\n" ++
