@@ -1,20 +1,5 @@
 <div align="center">
-<pre>
-     /\
-    /||\
-   / || \
-  /  ||  \
- &lt;===++===&gt;
-  \  ||  /
-   \ || /
-    \||/
-     \/
-      \
-       )-&gt;&lt;
-      (
-       )-&gt;&lt;
-      (
-</pre>
+<img src="docs/logo.jpg" alt="Kite logo" width="220">
 
 <h1>kite</h1>
 
