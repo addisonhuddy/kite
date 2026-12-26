@@ -2601,7 +2601,12 @@ pub const Client = struct {
         while (retry.items.len > 0 and budget.pause(c)) {
             c.produce_retries += retry.items.len;
             c.vlog("retrying {d} batch(es) after metadata refresh", .{retry.items.len});
-            c.refreshMetadata(topic) catch continue;
+            const deadline = budget.started.?.addDuration(.fromMilliseconds(@intCast(budget.window_ms)));
+            {
+                const previous = c.boundBy(deadline);
+                defer c.group_deadline = previous;
+                c.refreshMetadata(topic) catch continue;
+            }
 
             const items = try retry.toOwnedSlice(c.alloc);
             defer c.alloc.free(items);
@@ -2631,11 +2636,20 @@ pub const Client = struct {
                     try retry.append(c.alloc, pp.*);
                     continue;
                 };
-                const conn = c.connFor(claim.node, claim.key) catch {
+                const conn = blk: {
+                    const previous = c.boundBy(deadline);
+                    defer c.group_deadline = previous;
+                    break :blk c.connFor(claim.node, claim.key);
+                } catch {
                     c.releaseConn(pp.pidx);
                     try retry.append(c.alloc, pp.*);
                     continue;
                 };
+                if (std.Io.Timestamp.now(c.io, .awake).nanoseconds >= deadline.nanoseconds) {
+                    c.releaseConn(pp.pidx);
+                    try retry.append(c.alloc, pp.*);
+                    continue;
+                }
                 const corr = c.produceSend(conn, topic, &.{pp.pidx}, &.{pp.batch}) catch {
                     c.markProduceUnsettled();
                     c.dropConn(claim.key);
@@ -2683,6 +2697,13 @@ pub const Client = struct {
             c.setErr("produce to {s}: delivery timed out after {d}ms", .{ topic, c.cfg.delivery_timeout_ms });
             return error.ProduceFailed;
         }
+    }
+
+    /// Tighten group_deadline to `deadline`, returning the value to restore.
+    fn boundBy(c: *Client, deadline: std.Io.Timestamp) ?std.Io.Timestamp {
+        const previous = c.group_deadline;
+        if (previous == null or deadline.nanoseconds < previous.?.nanoseconds) c.group_deadline = deadline;
+        return previous;
     }
 
     /// Mean send-complete→response time across acked ProduceRequests, or
@@ -3157,6 +3178,40 @@ test "idle produce drain defers retries without waiting for other broker replies
     try std.testing.expectEqual(2, c.produce_acked);
     try std.testing.expect(c.drainStopActive(.ready, 0));
     try std.testing.expect(!c.settleProduceBeforeAbort());
+}
+
+test "a metadata refresh cannot outlast the delivery timeout" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{}, .delivery_timeout_ms = 300, .retry_backoff_ms = 1 };
+    var c = Client.init(alloc, io, &env, &cfg);
+    defer c.deinit();
+    c.producer_inited = true;
+    c.producer_id = 1;
+    c.producer_epoch = 0;
+    try c.partitions.append(alloc, .{ .index = 0, .leader = 1 });
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    try c.conns.put(alloc, Client.connKey(1, 0), try transport.connect(io, alloc, &env, "127.0.0.1", port, null, null));
+    const peer = try server.accept(io);
+    defer peer.close(io);
+    c.control = try transport.connect(io, alloc, &env, "127.0.0.1", port, null, null);
+    const control_peer = try server.accept(io);
+    defer control_peer.close(io);
+
+    const records: []const []const protocol.Record = &.{&.{.{ .value = "value" }}};
+    try c.produceEnqueue("topic", &.{0}, records);
+    try peer.shutdown(io, .send);
+    const started = std.Io.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.ProduceFailed, c.produceDrain("topic"));
+    try std.testing.expect(started.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds() < 5000);
+    try std.testing.expectEqual(1, c.produce_requests);
+    try std.testing.expectEqual(null, c.group_deadline);
 }
 
 test "SASL renewal respects the broker minimum even when sessions are short" {
