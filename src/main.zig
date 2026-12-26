@@ -161,7 +161,11 @@ const Pending = struct {
 };
 
 const StickyPartition = struct {
-    current: usize = 0,
+    current: usize,
+
+    fn init(random: std.Random, nparts: usize) StickyPartition {
+        return .{ .current = random.uintLessThan(usize, nparts) };
+    }
 
     fn target(sticky: StickyPartition, key: ?[]const u8, nparts: usize) usize {
         const k = key orelse return sticky.current;
@@ -175,7 +179,7 @@ const StickyPartition = struct {
 };
 
 test "unkeyed records stick until their batch is flushed" {
-    var sticky: StickyPartition = .{};
+    var sticky: StickyPartition = .{ .current = 0 };
     try std.testing.expectEqual(0, sticky.target(null, 2));
     try std.testing.expectEqual(0, sticky.target(null, 2));
     const keyed = sticky.target("key", 2);
@@ -187,6 +191,15 @@ test "unkeyed records stick until their batch is flushed" {
     sticky.flushed(2, true);
     sticky.flushed(1, true);
     try std.testing.expectEqual(0, sticky.target(null, 1));
+}
+
+test "sticky partition initialization samples the available partitions" {
+    var prng = std.Random.DefaultPrng.init(0);
+    const random = prng.random();
+    try std.testing.expectEqual(0, StickyPartition.init(random, 1).current);
+    var seen: [3]bool = @splat(false);
+    for (0..32) |_| seen[StickyPartition.init(random, seen.len).current] = true;
+    try std.testing.expectEqual(@as([3]bool, @splat(true)), seen);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -300,7 +313,10 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var sticky: StickyPartition = .{};
+    var seed: u64 = undefined;
+    io.random(std.mem.asBytes(&seed));
+    var prng = std.Random.DefaultPrng.init(seed);
+    var sticky = StickyPartition.init(prng.random(), nparts);
     var total: u64 = 0;
     var input_lineno: u64 = 0;
     var input_error: ?[]const u8 = null;
