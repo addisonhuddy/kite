@@ -441,7 +441,8 @@ class Handler(socketserver.StreamRequestHandler):
                             broker.reassigned = True
                             broker.generation = 3
                     if paired:
-                        assignment = b"\x01\x02" + b"\x00" * 16 + b"\x03" + pack("ii", 0, 1) + b"\x00\x00\x00"
+                        partitions = (1, 0) if broker.mode in ("reset-fair", *SUSPENDED_STARTUP_MODES) else (0, 1)
+                        assignment = b"\x01\x02" + b"\x00" * 16 + b"\x03" + pack("ii", *partitions) + b"\x00\x00\x00"
                     if broker.mode in ("hints-empty", "idle-empty-assignment"):
                         assignment = b"\x01\x01\x00\x00"
                     interval = 1 if broker.mode == "short-heartbeat-1ms" else 2 if broker.mode == "short-heartbeat-2ms" else 1000 if broker.mode == "short-heartbeat-1000ms-slow" else 100 if broker.mode.startswith("short-heartbeat") else 1000
@@ -781,7 +782,7 @@ def check(mode):
                 assert broker.offset_epochs == [(partition, 1, 0)], broker.offset_epochs
                 assert broker.left >= broker.commits[-1], (broker.left, broker.commits)
                 if partition == 1:
-                    assert broker.fetch_nodes[:2] == [1, 2], broker.fetch_nodes
+                    assert set(broker.fetch_nodes[:2]) == {1, 2}, broker.fetch_nodes
             print("PASS group recovery", mode, flush=True)
             return
         if mode.startswith("epoch-"):
