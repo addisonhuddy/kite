@@ -1,20 +1,5 @@
 <div align="center">
-<pre>
-     /\
-    /||\
-   / || \
-  /  ||  \
- &lt;===++===&gt;
-  \  ||  /
-   \ || /
-    \||/
-     \/
-      \
-       )-&gt;&lt;
-      (
-       )-&gt;&lt;
-      (
-</pre>
+<img src="docs/logo.jpg" alt="Kite logo" width="220">
 
 <h1>kite</h1>
 
@@ -46,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/main/install.sh |
 kite --version
 ```
 
-To pin v0.6.0, pass `--version v0.6.0` after `sh -s --`.
+To pin v0.6.1, pass `--version v0.6.1` after `sh -s --`.
 The installer verifies release checksums. Binaries are available for Linux
 and macOS on x86_64 and arm64. See [Releases](https://github.com/addisonhuddy/kite/releases)
 and [installation options](https://github.com/addisonhuddy/kite/wiki/Installation) for pinned installs,
@@ -97,7 +82,7 @@ Diagnostics and summaries go to stderr. `-o start` reads existing records;
 | `kite update [VERSION]` | Update the installed binary. |
 
 Run `kite --help` for commands and `kite --version` for the installed version.
-Kite supports PLAINTEXT, TLS, and SASL (PLAIN and SCRAM-SHA-256/512); use [wing](https://github.com/addisonhuddy/wing) for Confluent Schema Registry with JSON Schema.
+Kite supports PLAINTEXT, TLS (including mutual TLS), and SASL (PLAIN, SCRAM-SHA-256/512, and OAUTHBEARER); use [wing](https://github.com/addisonhuddy/wing) for Confluent Schema Registry with JSON Schema.
 
 ## Documentation
 

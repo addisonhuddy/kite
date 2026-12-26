@@ -870,9 +870,11 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
             .{term.escaped(source.file.?)},
         ),
         error.InvalidSecurityProtocol => fatal("invalid security.protocol (want PLAINTEXT, SSL, SASL_SSL, or SASL_PLAINTEXT)", .{}),
-        error.InvalidSaslMechanism => fatal("invalid sasl.mechanism (want PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512)", .{}),
+        error.InvalidSaslMechanism => fatal("invalid sasl.mechanism (want PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, or OAUTHBEARER)", .{}),
         error.MissingSaslMechanism => fatal("security.protocol=SASL_* requires sasl.mechanism", .{}),
         error.MissingSaslCredentials => fatal("sasl.mechanism set but sasl.username/sasl.password missing", .{}),
+        error.MissingSaslOauthBearerToken => fatal("sasl.mechanism=OAUTHBEARER requires sasl.oauthbearer.token", .{}),
+        error.MissingSslKeystoreLocation => fatal("ssl.keystore.key requires ssl.keystore.location", .{}),
         error.TargetWithoutFile => {
             const target = source.target.?;
             if (!config.validTargetName(target))
@@ -1666,7 +1668,7 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
         }
         if (!found) rows.append(alloc, .{ .topic = p.topic, .partition = p.partition, .member = p.member_id, .client_id = p.client_id }) catch oom();
     }
-    std.mem.sort(Row, rows.items, {}, struct {
+    std.sort.heap(Row, rows.items, {}, struct {
         fn less(_: void, a: Row, b: Row) bool {
             const order = std.mem.order(u8, a.topic, b.topic);
             return order == .lt or (order == .eq and a.partition < b.partition);
