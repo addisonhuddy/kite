@@ -160,6 +160,35 @@ const Pending = struct {
     bytes: usize = 0,
 };
 
+const StickyPartition = struct {
+    current: usize = 0,
+
+    fn target(sticky: StickyPartition, key: ?[]const u8, nparts: usize) usize {
+        const k = key orelse return sticky.current;
+        const h = std.hash.murmur.Murmur2_32.hashWithSeed(k, 0x9747b28c);
+        return (h & 0x7fffffff) % nparts;
+    }
+
+    fn flushed(sticky: *StickyPartition, nparts: usize, had_records: bool) void {
+        if (had_records) sticky.current = (sticky.current + 1) % nparts;
+    }
+};
+
+test "unkeyed records stick until their batch is flushed" {
+    var sticky: StickyPartition = .{};
+    try std.testing.expectEqual(0, sticky.target(null, 2));
+    try std.testing.expectEqual(0, sticky.target(null, 2));
+    const keyed = sticky.target("key", 2);
+    sticky.flushed(2, false);
+    try std.testing.expectEqual(0, sticky.target(null, 2));
+    sticky.flushed(2, true);
+    try std.testing.expectEqual(1, sticky.target(null, 2));
+    try std.testing.expectEqual(keyed, sticky.target("key", 2));
+    sticky.flushed(2, true);
+    sticky.flushed(1, true);
+    try std.testing.expectEqual(0, sticky.target(null, 1));
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const alloc = init.arena.allocator();
@@ -271,7 +300,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var rr: usize = 0; // round-robin cursor for unkeyed records
+    var sticky: StickyPartition = .{};
     var total: u64 = 0;
     var input_lineno: u64 = 0;
     var input_error: ?[]const u8 = null;
@@ -297,7 +326,7 @@ pub fn main(init: std.process.Init) !void {
         // The parsed input can be much larger than the encoded records (e.g.
         // skipped JSON whitespace), and each partition has its own batch.
         if (pending_bytes >= pending_budget or batch_arena.queryCapacity() >= pending_budget) {
-            flushAll(&cli, topic, pend, &batch_arena) catch |err| produceFatal(&cli, err);
+            flushAll(&cli, topic, pend, &batch_arena, &sticky) catch |err| produceFatal(&cli, err);
             if (produce.txn != null and interrupted.load(.acquire))
                 abortInterrupted();
             pending_bytes = 0;
@@ -318,7 +347,7 @@ pub fn main(init: std.process.Init) !void {
             if (produce.txn != null and interrupted.load(.acquire))
                 abortInterrupted();
             if (!ready) {
-                flushAll(&cli, topic, pend, &batch_arena) catch |err| produceFatal(&cli, err);
+                flushAll(&cli, topic, pend, &batch_arena, &sticky) catch |err| produceFatal(&cli, err);
                 pending_bytes = 0;
                 stats.maybeRender();
                 continue;
@@ -359,35 +388,28 @@ pub fn main(init: std.process.Init) !void {
         t_read += timer.lap();
         total += 1;
         const size = recordSize(rec);
-        // Keyed records partition by murmur2 like Kafka's default partitioner;
-        // unkeyed records round-robin so every partition fills together.
-        const target: usize = if (rec.key) |k| blk: {
-            const h = std.hash.murmur.Murmur2_32.hashWithSeed(k, 0x9747b28c);
-            break :blk (h & 0x7fffffff) % nparts;
-        } else blk: {
-            const t = rr;
-            rr = (rr + 1) % nparts;
-            break :blk t;
-        };
-        stats.addPartition(@intCast(target), 1, size);
-        stats.maybeRender();
-        const p = &pend[target];
+        var target = sticky.target(rec.key, nparts);
+        var p = &pend[target];
         if (p.records.items.len > 0 and p.bytes + size + batch_overhead > cfg.batch_size) {
             rec = copyRecord(next_batch_arena.allocator(), rec) catch fatal("out of memory", .{});
-            flushAll(&cli, topic, pend, &batch_arena) catch |err| produceFatal(&cli, err);
+            flushAll(&cli, topic, pend, &batch_arena, &sticky) catch |err| produceFatal(&cli, err);
             if (produce.txn != null and interrupted.load(.acquire))
                 abortInterrupted();
             std.mem.swap(std.heap.ArenaAllocator, &batch_arena, &next_batch_arena);
+            target = sticky.target(rec.key, nparts);
+            p = &pend[target];
             pending_bytes = 0;
             t_flush += timer.lap();
         }
+        stats.addPartition(@intCast(target), 1, size);
+        stats.maybeRender();
         p.records.append(batch_alloc, rec) catch fatal("out of memory", .{});
         p.bytes += size;
         pending_bytes += size;
         if (p.bytes + batch_overhead >= cfg.batch_size) {
             // Cap hit: flush every partition's pending buffer in one pipelined
             // round so all leader conns go in flight together.
-            flushAll(&cli, topic, pend, &batch_arena) catch |err| produceFatal(&cli, err);
+            flushAll(&cli, topic, pend, &batch_arena, &sticky) catch |err| produceFatal(&cli, err);
             pending_bytes = 0;
             t_flush += timer.lap();
         }
@@ -399,7 +421,7 @@ pub fn main(init: std.process.Init) !void {
         if (total == 0) fatal("{s} {d}: {s}", .{ input_location, input_lineno, message });
     }
     const flushed: anyerror!void = blk: {
-        flushAll(&cli, topic, pend, &batch_arena) catch |err| break :blk err;
+        flushAll(&cli, topic, pend, &batch_arena, &sticky) catch |err| break :blk err;
         break :blk cli.produceDrain(topic);
     };
     flushed catch |err| {
@@ -2881,7 +2903,7 @@ fn nextLine(r: *std.Io.Reader, alloc: std.mem.Allocator) !?[]const u8 {
     return owned;
 }
 
-fn flushAll(c: *client.Client, topic: []const u8, pend: []Pending, arena: *std.heap.ArenaAllocator) !void {
+fn flushAll(c: *client.Client, topic: []const u8, pend: []Pending, arena: *std.heap.ArenaAllocator, sticky: *StickyPartition) !void {
     const alloc = arena.allocator();
     var parts: std.ArrayListUnmanaged(usize) = .empty;
     var sets: std.ArrayListUnmanaged([]const protocol.Record) = .empty;
@@ -2891,6 +2913,7 @@ fn flushAll(c: *client.Client, topic: []const u8, pend: []Pending, arena: *std.h
         try sets.append(alloc, p.records.items);
     }
     if (parts.items.len != 0) try c.produceEnqueue(topic, parts.items, sets.items);
+    sticky.flushed(pend.len, pend[sticky.current].records.items.len != 0);
     for (parts.items) |i| pend[i] = .{};
     _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
 }
