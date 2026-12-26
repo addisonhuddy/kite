@@ -701,6 +701,12 @@ def check(mode):
             tmpdir = stack.enter_context(tempfile.TemporaryDirectory())
             ssl_ctx, cert_path = make_tls_context(tmpdir)
             extra_env = {"SECURITY_PROTOCOL": "SSL", "SSL_TRUSTSTORE_LOCATION": cert_path}
+        if mode == "short-heartbeat-fence-commit-backoff":
+            # The fencing heartbeat (100ms) has to land inside the jittered commit backoff.
+            props = os.path.join(stack.enter_context(tempfile.TemporaryDirectory()), "kite.properties")
+            with open(props, "w") as f:
+                f.write("retry.backoff.ms=150\n")
+            extra_env = {"KAFKA_PROPERTIES": props}
         broker = stack.enter_context(Broker(mode.removesuffix("-legacy"), ssl_context=ssl_ctx))
         if mode in ("leader", "healthy", "partition-bound", "follow-partition", "reset-fair", *MULTI_LEADER_STARTUP_MODES, "short-heartbeat-coord-failover", "short-heartbeat-rediscover-alt-broker", "short-heartbeat-rediscover-silent-broker") or mode.startswith("position-"):
             broker.secondary = stack.enter_context(Broker(mode, broker))
