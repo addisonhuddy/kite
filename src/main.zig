@@ -160,6 +160,48 @@ const Pending = struct {
     bytes: usize = 0,
 };
 
+const StickyPartition = struct {
+    current: usize,
+
+    fn init(random: std.Random, nparts: usize) StickyPartition {
+        return .{ .current = random.uintLessThan(usize, nparts) };
+    }
+
+    fn target(sticky: StickyPartition, key: ?[]const u8, nparts: usize) usize {
+        const k = key orelse return sticky.current;
+        const h = std.hash.murmur.Murmur2_32.hashWithSeed(k, 0x9747b28c);
+        return (h & 0x7fffffff) % nparts;
+    }
+
+    fn flushed(sticky: *StickyPartition, nparts: usize, had_records: bool) void {
+        if (had_records) sticky.current = (sticky.current + 1) % nparts;
+    }
+};
+
+test "unkeyed records stick until their batch is flushed" {
+    var sticky: StickyPartition = .{ .current = 0 };
+    try std.testing.expectEqual(0, sticky.target(null, 2));
+    try std.testing.expectEqual(0, sticky.target(null, 2));
+    const keyed = sticky.target("key", 2);
+    sticky.flushed(2, false);
+    try std.testing.expectEqual(0, sticky.target(null, 2));
+    sticky.flushed(2, true);
+    try std.testing.expectEqual(1, sticky.target(null, 2));
+    try std.testing.expectEqual(keyed, sticky.target("key", 2));
+    sticky.flushed(2, true);
+    sticky.flushed(1, true);
+    try std.testing.expectEqual(0, sticky.target(null, 1));
+}
+
+test "sticky partition initialization samples the available partitions" {
+    var prng = std.Random.DefaultPrng.init(0);
+    const random = prng.random();
+    try std.testing.expectEqual(0, StickyPartition.init(random, 1).current);
+    var seen: [3]bool = @splat(false);
+    for (0..32) |_| seen[StickyPartition.init(random, seen.len).current] = true;
+    try std.testing.expectEqual(@as([3]bool, @splat(true)), seen);
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const alloc = init.arena.allocator();
@@ -225,7 +267,15 @@ pub fn main(init: std.process.Init) !void {
     var cli = client.Client.init(std.heap.page_allocator, io, init.environ_map, &cfg);
     cli.operation = .produce;
     const error_target = ErrorTarget.init(&source, produce.common, init.environ_map);
-    connectAndResolve(&cli, alloc, topic, "write", error_target, if (produce.require_existing) .require_existing else .create);
+    const missing: MissingTopic = if (produce.require_existing)
+        .require_existing
+    else if (produce.create)
+        .create
+    else if (cfg.allow_auto_create_topics)
+        .auto_create
+    else
+        .fail;
+    connectAndResolve(&cli, alloc, topic, "write", error_target, missing);
     if (produce.txn) |txn_id| {
         installSignalHandlers();
         cli.initTransaction(txn_id) catch |err| produceFatal(&cli, err);
@@ -271,7 +321,10 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var rr: usize = 0; // round-robin cursor for unkeyed records
+    var seed: u64 = undefined;
+    io.random(std.mem.asBytes(&seed));
+    var prng = std.Random.DefaultPrng.init(seed);
+    var sticky = StickyPartition.init(prng.random(), nparts);
     var total: u64 = 0;
     var input_lineno: u64 = 0;
     var input_error: ?[]const u8 = null;
@@ -297,7 +350,7 @@ pub fn main(init: std.process.Init) !void {
         // The parsed input can be much larger than the encoded records (e.g.
         // skipped JSON whitespace), and each partition has its own batch.
         if (pending_bytes >= pending_budget or batch_arena.queryCapacity() >= pending_budget) {
-            flushAll(&cli, topic, pend, &batch_arena) catch |err| produceFatal(&cli, err);
+            flushAll(&cli, topic, pend, &batch_arena, &sticky) catch |err| produceFatal(&cli, err);
             if (produce.txn != null and interrupted.load(.acquire))
                 abortInterrupted();
             pending_bytes = 0;
@@ -318,7 +371,7 @@ pub fn main(init: std.process.Init) !void {
             if (produce.txn != null and interrupted.load(.acquire))
                 abortInterrupted();
             if (!ready) {
-                flushAll(&cli, topic, pend, &batch_arena) catch |err| produceFatal(&cli, err);
+                flushAll(&cli, topic, pend, &batch_arena, &sticky) catch |err| produceFatal(&cli, err);
                 pending_bytes = 0;
                 stats.maybeRender();
                 continue;
@@ -359,35 +412,28 @@ pub fn main(init: std.process.Init) !void {
         t_read += timer.lap();
         total += 1;
         const size = recordSize(rec);
-        // Keyed records partition by murmur2 like Kafka's default partitioner;
-        // unkeyed records round-robin so every partition fills together.
-        const target: usize = if (rec.key) |k| blk: {
-            const h = std.hash.murmur.Murmur2_32.hashWithSeed(k, 0x9747b28c);
-            break :blk (h & 0x7fffffff) % nparts;
-        } else blk: {
-            const t = rr;
-            rr = (rr + 1) % nparts;
-            break :blk t;
-        };
-        stats.addPartition(@intCast(target), 1, size);
-        stats.maybeRender();
-        const p = &pend[target];
+        var target = sticky.target(rec.key, nparts);
+        var p = &pend[target];
         if (p.records.items.len > 0 and p.bytes + size + batch_overhead > cfg.batch_size) {
             rec = copyRecord(next_batch_arena.allocator(), rec) catch fatal("out of memory", .{});
-            flushAll(&cli, topic, pend, &batch_arena) catch |err| produceFatal(&cli, err);
+            flushAll(&cli, topic, pend, &batch_arena, &sticky) catch |err| produceFatal(&cli, err);
             if (produce.txn != null and interrupted.load(.acquire))
                 abortInterrupted();
             std.mem.swap(std.heap.ArenaAllocator, &batch_arena, &next_batch_arena);
+            target = sticky.target(rec.key, nparts);
+            p = &pend[target];
             pending_bytes = 0;
             t_flush += timer.lap();
         }
+        stats.addPartition(@intCast(target), 1, size);
+        stats.maybeRender();
         p.records.append(batch_alloc, rec) catch fatal("out of memory", .{});
         p.bytes += size;
         pending_bytes += size;
         if (p.bytes + batch_overhead >= cfg.batch_size) {
             // Cap hit: flush every partition's pending buffer in one pipelined
             // round so all leader conns go in flight together.
-            flushAll(&cli, topic, pend, &batch_arena) catch |err| produceFatal(&cli, err);
+            flushAll(&cli, topic, pend, &batch_arena, &sticky) catch |err| produceFatal(&cli, err);
             pending_bytes = 0;
             t_flush += timer.lap();
         }
@@ -399,7 +445,7 @@ pub fn main(init: std.process.Init) !void {
         if (total == 0) fatal("{s} {d}: {s}", .{ input_location, input_lineno, message });
     }
     const flushed: anyerror!void = blk: {
-        flushAll(&cli, topic, pend, &batch_arena) catch |err| break :blk err;
+        flushAll(&cli, topic, pend, &batch_arena, &sticky) catch |err| break :blk err;
         break :blk cli.produceDrain(topic);
     };
     flushed catch |err| {
@@ -870,9 +916,11 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
             .{term.escaped(source.file.?)},
         ),
         error.InvalidSecurityProtocol => fatal("invalid security.protocol (want PLAINTEXT, SSL, SASL_SSL, or SASL_PLAINTEXT)", .{}),
-        error.InvalidSaslMechanism => fatal("invalid sasl.mechanism (want PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512)", .{}),
+        error.InvalidSaslMechanism => fatal("invalid sasl.mechanism (want PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, or OAUTHBEARER)", .{}),
         error.MissingSaslMechanism => fatal("security.protocol=SASL_* requires sasl.mechanism", .{}),
         error.MissingSaslCredentials => fatal("sasl.mechanism set but sasl.username/sasl.password missing", .{}),
+        error.MissingSaslOauthBearerToken => fatal("sasl.mechanism=OAUTHBEARER requires sasl.oauthbearer.token", .{}),
+        error.MissingSslKeystoreLocation => fatal("ssl.keystore.key requires ssl.keystore.location", .{}),
         error.TargetWithoutFile => {
             const target = source.target.?;
             if (!config.validTargetName(target))
@@ -1031,11 +1079,8 @@ test "produce creation target names the selected cluster and bootstrap endpoints
     try std.testing.expectEqualStrings("the cluster at broker:9092,[::1]:9092", unnamed);
 }
 
-/// True when a missing topic should be created: automatically when stderr
-/// is not a terminal or /dev/tty cannot be opened, else
-/// only when the user confirms at the /dev/tty prompt.
-fn shouldCreateTopic(cli: *client.Client, topic: []const u8, target: ?[]const u8) bool {
-    const tty = openConfirmTerminal(cli.io) orelse return true;
+fn shouldCreateTopic(cli: *client.Client, topic: []const u8, target: ?[]const u8, without_terminal: bool) bool {
+    const tty = openConfirmTerminal(cli.io) orelse return without_terminal;
     defer tty.close(cli.io);
     const label = formatCreationTarget(cli.alloc, cli.cfg, target) catch oom();
     defer cli.alloc.free(label);
@@ -1045,7 +1090,7 @@ fn shouldCreateTopic(cli: *client.Client, topic: []const u8, target: ?[]const u8
 /// Create the missing topic, then poll metadata until the brokers agree on
 /// its partition->leader table (a fresh topic reports no leader briefly).
 fn createAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget) void {
-    if (!shouldCreateTopic(cli, topic, target.name))
+    if (!shouldCreateTopic(cli, topic, target.name, true))
         fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), " and was not created")});
     // TopicAlreadyExists counts as success: someone else won the race.
     _ = cli.createTopic(topic, .{}) catch |err| switch (err) {
@@ -1092,14 +1137,22 @@ const MissingTopic = enum {
     fail,
     require_existing,
     create,
+    auto_create,
 };
 
 /// Bootstrap and fetch topic metadata, exiting with a mode-aware message.
 fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget, missing: MissingTopic) void {
+    var allow_auto_topic_creation = missing == .auto_create;
+    if (allow_auto_topic_creation) {
+        if (openConfirmTerminal(cli.io)) |tty| {
+            tty.close(cli.io);
+            allow_auto_topic_creation = false;
+        }
+    }
     cli.bootstrap() catch fatalErr(cli, "could not reach any bootstrap server");
     var retry: client.Retry = .{};
     while (true) {
-        cli.refreshMetadata(topic) catch |err| switch (err) {
+        cli.refreshMetadataWithAutoCreate(topic, allow_auto_topic_creation) catch |err| switch (err) {
             error.MetadataUnavailable => {
                 if (retry.pause(cli)) continue;
                 fatalErr(cli, "metadata lookup failed");
@@ -1108,6 +1161,18 @@ fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []con
                 .fail => fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), "")}),
                 .require_existing => fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), " (--require-existing prevents creation)")}),
                 .create => createAndResolve(cli, alloc, topic, access, target),
+                .auto_create => {
+                    if (allow_auto_topic_creation) {
+                        // Kafka also returns UNKNOWN_TOPIC_OR_PARTITION while auto-creation is in flight.
+                        if (retry.pause(cli)) continue;
+                        fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), "")});
+                    }
+                    if (!shouldCreateTopic(cli, topic, target.name, false))
+                        fatal("{s}", .{missingTopic(alloc, target, topic, protocol.ErrorCode.unknown_topic_or_partition.name(), " and was not created")});
+                    allow_auto_topic_creation = true;
+                    retry = .{};
+                    continue;
+                },
             },
             error.TopicAuthorizationFailed => fatal(
                 "not authorized to {s} topic '{s}' (check ACLs for this principal; on managed clusters this is also what a missing topic looks like)",
@@ -2880,7 +2945,7 @@ fn nextLine(r: *std.Io.Reader, alloc: std.mem.Allocator) !?[]const u8 {
     return owned;
 }
 
-fn flushAll(c: *client.Client, topic: []const u8, pend: []Pending, arena: *std.heap.ArenaAllocator) !void {
+fn flushAll(c: *client.Client, topic: []const u8, pend: []Pending, arena: *std.heap.ArenaAllocator, sticky: *StickyPartition) !void {
     const alloc = arena.allocator();
     var parts: std.ArrayListUnmanaged(usize) = .empty;
     var sets: std.ArrayListUnmanaged([]const protocol.Record) = .empty;
@@ -2890,6 +2955,7 @@ fn flushAll(c: *client.Client, topic: []const u8, pend: []Pending, arena: *std.h
         try sets.append(alloc, p.records.items);
     }
     if (parts.items.len != 0) try c.produceEnqueue(topic, parts.items, sets.items);
+    sticky.flushed(pend.len, pend[sticky.current].records.items.len != 0);
     for (parts.items) |i| pend[i] = .{};
     _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
 }

@@ -23,7 +23,7 @@ Use one isolation mode per group. Mixing the default with --read-uncommitted can
 ## Install
 
 curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/main/install.sh | sh
-Options: --bin-dir DIR (or KITE_BIN_DIR), --version v0.6.0 to pin v0.6.0 (or KITE_VERSION). Release checksums (SHA256SUMS) are verified.
+Options: --bin-dir DIR (or KITE_BIN_DIR), --version v0.6.1 to pin v0.6.1 (or KITE_VERSION). Release checksums (SHA256SUMS) are verified.
 From source: zig build (Zig 0.17.1).
 
 Help: `kite --help` shows the overview. `kite help COMMAND`, `kite --help COMMAND`, and `kite COMMAND --help` show Core and Advanced/Protocol command options. `kite topic create --help` and `kite group describe --help` show action-specific help. Leading -h/--help never runs the command. `kite --version` / `kite -V` takes no extra arguments.
@@ -58,11 +58,12 @@ kite produce [OPTIONS] [@CLUSTER] TOPIC   one stdin line = one record
 --format json                   JSON envelopes with required value or value_b64 and optional key and headers; non-string value sent verbatim; key_b64/value_b64 and array-header value_b64 decode padded standard base64
 JSON envelopes ignore consume metadata (topic, partition, offset, timestamp) and warn once per other unknown top-level field, up to 16 distinct fields. Use --format value for raw JSON objects, even if they have a field called value.
 --format csv [--key COL]        RFC 4180 CSV rows -> JSON object values, unique header names, optional UTF-8 BOM and key column
+--create                        explicitly create a missing topic with CreateTopics; conflicts with --require-existing
 --require-existing              fail if the topic is missing; never prompt or create it
 -H 'name: value'                header on every record (repeatable)
 --txn ID                        produce all of stdin atomically under transactional ID (commits on EOF, aborts on error or interrupt before commit; if interrupted after commit is sent, exits 130 reporting unknown outcome instead of aborting; requires enable.idempotence=true and broker transaction.partition.verification.enable=true, default in Kafka 3.6+)
 Produce is batched and idempotent by default. stdout is never written.
-A missing topic is created before reading stdin, even for empty or invalid input. Produce prompts only when stderr is a terminal and /dev/tty is available, even with piped stdin or -q. Otherwise (including redirected stderr), it creates the topic without prompting. Pre-create topics for unattended runs.
+Produce asks the broker to auto-create a missing topic by default, respecting broker auto.create.topics.enable. Set allow.auto.create.topics=false in Kite config to disable this request. Creation happens before reading stdin, even for empty or invalid input. When creation is allowed, produce prompts only when stderr is a terminal and /dev/tty is available, even with piped stdin or -q.
 Partial input cannot extend the linger wait for a complete record. Produce throttling is per broker. Routing uses the initial partition count until exit, including pending batches and retries. Drain and restart producers together after growth because keys may move.
 
 ## Topics
