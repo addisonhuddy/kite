@@ -2513,7 +2513,7 @@ pub const Client = struct {
     }
 
     fn produceDrainStop(c: *Client, topic: []const u8, stop: DrainStop) !void {
-        const PendingPart = struct { pidx: i32, batch: []const u8, count: u32 };
+        const PendingPart = struct { pidx: i32, batch: []const u8, count: u32, queued: std.Io.Timestamp };
         var retry: std.ArrayListUnmanaged(PendingPart) = .empty;
         defer retry.deinit(c.alloc);
 
@@ -2532,7 +2532,6 @@ pub const Client = struct {
         }
 
         const idle = stop == .complete_response;
-        var first_queued: ?std.Io.Timestamp = null;
         while (done < c.outstanding.items.len and (retry.items.len > 0 or c.drainStopActive(stop, done))) {
             const o = &c.outstanding.items[done];
             std.debug.assert(o.pidx.len == 1 and o.batches.len == 1 and o.counts.len == 1);
@@ -2542,12 +2541,7 @@ pub const Client = struct {
                 c.outstanding_bytes -= o.bytes;
                 c.releaseConn(o.pidx[0]);
             };
-            const retries_before = retry.items.len;
-            defer if (retry.items.len > retries_before) {
-                if (o.queued) |queued| {
-                    if (first_queued == null or queued.nanoseconds < first_queued.?.nanoseconds) first_queued = queued;
-                }
-            };
+            const queued = o.queued orelse std.Io.Timestamp.now(c.io, .awake);
             if (o.corr >= 0 and c.cfg.acks == .none) {
                 // The broker sends no response: a completed send is all there is.
                 try c.noteUnacked(o.pidx[0], &o.counts[0]);
@@ -2574,7 +2568,7 @@ pub const Client = struct {
                                 if (idle)
                                     defer_retry = true
                                 else
-                                    try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count });
+                                    try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count, .queued = queued });
                             } else {
                                 c.produceErr(topic, pi, result, b.len);
                                 return error.ProduceFailed;
@@ -2587,23 +2581,30 @@ pub const Client = struct {
                         defer_retry = true;
                     } else {
                         for (o.pidx, o.batches, o.counts) |pi, b, count|
-                            try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count });
+                            try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count, .queued = queued });
                     }
                 }
             } else {
                 for (o.pidx, o.batches, o.counts) |pi, b, count|
-                    try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count });
+                    try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count, .queued = queued });
             }
         }
 
         if (retry.items.len == 0) return;
-        var budget: Retry = .{ .started = first_queued, .window_ms = c.cfg.delivery_timeout_ms };
-        while (retry.items.len > 0 and budget.pause(c)) {
+        var budget: Retry = .{ .window_ms = c.cfg.delivery_timeout_ms };
+        while (retry.items.len > 0) {
+            // Each batch has its own delivery deadline; wait no longer than
+            // the earliest one still pending.
+            var oldest = retry.items[0].queued;
+            for (retry.items[1..]) |pending| {
+                if (pending.queued.nanoseconds < oldest.nanoseconds) oldest = pending.queued;
+            }
+            budget.started = oldest;
+            if (!budget.pause(c)) break;
             c.produce_retries += retry.items.len;
             c.vlog("retrying {d} batch(es) after metadata refresh", .{retry.items.len});
-            const deadline = budget.started.?.addDuration(.fromMilliseconds(@intCast(budget.window_ms)));
             {
-                const previous = c.boundBy(deadline);
+                const previous = c.boundBy(c.deliveryDeadline(oldest));
                 defer c.group_deadline = previous;
                 c.refreshMetadata(topic) catch continue;
             }
@@ -2631,7 +2632,8 @@ pub const Client = struct {
                     try retry.append(c.alloc, pp.*);
                     continue;
                 }
-                if (c.partitionLeader(pp.pidx)) |node| try c.waitForProduce(node, budget.started);
+                if (c.partitionLeader(pp.pidx)) |node| try c.waitForProduce(node, pp.queued);
+                const deadline = c.deliveryDeadline(pp.queued);
                 const claim = c.claimConn(pp.pidx) catch {
                     try retry.append(c.alloc, pp.*);
                     continue;
@@ -2697,6 +2699,10 @@ pub const Client = struct {
             c.setErr("produce to {s}: delivery timed out after {d}ms", .{ topic, c.cfg.delivery_timeout_ms });
             return error.ProduceFailed;
         }
+    }
+
+    fn deliveryDeadline(c: *const Client, queued: std.Io.Timestamp) std.Io.Timestamp {
+        return queued.addDuration(.fromMilliseconds(@intCast(c.cfg.delivery_timeout_ms)));
     }
 
     /// Tighten group_deadline to `deadline`, returning the value to restore.
@@ -3212,6 +3218,144 @@ test "a metadata refresh cannot outlast the delivery timeout" {
     try std.testing.expect(started.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds() < 5000);
     try std.testing.expectEqual(1, c.produce_requests);
     try std.testing.expectEqual(null, c.group_deadline);
+}
+
+/// Answers Metadata and Produce on one socket for a two-partition "topic"
+/// led by node 1. Partition p rejects its first `rejections[p]` requests, and
+/// partition 1 is leaderless in the first `leaderless` metadata responses.
+const MockBroker = struct {
+    rejections: [2]u32,
+    leaderless: u32 = 0,
+};
+
+fn mockProduceBroker(io: std.Io, stream: std.Io.net.Stream, broker: *MockBroker) void {
+    serveMockProduce(io, stream, broker) catch {};
+}
+
+fn serveMockProduce(io: std.Io, stream: std.Io.net.Stream, broker: *MockBroker) !void {
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var reader = stream.reader(io, &rbuf);
+    var writer = stream.writer(io, &wbuf);
+    var frame: [4096]u8 = undefined;
+    while (true) {
+        const len = try reader.interface.takeInt(u32, .big);
+        try reader.interface.readSliceAll(frame[0..len]);
+        var d = Decoder.init(frame[0..len]);
+        const key = try d.i16v();
+        _ = try d.i16v();
+        const corr = try d.i32v();
+        var out = Encoder.init(std.testing.allocator);
+        defer out.deinit();
+        try out.i32v(corr);
+        try out.tagBuffer();
+        if (key == protocol.api_key.produce) {
+            try d.skip(@intCast(try d.i16v())); // client_id
+            try d.tagBuffer();
+            _ = try d.compactString(); // transactional_id
+            _ = try d.i16v(); // acks
+            _ = try d.i32v(); // timeout_ms
+            _ = try d.compactArrayLen();
+            _ = try d.compactString(); // topic
+            _ = try d.compactArrayLen();
+            const pidx = try d.i32v();
+            const left = &broker.rejections[@intCast(pidx)];
+            const code: protocol.ErrorCode = if (left.* > 0) .not_leader_or_follower else .none;
+            left.* -|= 1;
+            try encodeProduceResponse(&out, pidx, code, 0);
+        } else {
+            try out.i32v(0); // throttle
+            try out.compactArrayLen(0); // brokers
+            try out.compactString(null); // cluster_id
+            try out.i32v(1); // controller
+            try out.compactArrayLen(1);
+            try out.i16v(0);
+            try out.compactString("topic");
+            for (0..16) |_| try out.boolean(false); // topic_id
+            try out.boolean(false); // is_internal
+            try out.compactArrayLen(2);
+            for (0..2) |p| {
+                try out.i16v(0);
+                try out.i32v(@intCast(p));
+                try out.i32v(if (p == 1 and broker.leaderless > 0) -1 else 1); // leader
+                try out.i32v(0); // epoch
+                for (0..3) |_| try out.compactArrayLen(0);
+                try out.tagBuffer();
+            }
+            try out.i32v(0); // authorized_operations
+            try out.tagBuffer();
+            try out.tagBuffer();
+            broker.leaderless -|= 1;
+        }
+        try writer.interface.writeInt(u32, @intCast(out.written().len), .big);
+        try writer.interface.writeAll(out.written());
+        try writer.interface.flush();
+    }
+}
+
+/// Connections from a Client to mockProduceBroker threads. Deinit after the
+/// client, whose closing sockets end the threads.
+const MockProduce = struct {
+    server: std.Io.net.Server,
+    peers: [5]std.Io.net.Stream = undefined,
+    threads: [5]std.Thread = undefined,
+    n: usize = 0,
+    broker: MockBroker,
+
+    fn init(broker: MockBroker) !MockProduce {
+        const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        return .{ .server = try addr.listen(std.testing.io, .{}), .broker = broker };
+    }
+
+    fn deinit(m: *MockProduce) void {
+        for (m.threads[0..m.n], m.peers[0..m.n]) |thread, peer| {
+            thread.join();
+            peer.close(std.testing.io);
+        }
+        m.server.deinit(std.testing.io);
+    }
+
+    fn connect(m: *MockProduce, env: *std.process.Environ.Map) !*Conn {
+        const io = std.testing.io;
+        const conn = try transport.connect(io, std.testing.allocator, env, "127.0.0.1", m.server.socket.address.getPort(), null, null);
+        m.peers[m.n] = try m.server.accept(io);
+        m.threads[m.n] = try std.Thread.spawn(.{}, mockProduceBroker, .{ io, m.peers[m.n], &m.broker });
+        m.n += 1;
+        return conn;
+    }
+
+    /// Two connections per partition of node 1, plus the control connection.
+    fn attach(m: *MockProduce, c: *Client, env: *std.process.Environ.Map) !void {
+        c.producer_inited = true;
+        c.producer_id = 1;
+        c.producer_epoch = 0;
+        for (0..2) |p| {
+            try c.partitions.append(c.alloc, .{ .index = @intCast(p), .leader = 1 });
+            for (0..2) |slot|
+                try c.conns.put(c.alloc, Client.connKey(1, @intCast(p * Client.conns_per_partition + slot)), try m.connect(env));
+        }
+        c.control = try m.connect(env);
+    }
+};
+
+test "an expiring batch does not shorten the delivery window of a newer one" {
+    const alloc = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{}, .delivery_timeout_ms = 3000, .retry_backoff_ms = 100, .retry_backoff_max_ms = 100 };
+    // Partition 0 succeeds on its first retry; partition 1 needs longer than
+    // the 500ms the older batch has left.
+    var mock = try MockProduce.init(.{ .rejections = .{ 1, 1 }, .leaderless = 9 });
+    defer mock.deinit();
+    var c = Client.init(alloc, std.testing.io, &env, &cfg);
+    defer c.deinit();
+    try mock.attach(&c, &env);
+
+    const records: []const protocol.Record = &.{.{ .value = "value" }};
+    try c.produceEnqueue("topic", &.{ 0, 1 }, &.{ records, records });
+    c.outstanding.items[0].queued = c.outstanding.items[0].queued.?.addDuration(.fromMilliseconds(-2500));
+    try c.produceDrain("topic");
+    try std.testing.expectEqual(2, c.acked_records);
 }
 
 test "SASL renewal respects the broker minimum even when sessions are short" {
