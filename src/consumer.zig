@@ -484,6 +484,7 @@ const GroupSession = struct {
     revoke_commit_timeout_ms: u64 = group_rebalance_timeout_ms,
     owned: std.ArrayList(Cursor) = .empty,
     startup_deadline: ?std.Io.Timestamp = null,
+    startup_paused_at: ?std.Io.Timestamp = null,
     assignment_seen: bool = false,
     positions_pending_initial: bool = false,
     position_leader: ?i32 = null,
@@ -537,13 +538,15 @@ const GroupSession = struct {
         else
             heartbeatTimeoutMs(s.interval, s.hb_timeouts);
         s.c.group_deadline = s.attempt_started.addDuration(.fromMilliseconds(@intCast(timeout)));
-        if (s.startup_deadline) |deadline| s.capDeadline(deadline);
+        if (s.startup_paused_at == null) if (s.startup_deadline) |deadline| s.capDeadline(deadline);
     }
 
     fn beginRound(s: *GroupSession) void {
         s.beginAttempt();
-        if (!s.opts.follow) if (s.recoveryDeadline()) |deadline| s.capDeadline(deadline);
-        if (s.startup_deadline) |deadline| s.capDeadline(deadline);
+        if (s.startup_paused_at == null) {
+            if (!s.opts.follow) if (s.recoveryDeadline()) |deadline| s.capDeadline(deadline);
+            if (s.startup_deadline) |deadline| s.capDeadline(deadline);
+        }
     }
 
     fn capDeadline(s: *GroupSession, deadline: std.Io.Timestamp) void {
@@ -606,6 +609,35 @@ const GroupSession = struct {
         return now.nanoseconds >= deadline.nanoseconds;
     }
 
+    fn extendStartup(s: *GroupSession, elapsed: std.Io.Duration) void {
+        const deadline = s.startup_deadline orelse return;
+        s.startup_deadline = deadline.addDuration(elapsed);
+        if (s.recovery_deadline) |d| s.recovery_deadline = d.addDuration(elapsed);
+        if (s.commit_recovery_deadline) |d| s.commit_recovery_deadline = d.addDuration(elapsed);
+        for (s.owned.items) |*cursor| {
+            if (cursor.fetch_recovery_deadline) |d| cursor.fetch_recovery_deadline = d.addDuration(elapsed);
+        }
+    }
+
+    fn startupOutputStarted(s: *GroupSession) ?std.Io.Timestamp {
+        return if (s.startup_deadline != null) .now(s.c.io, .awake) else null;
+    }
+
+    fn accountStartupPause(s: *GroupSession, now: std.Io.Timestamp, paused: bool) void {
+        if (s.startup_paused_at) |at| s.extendStartup(at.durationTo(now));
+        s.startup_paused_at = if (paused and s.startup_deadline != null) now else null;
+    }
+
+    fn startupOutputFinished(s: *GroupSession, started: ?std.Io.Timestamp) void {
+        if (started) |at| s.extendStartup(at.durationTo(.now(s.c.io, .awake)));
+    }
+
+    fn flushOutput(s: *GroupSession, out: *std.Io.Writer) !void {
+        const started = s.startupOutputStarted();
+        defer s.startupOutputFinished(started);
+        try out.flush();
+    }
+
     fn finishStartupIfReady(s: *GroupSession, now: std.Io.Timestamp) !void {
         const deadline = s.startup_deadline orelse return;
         const ready = s.assignment_seen and for (s.owned.items) |cursor| {
@@ -613,10 +645,11 @@ const GroupSession = struct {
         } else true;
         if (ready) {
             s.startup_deadline = null;
+            s.startup_paused_at = null;
             s.last_record = now;
             return;
         }
-        if (now.nanoseconds >= deadline.nanoseconds) {
+        if ((s.startup_paused_at orelse now).nanoseconds >= deadline.nanoseconds) {
             s.c.setErr("consumer group: startup timed out waiting for assignment, positions, or first Fetch", .{});
             return error.GroupStartupTimeout;
         }
@@ -641,7 +674,7 @@ const GroupSession = struct {
             }
             return;
         }
-        if (now.nanoseconds >= deadline.nanoseconds) return s.recoveryFailed();
+        if ((s.startup_paused_at orelse now).nanoseconds >= deadline.nanoseconds) return s.recoveryFailed();
     }
 
     fn recoveryFailed(s: *GroupSession) error{FetchFailed} {
@@ -866,9 +899,9 @@ const GroupSession = struct {
         const sent = std.Io.Timestamp.now(s.c.io, .awake);
         s.attempt_started = sent;
         var deadline = sent.addDuration(.fromMilliseconds(@intCast(heartbeatTimeoutMs(s.interval, s.hb_timeouts))));
-        if (s.startup_deadline) |startup| {
+        if (s.startup_paused_at == null) if (s.startup_deadline) |startup| {
             if (startup.nanoseconds < deadline.nanoseconds) deadline = startup;
-        }
+        };
         const inflight = s.c.startHeartbeat(alloc, .{
             .group = s.opts.group.?,
             .member_id = &s.member,
@@ -1162,7 +1195,7 @@ const GroupSession = struct {
         // (max.poll.interval.ms in Java, group_rebalance_timeout_ms in Kite)
         // rather than a single heartbeat-sized RPC deadline.
         s.c.group_deadline = std.Io.Timestamp.now(s.c.io, .awake).addDuration(.fromMilliseconds(@intCast(s.revoke_commit_timeout_ms)));
-        if (s.startup_deadline) |deadline| s.capDeadline(deadline);
+        if (s.startup_paused_at == null) if (s.startup_deadline) |deadline| s.capDeadline(deadline);
         var retry: client.Retry = .{};
         while (true) {
             s.commit(alloc, true) catch |err| {
@@ -1710,6 +1743,30 @@ test "group idle starts after successful first fetches and ignores later recover
     try std.testing.expect(try c.groupRemainingMs() > 1000);
 }
 
+test "group startup budget excludes paused time but still expires after resuming" {
+    var c: client.Client = undefined;
+    const paused_at = std.Io.Timestamp.fromNanoseconds(std.time.ns_per_s);
+    const deadline = paused_at.addDuration(.fromMilliseconds(500));
+    const resumed_at = paused_at.addDuration(.fromMilliseconds(46000));
+    var session: GroupSession = .{
+        .c = &c,
+        .opts = .{ .topic = "t", .idle_ms = 10 },
+        .member = @splat('m'),
+        .last_heartbeat = paused_at,
+        .last_record = .zero,
+        .startup_deadline = deadline,
+        .recovery_deadline = deadline,
+    };
+    session.accountStartupPause(paused_at, true);
+    try session.finishStartupIfReady(resumed_at);
+    session.accountStartupPause(resumed_at, false);
+    const shifted_deadline = resumed_at.addDuration(.fromMilliseconds(500));
+    try std.testing.expectEqual(shifted_deadline, session.startup_deadline.?);
+    try std.testing.expectEqual(shifted_deadline, session.recoveryDeadline().?);
+    try session.finishStartupIfReady(resumed_at);
+    try std.testing.expectError(error.GroupStartupTimeout, session.finishStartupIfReady(shifted_deadline));
+}
+
 test "completed group startup starts idle even after the startup deadline" {
     var c: client.Client = undefined;
     const deadline = std.Io.Timestamp.fromNanoseconds(std.time.ns_per_s);
@@ -1847,6 +1904,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     var beat_timeouts: u32 = 0;
     var exit_error: ?anyerror = null;
     while (true) {
+        if (session.startup_paused_at != null) session.accountStartupPause(.now(c.io, .awake), true);
         _ = arena.reset(.{ .retain_with_limit = round_arena_retain_limit });
         session.drainPending(&arena) catch |err| {
             if (!session.recoverEpoch(err)) {
@@ -1860,6 +1918,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;
         const paused = if (opts.controls) |controls| controls.poll(opts.stats) else false;
         const loop_now = std.Io.Timestamp.now(c.io, .awake);
+        session.accountStartupPause(loop_now, paused);
         session.finishStartupIfReady(loop_now) catch |err| {
             exit_error = err;
             break;
@@ -2005,13 +2064,13 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         }
         fetch_opts.fetch_idle_deadline = session.idleDeadline();
         var progress = false;
-        const outcomes = fetchLeader(c, arena.allocator(), fetch_opts, parts.items, out, &scratch, &count, &progress) catch |err| {
+        const outcomes = fetchLeader(c, arena.allocator(), fetch_opts, parts.items, out, &scratch, &count, &progress, &session) catch |err| {
             if (err == error.FetchIdleExpired) {
                 idle_stopped = true;
                 break;
             }
             if (err == error.WaitHookAborted) {
-                try out.flush();
+                try session.flushOutput(out);
                 if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;
                 continue;
             }
@@ -2020,7 +2079,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         };
         const failed = session.applyFetchOutcomes(parts.items, outcomes);
         session.position_fetch_due = false;
-        try out.flush();
+        try session.flushOutput(out);
         if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;
         const fetched_at = std.Io.Timestamp.now(c.io, .awake);
         if (progress) session.last_record = fetched_at;
@@ -2322,7 +2381,7 @@ test "read-committed fetch with records and no last stable offset fails closed" 
     display.heatstrip = true;
     display.mode = .consume;
     var opts: Options = .{ .topic = "t", .group = "g", .stats = &display };
-    try std.testing.expectError(error.FetchFailed, decodeFetch(&c, alloc, opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress));
+    try std.testing.expectError(error.FetchFailed, decodeFetch(&c, alloc, opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress, null));
     try std.testing.expectEqualStrings("fetch partition 0: read-committed response with records has invalid last stable offset -1", c.errDetail());
     try std.testing.expectEqualStrings("", out.written());
     try std.testing.expectEqual(@as(i64, 0), cursor.offset);
@@ -2330,7 +2389,7 @@ test "read-committed fetch with records and no last stable offset fails closed" 
     try std.testing.expectEqual(0, display.partitions.items.len);
 
     opts.isolation = .read_uncommitted;
-    _ = try decodeFetch(&c, alloc, opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress);
+    _ = try decodeFetch(&c, alloc, opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress, null);
     try std.testing.expectEqualStrings("record\n", out.written());
     try std.testing.expectEqual(@as(?i64, 1), pendingCommit(cursor));
     try std.testing.expectEqual(1, display.partitions.items[0].records);
@@ -2390,7 +2449,7 @@ test "mixed fetch replies update only each partition's recovery" {
         try e.tagBuffer();
         try e.tagBuffer();
         var outcomes = [_]FetchOutcome{ .retry, .retry };
-        _ = try decodeFetch(&c, alloc, opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress);
+        _ = try decodeFetch(&c, alloc, opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress, null);
         session.owned.items[0].fetch_recovery_deadline = expired;
         session.owned.items[1].fetch_recovery_deadline = null;
         session.owned.items[2].fetch_recovery_deadline = expired;
@@ -2406,9 +2465,9 @@ test "mixed fetch replies update only each partition's recovery" {
         try std.testing.expectEqual(expired, session.commit_recovery_deadline.?);
     }
     var outcomes = [_]FetchOutcome{ .retry, .retry };
-    _ = try decodeFetch(&c, alloc, session.opts, &parts, &@as([12]u8, @splat(0)), &outcomes, &out.writer, &scratch, &count, &progress);
+    _ = try decodeFetch(&c, alloc, session.opts, &parts, &@as([12]u8, @splat(0)), &outcomes, &out.writer, &scratch, &count, &progress, null);
     try std.testing.expectEqualSlices(FetchOutcome, &.{ .retry, .retry }, &outcomes);
-    try std.testing.expectError(error.Truncated, decodeFetch(&c, alloc, session.opts, &parts, &.{}, &outcomes, &out.writer, &scratch, &count, &progress));
+    try std.testing.expectError(error.Truncated, decodeFetch(&c, alloc, session.opts, &parts, &.{}, &outcomes, &out.writer, &scratch, &count, &progress, null));
     try std.testing.expectEqual(@as(u64, 0), count);
     try std.testing.expect(!progress);
 }
@@ -2441,7 +2500,7 @@ test "throttled empty fetches retain outage state and yield at the heartbeat dea
     var progress = false;
     var outcomes = [_]FetchOutcome{.retry};
     c.group_deadline = now.addDuration(.fromMilliseconds(10));
-    _ = try decodeFetch(&c, alloc, session.opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress);
+    _ = try decodeFetch(&c, alloc, session.opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress, null);
     try std.testing.expect(now.durationTo(std.Io.Timestamp.now(c.io, .awake)).toMilliseconds() < 500);
     try std.testing.expectEqual(FetchOutcome.throttled, outcomes[0]);
     try std.testing.expect(!session.applyFetchOutcomes(&parts, &outcomes));
@@ -2453,7 +2512,7 @@ test "throttled empty fetches retain outage state and yield at the heartbeat dea
     e.written()[2] = 0;
     e.written()[3] = 5;
     const before = std.Io.Timestamp.now(c.io, .awake);
-    _ = try decodeFetch(&c, alloc, session.opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress);
+    _ = try decodeFetch(&c, alloc, session.opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress, null);
     try std.testing.expect(before.durationTo(std.Io.Timestamp.now(c.io, .awake)).toMilliseconds() >= 5);
     try std.testing.expectEqual(FetchOutcome.throttled, outcomes[0]);
 }
@@ -2468,7 +2527,7 @@ fn fetchLeaderLegacy(
     count: *u64,
     progress: *bool,
 ) !void {
-    const outcomes = try fetchLeader(c, alloc, opts, parts, out, scratch, count, progress);
+    const outcomes = try fetchLeader(c, alloc, opts, parts, out, scratch, count, progress, null);
     for (outcomes) |outcome| if (outcome == .retry) return error.RetryFetch;
 }
 
@@ -2569,6 +2628,7 @@ fn fetchLeader(
     scratch: *std.Io.Writer.Allocating,
     count: *u64,
     progress: *bool,
+    session: ?*GroupSession,
 ) ![]const FetchOutcome {
     const outcomes = try alloc.alloc(FetchOutcome, parts.len);
     @memset(outcomes, .retry);
@@ -2654,7 +2714,7 @@ fn fetchLeader(
     if (opts.fetch_idle_deadline) |deadline| {
         if (std.Io.Timestamp.now(c.io, .awake).nanoseconds >= deadline.nanoseconds) return error.FetchIdleExpired;
     }
-    return decodeFetch(c, alloc, decode_opts, parts, resp.body, outcomes, out, scratch, count, progress);
+    return decodeFetch(c, alloc, decode_opts, parts, resp.body, outcomes, out, scratch, count, progress, session);
 }
 
 test "fetch request honors fetch.max.bytes for partition_max_bytes" {
@@ -2711,6 +2771,7 @@ fn decodeFetch(
     scratch: *std.Io.Writer.Allocating,
     count: *u64,
     progress: *bool,
+    session: ?*GroupSession,
 ) ![]const FetchOutcome {
     const leader = parts[0].cursor.leader;
     var d = Decoder.init(response);
@@ -2798,6 +2859,8 @@ fn decodeFetch(
             var batch_epoch: i32 = -1;
             const previous_offset = part.cursor.offset;
             if (records) |blob| {
+                const started = if (session) |s| s.startupOutputStarted() else null;
+                defer if (session) |s| s.startupOutputFinished(started);
                 var ctx = RecordSink{
                     .out = out,
                     .count = count,

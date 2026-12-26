@@ -5,6 +5,7 @@ import concurrent.futures
 import contextlib
 import os
 import pty
+import select
 import signal
 import socketserver
 import ssl
@@ -18,6 +19,8 @@ import time
 
 
 STARTUP_MODES = ("idle-slow-first-fetch", "idle-empty-assignment", "idle-multi-leader", "idle-startup-error")
+SUSPENDED_STARTUP_MODES = ("idle-multi-leader-backpressure", "idle-multi-leader-paused")
+MULTI_LEADER_STARTUP_MODES = ("idle-multi-leader", *SUSPENDED_STARTUP_MODES)
 
 
 def pack(fmt, *values):
@@ -33,8 +36,18 @@ def string(data, pos):
     return data[pos + 1:pos + 1 + size], pos + 1 + size
 
 
-def batch(offset=0):
-    record = b"\x14\x00\x00\x00\x01\x08kept\x00"
+def uvarint(value):
+    encoded = bytearray()
+    while value >= 128:
+        encoded.append((value & 127) | 128)
+        value >>= 7
+    encoded.append(value)
+    return bytes(encoded)
+
+
+def batch(offset=0, value=b"kept"):
+    record = b"\x00\x00\x00\x01" + uvarint(len(value) * 2) + value + b"\x00"
+    record = uvarint(len(record) * 2) + record
     data = pack("hiqqqhii", 0, 0, 0, 0, -1, -1, -1, 1) + record
     crc = 0xffffffff
     for byte in data:
@@ -95,6 +108,8 @@ class Broker(socketserver.ThreadingTCPServer):
         self.position_fetches = []
         self.position_lists = []
         self.produced = False
+        self.first_fetch = threading.Event()
+        self.release_fetch = threading.Event()
 
     def get_request(self):
         sock, addr = super().get_request()
@@ -267,14 +282,14 @@ class Handler(socketserver.StreamRequestHandler):
                     return
                 if api == 68 and broker.mode == "no-join-heartbeat":
                     return
-                split = broker.mode in ("healthy", "partition-bound", "follow-partition", "reset-fair", "idle-multi-leader")
+                split = broker.mode in ("healthy", "partition-bound", "follow-partition", "reset-fair", *MULTI_LEADER_STARTUP_MODES)
                 connection_test = broker.mode.endswith("-connection")
                 paired = split or connection_test or broker.mode == "hints-mixed"
                 if api == 3 and split and broker.fetch_old_fault and not (broker.mode == "follow-partition" and time.monotonic() - broker.started >= 50):
                     return
                 if api == 1 and (broker.mode == "leader" or split):
                     broker.fetch_nodes.append(self.server.node)
-                    if self.server.node == 1 and broker.mode not in ("reset-fair", "idle-multi-leader") and not (broker.mode == "follow-partition" and time.monotonic() - broker.started >= 50):
+                    if self.server.node == 1 and broker.mode not in ("reset-fair", *MULTI_LEADER_STARTUP_MODES) and not (broker.mode == "follow-partition" and time.monotonic() - broker.started >= 50):
                         broker.fetch_old_fault = True
                         time.sleep(1.1)
                         return
@@ -464,7 +479,7 @@ class Handler(socketserver.StreamRequestHandler):
                         epoch = -1 if broker.mode == "epoch-unknown" else 0
                         response = response[:-25] + pack("iqi", 0, 5, epoch) + bytes(9)
                     if paired:
-                        offset = 0 if broker.mode == "idle-multi-leader" else -1
+                        offset = 0 if broker.mode in MULTI_LEADER_STARTUP_MODES else -1
                         offsets = b"".join(pack("iqi", p, offset, -1) + b"\x00" * 4 for p in (0, 1))
                         response = b"\x00" * 4 + b"\x02" + text(b"g") + b"\x02" + text(b"example") + b"\x03" + offsets + b"\x00" * 5
                     if broker.mode.startswith("hints-"):
@@ -568,8 +583,18 @@ class Handler(socketserver.StreamRequestHandler):
                         records, end = (batch(0) if first else b""), 1
                     if broker.mode == "idle-startup-error":
                         fetch_code, records = 29, b""
+                    if broker.mode in SUSPENDED_STARTUP_MODES:
+                        first = broker.fetch_nodes.count(self.server.node) == 1
+                        if first and self.server.node == 1:
+                            broker.first_fetch.set()
+                            if broker.mode == "idle-multi-leader-paused":
+                                assert broker.release_fetch.wait(5)
+                            records = batch(value=b"x" * (256 * 1024)) if broker.mode == "idle-multi-leader-backpressure" else batch()
+                        else:
+                            records = batch() if first else b""
+                        end = 1
                     length = len(records) + 1
-                    size = bytes([length]) if length < 128 else bytes([length % 128 + 128, length // 128])
+                    size = uvarint(length)
                     part = pack("ihqqq", self.server.node - 1 if split else 0, fetch_code, end, end, -1) + b"\x00" + pack("i", -1) + size + records + b"\x00"
                     response = b"\x00" * 10 + b"\x02" + text(b"example") + b"\x02" + part + b"\x00\x00"
                     if connection_test:
@@ -628,6 +653,46 @@ def make_tls_context(tmpdir):
     return ctx, cert
 
 
+def check_suspended_startup(broker, args, env):
+    paused = broker.mode == "idle-multi-leader-paused"
+    with contextlib.ExitStack() as stack:
+        master, slave = pty.openpty() if paused else (None, None)
+        if paused:
+            stack.callback(os.close, master)
+            stack.callback(os.close, slave)
+        consumer = stack.enter_context(subprocess.Popen(
+            args, env=env, stdin=slave, stderr=slave if paused else subprocess.PIPE,
+            stdout=subprocess.PIPE, text=True, start_new_session=paused,
+        ))
+        try:
+            assert broker.first_fetch.wait(8), broker.fetch_nodes
+            if paused:
+                os.write(master, b"p")
+                broker.release_fetch.set()
+                status = b""
+                deadline = time.monotonic() + 5
+                while b"kite: paused" not in status:
+                    assert select.select([master], [], [], max(0, deadline - time.monotonic()))[0], status
+                    status += os.read(master, 4096)
+                deadline = time.monotonic() + 46
+                while (left := deadline - time.monotonic()) > 0:
+                    assert consumer.poll() is None, status
+                    if select.select([master], [], [], min(left, 1))[0]:
+                        status = os.read(master, 4096)
+            else:
+                assert select.select([consumer.stdout], [], [], 5)[0], "no stdout from leader 1"
+                time.sleep(46)
+            assert broker.fetch_nodes == [1], broker.fetch_nodes
+            if paused:
+                assert consumer.poll() is None, status
+                os.write(master, b"p")
+            stdout, stderr = consumer.communicate(timeout=8)
+            return subprocess.CompletedProcess(args, consumer.returncode, stdout, stderr)
+        finally:
+            if consumer.poll() is None:
+                consumer.kill()
+
+
 def check(mode):
     with contextlib.ExitStack() as stack:
         ssl_ctx = None
@@ -637,7 +702,7 @@ def check(mode):
             ssl_ctx, cert_path = make_tls_context(tmpdir)
             extra_env = {"SECURITY_PROTOCOL": "SSL", "SSL_TRUSTSTORE_LOCATION": cert_path}
         broker = stack.enter_context(Broker(mode.removesuffix("-legacy"), ssl_context=ssl_ctx))
-        if mode in ("leader", "healthy", "partition-bound", "follow-partition", "reset-fair", "idle-multi-leader", "short-heartbeat-coord-failover", "short-heartbeat-rediscover-alt-broker", "short-heartbeat-rediscover-silent-broker") or mode.startswith("position-"):
+        if mode in ("leader", "healthy", "partition-bound", "follow-partition", "reset-fair", *MULTI_LEADER_STARTUP_MODES, "short-heartbeat-coord-failover", "short-heartbeat-rediscover-alt-broker", "short-heartbeat-rediscover-silent-broker") or mode.startswith("position-"):
             broker.secondary = stack.enter_context(Broker(mode, broker))
             threading.Thread(target=broker.secondary.serve_forever, daemon=True).start()
         if mode == "position-slow-leaders":
@@ -647,7 +712,7 @@ def check(mode):
         threading.Thread(target=broker.serve_forever, daemon=True).start()
         if mode == "idle-slow-offset-fetch":
             flags = ["--idle", "100ms", "-n", "1"]
-        elif mode in STARTUP_MODES:
+        elif mode in (*STARTUP_MODES, *SUSPENDED_STARTUP_MODES):
             flags = ["--idle", "100ms"]
         elif mode == "throttle-idle":
             flags = ["--idle", "200ms"]
@@ -674,13 +739,23 @@ def check(mode):
         host = "localhost" if mode.endswith("-tls") else "127.0.0.1"
         args = [sys.argv[1], "consume", *([] if mode == "throttle-idle" or mode.endswith("-legacy") else ["-g", "g"]), *([] if mode == "position-latest" else ["-B"]), *flags, "--json", "example"]
         env = {**os.environ, "BOOTSTRAP_SERVERS": f"{host}:{broker.server_address[1]}", **extra_env}
-        result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=5 if mode in STARTUP_MODES else 65)
+        if mode in SUSPENDED_STARTUP_MODES:
+            result = check_suspended_startup(broker, args, env)
+        else:
+            result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=5 if mode in STARTUP_MODES else 65)
         broker.shutdown()
         if broker.secondary:
             broker.secondary.shutdown()
         if broker.tertiary:
             broker.tertiary.shutdown()
         rows = [json.loads(line) for line in result.stdout.splitlines()]
+        if mode in SUSPENDED_STARTUP_MODES:
+            assert result.returncode == 0, (result.returncode, result.stderr, broker.fetch_nodes)
+            assert broker.fetch_nodes[:2] == [1, 2], broker.fetch_nodes
+            assert [(r["partition"], r["offset"]) for r in rows] == [(0, 0), (1, 0)]
+            assert broker.commits, result.stderr
+            print("PASS group recovery", mode, flush=True)
+            return
         if mode == "idle-slow-offset-fetch":
             assert broker.slow_offset_fetch_done, result.stderr
             assert result.returncode == 0 and [r["offset"] for r in rows] == [0], result
@@ -939,4 +1014,7 @@ if len(sys.argv) == 2:
         check(mode)
 
 with concurrent.futures.ThreadPoolExecutor() as pool:
+    suspended_startups = [pool.submit(check, mode) for mode in SUSPENDED_STARTUP_MODES] if len(sys.argv) == 2 else []
     list(pool.map(check, sys.argv[2:] or ("epoch-divergent", "epoch-resume", "epoch-unknown", "position-slow-leaders", "position-backlog", "position-latest", "position-timeout", "partition-connection", "partition-connection-legacy", "request-connection", "transport-connection", "assignment", "leader", "healthy", "short-heartbeat", "short-heartbeat-slow-coordinator", "short-heartbeat-slow-107ms", "short-heartbeat-slow-125ms", "short-heartbeat-slow-130ms", "short-heartbeat-slow-350ms", "short-heartbeat-slow-125ms-revoke", "short-heartbeat-slow-leader", "short-heartbeat-session", "short-heartbeat-session-slow-leader", "short-heartbeat-lost-reply", "short-heartbeat-lost-reply-tls", "short-heartbeat-lost-reply-below-min", "short-heartbeat-lost-reply-after-slow", "short-heartbeat-fragmented-reply", "short-heartbeat-1000ms-slow", "short-heartbeat-fence-during-fetch", "short-heartbeat-fence-commit-backoff", "short-heartbeat-revoke-during-fetch", "short-heartbeat-coord-failover", "short-heartbeat-rediscover-alt-broker", "short-heartbeat-rediscover-silent-broker", "short-heartbeat-slow-metadata", "short-heartbeat-metadata-fallback-socket", "short-heartbeat-slow-offset-fetch", "short-heartbeat-1ms", "short-heartbeat-2ms", "partition-bound", "reset", "reset-fail", "reset-fair", "throttle-idle", "adoption", "metadata", "offsets", "idle-confirmed", "idle-unconfirmed", "bounded", "commit-bound", "follow-commit", "follow-fetch", "follow-partition", "follow-coordinator", "no-join", "no-join-heartbeat", "follow-join")))
+    for startup in suspended_startups:
+        startup.result()
