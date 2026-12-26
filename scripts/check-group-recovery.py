@@ -17,7 +17,7 @@ import threading
 import time
 
 
-FENCED_QUEUE_MODES = ("idle-fenced-queued", "idle-fenced-slow-list", "idle-fenced-failed-list")
+FENCED_QUEUE_MODES = ("idle-fenced-queued", "idle-fenced-slow-list", "idle-fenced-failed-list", "idle-fenced-slow-first-fetch")
 
 
 def pack(fmt, *values):
@@ -457,7 +457,7 @@ class Handler(socketserver.StreamRequestHandler):
                     if broker.mode == "short-heartbeat-slow-offset-fetch" and not broker.slow_offset_fetch_done:
                         broker.slow_offset_fetch_done = True
                         time.sleep(0.32)
-                    if broker.mode == "idle-slow-offset-fetch" or broker.mode in FENCED_QUEUE_MODES:
+                    if broker.mode == "idle-slow-offset-fetch" or (broker.mode in FENCED_QUEUE_MODES and broker.mode != "idle-fenced-slow-first-fetch"):
                         broker.slow_offset_fetch_done = True
                         time.sleep(0.3)
                     response = b"\x00" * 4 + b"\x02" + text(b"g") + b"\x02" + text(b"example") + b"\x02" + pack("iqi", 0, -1, -1) + b"\x00" * 9
@@ -570,7 +570,14 @@ class Handler(socketserver.StreamRequestHandler):
                     end = max(1, struct.unpack_from(">q", records)[0] + 1) if records else 1
                     if broker.mode in FENCED_QUEUE_MODES:
                         wait, = struct.unpack_from(">i", req, 15 + struct.unpack_from(">h", req, 8)[0])
-                        assert wait == 0 and broker.slow_offset_fetch_done, (wait, broker.slow_offset_fetch_done)
+                        if broker.mode == "idle-fenced-slow-first-fetch":
+                            if len(broker.fetches) == 1:
+                                assert wait > 0, wait
+                                time.sleep(1.2)
+                            else:
+                                assert wait == 0, wait
+                        else:
+                            assert wait == 0 and broker.slow_offset_fetch_done, (wait, broker.slow_offset_fetch_done)
                         records, end = batch(0) + batch(1), 2
                     length = len(records) + 1
                     size = bytes([length]) if length < 128 else bytes([length % 128 + 128, length // 128])
@@ -654,7 +661,7 @@ def check(mode):
         if mode == "idle-slow-offset-fetch":
             flags = ["--idle", "100ms", "-n", "1"]
         elif mode in FENCED_QUEUE_MODES:
-            flags = ["--idle", "100ms"]
+            flags = ["--idle", "1s" if mode == "idle-fenced-slow-first-fetch" else "100ms"]
         elif mode == "idle-late-other-broker":
             flags = ["--idle", "100ms"]
         elif mode == "throttle-idle":
@@ -721,9 +728,10 @@ def check(mode):
                 assert broker.fence_requests == 2, broker.fence_requests
                 assert "queued records deferred" not in result.stderr, result.stderr
             assert result.returncode == 0 and [r["offset"] for r in rows] == [0], result
-            assert len(broker.fetches) == 1 and all(p == 0 and offset == 1 for p, offset, _ in broker.offset_epochs), (broker.fetches, broker.offset_epochs)
+            expected_fetches = 2 if mode == "idle-fenced-slow-first-fetch" else 1
+            assert len(broker.fetches) == expected_fetches and all(p == 0 and offset == 1 for p, offset, _ in broker.offset_epochs), (broker.fetches, broker.offset_epochs)
             assert broker.offset_epochs, result.stderr
-            delay = broker.commits[0] - broker.fetches[0]
+            delay = broker.commits[0] - broker.fetches[-1]
             assert delay < 0.15, f"fenced Fetch delayed the commit by {delay:.3f}s"
             print("PASS group recovery", mode, flush=True)
             return

@@ -526,9 +526,6 @@ pub const Client = struct {
             !(key == protocol.api_key.sasl_authenticate and ver < 2);
         const resp_tags = flexible and key != protocol.api_key.api_versions;
         try protocol.encodeRequest(&e, key, ver, flexible, "kite", ctx, body_fn);
-        if (comptime @typeInfo(@TypeOf(ctx)) == .@"struct" and @hasField(@TypeOf(ctx), "fetch_started")) {
-            if (ctx.fetch_started) |started| started.* = true;
-        }
         try transport.send(conn, e.written());
         const on_control = c.control != null and conn == c.control.?;
         const prev_control_busy = c.control_busy;

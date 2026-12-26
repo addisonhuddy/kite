@@ -70,8 +70,8 @@ uncommitted offsets unrecovered, Kite reports a commit failure instead of
 exiting 0.
 
 With `--group` and `--idle`, Kite snapshots end offsets before the first
-assignment starts the idle clock. If assignment setup uses up the window before
-any Fetch is sent, Kite makes a bounded zero-wait check for queued records below
+assignment starts the idle clock. If idle expires before Kite processes the first
+Fetch response, it makes a bounded zero-wait check for queued records below
 those offsets. Records at or beyond the snapshot are left for a later read.
 If a partition has no usable snapshot, Kite skips its fallback check and warns
 on stderr that queued records were deferred.

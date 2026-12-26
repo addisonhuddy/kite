@@ -491,7 +491,7 @@ const GroupSession = struct {
     owned: std.ArrayList(Cursor) = .empty,
     idle_fence: std.ArrayList(Cursor) = .empty,
     idle_fence_topic_id: ?[16]u8 = null,
-    fetch_started: bool = false,
+    fetch_response_processed: bool = false,
     assignment_seen: bool = false,
     positions_pending_initial: bool = false,
     position_leader: ?i32 = null,
@@ -792,7 +792,7 @@ const GroupSession = struct {
         s.owned.clearRetainingCapacity();
         s.idle_fence.clearRetainingCapacity();
         s.idle_fence_topic_id = null;
-        s.fetch_started = false;
+        s.fetch_response_processed = false;
         s.commit_recovery_deadline = null;
         s.epoch = 0;
         s.heartbeat_due = true;
@@ -2014,7 +2014,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             if (deadline.nanoseconds <= c.group_deadline.?.nanoseconds) fetch_opts.fetch_idle_deadline = deadline;
         }
         var progress = false;
-        const outcomes = fetchLeader(c, arena.allocator(), fetch_opts, parts.items, out, &scratch, &count, &progress, &session.fetch_started) catch |err| {
+        const outcomes = fetchLeader(c, arena.allocator(), fetch_opts, parts.items, out, &scratch, &count, &progress, &session.fetch_response_processed) catch |err| {
             if (err == error.FetchIdleExpired or err == error.FetchTimedOut) {
                 idle_stopped = true;
                 break;
@@ -2052,7 +2052,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             }
         } else retry = .{};
     }
-    if (idle_stopped and !session.fetch_started) {
+    if (idle_stopped and !session.fetch_response_processed) {
         fetchIdleFence(&session, arena.allocator(), out, &scratch, &count) catch |err| {
             exit_error = err;
         };
@@ -2540,7 +2540,6 @@ const FetchRequestCtx = struct {
     max_wait_ms: u64,
     max_bytes: usize,
     isolation: protocol.Isolation,
-    fetch_started: ?*bool = null,
 };
 
 fn encodeFetchBody(e: *Encoder, ctx: FetchRequestCtx) protocol.ProtoError!void {
@@ -2630,7 +2629,7 @@ fn fetchLeader(
     scratch: *std.Io.Writer.Allocating,
     count: *u64,
     progress: *bool,
-    fetch_started: ?*bool,
+    fetch_response_processed: ?*bool,
 ) ![]const FetchOutcome {
     const outcomes = try alloc.alloc(FetchOutcome, parts.len);
     @memset(outcomes, .retry);
@@ -2688,7 +2687,6 @@ fn fetchLeader(
         .max_wait_ms = wait_ms,
         .max_bytes = c.cfg.fetch_max_bytes,
         .isolation = opts.isolation,
-        .fetch_started = fetch_started,
     }, encodeFetchBody) catch |err| {
         if (err == error.WaitHookAborted) {
             c.dropConn(client.Client.connKey(leader, 0));
@@ -2715,7 +2713,9 @@ fn fetchLeader(
     if (opts.fetch_idle_deadline) |deadline| {
         if (std.Io.Timestamp.now(c.io, .awake).nanoseconds >= deadline.nanoseconds) return error.FetchIdleExpired;
     }
-    return decodeFetch(c, alloc, decode_opts, parts, resp.body, outcomes, out, scratch, count, progress);
+    const result = try decodeFetch(c, alloc, decode_opts, parts, resp.body, outcomes, out, scratch, count, progress);
+    if (fetch_response_processed) |processed| processed.* = true;
+    return result;
 }
 
 test "fetch request honors fetch.max.bytes for partition_max_bytes" {
