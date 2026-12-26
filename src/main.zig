@@ -1140,8 +1140,7 @@ const MissingTopic = enum {
     auto_create,
 };
 
-/// Bootstrap and fetch topic metadata, exiting with a mode-aware message.
-fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget, missing: MissingTopic) void {
+fn resolveTopic(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget, missing: MissingTopic) void {
     var allow_auto_topic_creation = missing == .auto_create;
     if (allow_auto_topic_creation) {
         if (openConfirmTerminal(cli.io)) |tty| {
@@ -1149,7 +1148,6 @@ fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []con
             allow_auto_topic_creation = false;
         }
     }
-    cli.bootstrap() catch fatalErr(cli, "could not reach any bootstrap server");
     var retry: client.Retry = .{};
     while (true) {
         cli.refreshMetadataWithAutoCreate(topic, allow_auto_topic_creation) catch |err| switch (err) {
@@ -1182,6 +1180,12 @@ fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []con
         };
         return;
     }
+}
+
+/// Bootstrap and fetch topic metadata, exiting with a mode-aware message.
+fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget, missing: MissingTopic) void {
+    cli.bootstrap() catch fatalErr(cli, "could not reach any bootstrap server");
+    resolveTopic(cli, alloc, topic, access, target, missing);
 }
 
 fn writeShellArg(w: *std.Io.Writer, arg: []const u8) std.Io.Writer.Error!void {
@@ -1243,19 +1247,29 @@ fn runConsume(init: std.process.Init, command: cli_args.Command, args: []const [
         .ok => |value| value,
     };
     const topic_name = consume.topic;
+    const topic_label = consume.topic_regex orelse if (consume.topics.len > 1)
+        std.mem.join(alloc, ",", consume.topics) catch oom()
+    else
+        topic_name;
     const verbose = consume.common.verbose;
     const quiet = consume.common.quiet;
 
     var cfg = loadConfig(init, alloc, consume.common, &dummy_source);
     // Periodic metadata replaces broker and partition allocations out of arena order.
-    const client_alloc = if (consume.follow and consume.group == null and consume.partition == null)
+    const client_alloc = if (consume.group != null or (consume.follow and consume.partition == null))
         std.heap.page_allocator
     else
         alloc;
     var cli = client.Client.init(client_alloc, init.io, init.environ_map, &cfg);
     cli.operation = .consume;
     const target = ErrorTarget.init(&dummy_source, consume.common, init.environ_map);
-    connectAndResolve(&cli, alloc, topic_name, "read", target, .fail);
+    cli.bootstrap() catch fatalErr(&cli, "could not reach any bootstrap server");
+    if (consume.topic_regex == null) {
+        if (consume.topics.len > 1) {
+            for (consume.topics[1..]) |topic| resolveTopic(&cli, alloc, topic, "read", target, .fail);
+        }
+        resolveTopic(&cli, alloc, topic_name, "read", target, .fail);
+    }
 
     const stdout_tty = std.Io.File.stdout().isTty(init.io) catch false;
     const stdout_color = stdout_tty and term.detect(init.io, std.Io.File.stdout(), init.environ_map);
@@ -1278,7 +1292,7 @@ fn runConsume(init: std.process.Init, command: cli_args.Command, args: []const [
 
     var stdout_buf: [64 * 1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &stdout_buf);
-    var stats = stats_mod.Stats.init(init.io, topic_name, stderr_tty and !verbose and !quiet);
+    var stats = stats_mod.Stats.init(init.io, topic_label, stderr_tty and !verbose and !quiet);
     stats.pretty = stderr_tty;
     stats.heatstrip = consume.heatstrip;
     stats.mode = .consume;
@@ -1304,7 +1318,7 @@ fn runConsume(init: std.process.Init, command: cli_args.Command, args: []const [
         var line: [128]u8 = undefined;
         var w: std.Io.Writer = .fixed(&line);
         limits.writeVerbose(&w) catch unreachable;
-        std.debug.print("kite: consuming '{s}'{s}\n", .{ topic_name, w.buffered() });
+        std.debug.print("kite: consuming '{s}'{s}\n", .{ topic_label, w.buffered() });
     }
     installSignalHandlers();
     const tty = if (!quiet and consume.max_records != 0 and stderr_tty) openConfirmTerminal(init.io) else null;
@@ -1329,7 +1343,11 @@ fn runConsume(init: std.process.Init, command: cli_args.Command, args: []const [
     var diagnostics: consumer.Diagnostics = .{};
     const consumed = consumer.run(&cli, .{
         .topic = topic_name,
+        .topics = consume.topics,
+        .topic_regex = consume.topic_regex,
         .group = consume.group,
+        .group_protocol = consume.group_protocol orelse cfg.group_protocol,
+        .group_instance_id = consume.group_instance_id orelse cfg.group_instance_id,
         .isolation = consume.isolation,
         .follow = consume.follow,
         .start = consume.start,
@@ -1401,10 +1419,10 @@ fn runConsume(init: std.process.Init, command: cli_args.Command, args: []const [
             reason;
         if (term.color.enabled)
             std.debug.print("{s}{d}{s} record(s) consumed from '{s}{s}{s}'{s}\n", .{
-                term.bold, consumed, term.reset, term.cyan, topic_name, term.reset, old_reason,
+                term.bold, consumed, term.reset, term.cyan, topic_label, term.reset, old_reason,
             })
         else
-            std.debug.print("{d} record(s) consumed from '{s}'{s}\n", .{ consumed, topic_name, old_reason });
+            std.debug.print("{d} record(s) consumed from '{s}'{s}\n", .{ consumed, topic_label, old_reason });
         stats.finish();
     }
     if (consumed == 0 and !quiet) {
@@ -1438,7 +1456,7 @@ fn runConsume(init: std.process.Init, command: cli_args.Command, args: []const [
                 else
                     note("assigned partitions with out-of-range saved offsets restarted from the beginning", .{});
             }
-            if (diagnostics.saved or ((diagnostics.fresh or diagnostics.saved_offsets_reset) and consume.start == .latest)) {
+            if (topic_name.len != 0 and (diagnostics.saved or ((diagnostics.fresh or diagnostics.saved_offsets_reset) and consume.start == .latest))) {
                 const preview_args = consumeHintArgs(alloc, topic_name, consume.common) catch fatal("out of memory", .{});
                 const isolation_arg = if (consume.isolation == .read_uncommitted) " --read-uncommitted" else "";
                 note("preview history without changing group offsets: kite consume -o start -n 10 --idle 3s {s}{s}", .{ preview_args, isolation_arg });
@@ -1714,7 +1732,7 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
         }
         if (!found) rows.append(alloc, .{ .topic = p.topic, .partition = p.partition, .member = p.member_id, .client_id = p.client_id }) catch oom();
     }
-    std.mem.sort(Row, rows.items, {}, struct {
+    std.sort.heap(Row, rows.items, {}, struct {
         fn less(_: void, a: Row, b: Row) bool {
             const order = std.mem.order(u8, a.topic, b.topic);
             return order == .lt or (order == .eq and a.partition < b.partition);

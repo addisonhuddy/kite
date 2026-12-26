@@ -546,7 +546,10 @@ pub const Client = struct {
             protocol.api_key.create_topics, protocol.api_key.delete_topics, protocol.api_key.create_partitions => 30000,
             else => if (comptime @typeInfo(@TypeOf(ctx)) == .@"struct" and @hasField(@TypeOf(ctx), "max_wait_ms")) ctx.max_wait_ms else 0,
         };
-        const timeout = try c.requestTimeoutMs(server_wait);
+        const timeout = switch (key) {
+            protocol.api_key.join_group, protocol.api_key.sync_group => try c.groupRemainingMs(),
+            else => try c.requestTimeoutMs(server_wait),
+        };
         transport.setTimeout(conn, timeout);
         var e = Encoder.init(alloc);
         defer e.deinit();
@@ -561,7 +564,11 @@ pub const Client = struct {
         if (fetch_idle_deadline) |deadline| {
             if (std.Io.Timestamp.now(c.io, .awake).nanoseconds >= deadline.nanoseconds) return error.FetchIdleExpired;
         }
-        try transport.send(conn, e.written());
+        return c.exchangeRequest(conn, alloc, key, e.written(), timeout, resp_tags, fetch_idle_deadline);
+    }
+
+    noinline fn exchangeRequest(c: *Client, conn: *Conn, alloc: std.mem.Allocator, key: i16, request: []const u8, timeout: u64, resp_tags: bool, fetch_idle_deadline: ?std.Io.Timestamp) !Resp {
+        try transport.send(conn, request);
         const on_control = c.control != null and conn == c.control.?;
         const prev_control_busy = c.control_busy;
         if (on_control) c.control_busy = true;
@@ -569,7 +576,7 @@ pub const Client = struct {
             c.control_busy = prev_control_busy;
         };
         const active_hook: ?transport.WaitHook =
-            if (c.wait_hook != null and key != protocol.api_key.consumer_group_heartbeat and key != protocol.api_key.find_coordinator and
+            if (c.wait_hook != null and key != protocol.api_key.consumer_group_heartbeat and key != protocol.api_key.heartbeat and key != protocol.api_key.find_coordinator and
             key != protocol.api_key.api_versions and key != protocol.api_key.sasl_handshake and key != protocol.api_key.sasl_authenticate)
                 c.wait_hook
             else
@@ -1075,6 +1082,9 @@ pub const Client = struct {
         c.setErr("consumer group: {s}", .{code.name()});
         if (code == .fenced_member_epoch) return error.FencedMemberEpoch;
         if (code == .unknown_member_id) return error.UnknownMemberId;
+        if (code == .illegal_generation) return error.IllegalGeneration;
+        if (code == .rebalance_in_progress) return error.RebalanceInProgress;
+        if (code == .fenced_instance_id) return error.FencedInstanceId;
         if (code == .stale_member_epoch) return error.StaleMemberEpoch;
         if (code == .group_id_not_found) return error.GroupNotFound;
         return error.GroupFailed;
@@ -1100,7 +1110,7 @@ pub const Client = struct {
 
     pub fn groupRequest(c: *Client, alloc: std.mem.Allocator, group: []const u8, key: i16, ver: i16, api: []const u8, ctx: anytype, comptime encode: fn (*Encoder, @TypeOf(ctx)) protocol.ProtoError!void) !GroupResp {
         if (c.operation != .describe_group) try c.requireVersion(key, ver, api);
-        const slot: u32 = if (key == protocol.api_key.consumer_group_heartbeat) 0xFFFF_FFFD else 0xFFFF_FFFE;
+        const slot: u32 = if (key == protocol.api_key.consumer_group_heartbeat or key == protocol.api_key.heartbeat) 0xFFFF_FFFD else 0xFFFF_FFFE;
         var retry: Retry = .{};
         var request = ctx;
         while (true) {
@@ -1231,6 +1241,65 @@ pub const Client = struct {
         }
     }
 
+    fn retryClassicGroup(c: *Client, retry: *Retry, node: i32, slot: u32, code: protocol.ErrorCode) !bool {
+        if (!isCoordinatorError(code)) return false;
+        c.invalidateCoordinatorEndpoint(node, slot);
+        if (try retry.pauseOrAbort(c)) return true;
+        _ = try c.groupRemainingMs();
+        return false;
+    }
+
+    pub fn joinGroup(c: *Client, alloc: std.mem.Allocator, req: protocol.JoinGroup) !protocol.JoinResult {
+        var retry: Retry = .{};
+        var request = req;
+        while (true) {
+            const res = try c.groupRequest(alloc, req.group, protocol.api_key.join_group, protocol.version.join_group, "JoinGroup", request, protocol.joinGroupRequest);
+            var d = Decoder.init(res.resp.body);
+            const result = try protocol.joinGroupResponse(&d, alloc);
+            if (try c.retryClassicGroup(&retry, res.node, 0xFFFF_FFFE, result.code)) continue;
+            if (result.code == .member_id_required and request.member_id.len == 0 and result.member_id.len != 0) {
+                request.member_id = result.member_id;
+                continue;
+            }
+            try c.groupResult(result.code);
+            return result;
+        }
+    }
+
+    pub fn syncGroup(c: *Client, alloc: std.mem.Allocator, req: protocol.SyncGroup) ![]const u8 {
+        var retry: Retry = .{};
+        while (true) {
+            const res = try c.groupRequest(alloc, req.member.group, protocol.api_key.sync_group, protocol.version.sync_group, "SyncGroup", req, protocol.syncGroupRequest);
+            var d = Decoder.init(res.resp.body);
+            const result = try protocol.syncGroupResponse(&d);
+            if (try c.retryClassicGroup(&retry, res.node, 0xFFFF_FFFE, result.code)) continue;
+            try c.groupResult(result.code);
+            return result.assignment;
+        }
+    }
+
+    pub fn classicHeartbeat(c: *Client, alloc: std.mem.Allocator, req: protocol.ClassicHeartbeat) !void {
+        var retry: Retry = .{};
+        while (true) {
+            const res = try c.groupRequest(alloc, req.group, protocol.api_key.heartbeat, protocol.version.heartbeat, "Heartbeat", req, protocol.classicHeartbeatRequest);
+            var d = Decoder.init(res.resp.body);
+            const code = try protocol.classicHeartbeatResponse(&d);
+            if (try c.retryClassicGroup(&retry, res.node, 0xFFFF_FFFD, code)) continue;
+            return c.groupResult(code);
+        }
+    }
+
+    pub fn leaveGroup(c: *Client, alloc: std.mem.Allocator, req: protocol.LeaveGroup) !void {
+        var retry: Retry = .{};
+        while (true) {
+            const res = try c.groupRequest(alloc, req.group, protocol.api_key.leave_group, protocol.version.leave_group, "LeaveGroup", req, protocol.leaveGroupRequest);
+            var d = Decoder.init(res.resp.body);
+            const code = try protocol.leaveGroupResponse(&d);
+            if (try c.retryClassicGroup(&retry, res.node, 0xFFFF_FFFE, code)) continue;
+            return c.groupResult(code);
+        }
+    }
+
     pub fn commitGroupOffsets(c: *Client, alloc: std.mem.Allocator, req: protocol.OffsetCommit) !void {
         var retry: Retry = .{};
         while (true) {
@@ -1239,6 +1308,7 @@ pub const Client = struct {
             const result = try protocol.offsetCommitResponse(&d, alloc);
             var code: protocol.ErrorCode = .none;
             for (result) |p| {
+                if (p.code == .fenced_instance_id) return c.groupResult(p.code);
                 if (p.code != .none) code = p.code;
             }
             if (isCoordinatorError(code) or code == .request_timed_out) {
@@ -1275,7 +1345,7 @@ pub const Client = struct {
             }
         }
         if (answered == 0) return error.GroupFailed;
-        std.mem.sort(protocol.ListedGroup, groups.items, {}, struct {
+        std.sort.heap(protocol.ListedGroup, groups.items, {}, struct {
             fn less(_: void, a: protocol.ListedGroup, b: protocol.ListedGroup) bool {
                 return std.mem.lessThan(u8, a.group, b.group);
             }
@@ -1633,6 +1703,7 @@ pub const Client = struct {
     }
 
     pub const TopicInfo = struct {
+        id: [16]u8 = @splat(0),
         name: []const u8,
         partitions: u32,
         replication_factor: u32,
@@ -1720,12 +1791,18 @@ pub const Client = struct {
         c.controller_id = try d.i32v();
 
         var topics: std.ArrayListUnmanaged(TopicInfo) = .empty;
+        errdefer {
+            for (topics.items) |topic| c.alloc.free(topic.name);
+            topics.deinit(c.alloc);
+        }
         const ntopics = try d.compactArrayLen();
         var t: i64 = 0;
         while (t < ntopics) : (t += 1) {
             const terr: protocol.ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
             const name = (try d.compactString()) orelse "";
+            const id_pos = d.pos;
             try d.skip(16); // topic_id uuid
+            const id = d.data[id_pos..][0..16].*;
             const internal = try d.boolean();
             const nparts = try d.compactArrayLen();
             var rf: u32 = 0;
@@ -1745,8 +1822,10 @@ pub const Client = struct {
             _ = try d.i32v(); // topic_authorized_operations
             try d.tagBuffer();
             if (terr != .none) continue;
-            try topics.append(c.alloc, .{
+            try topics.ensureUnusedCapacity(c.alloc, 1);
+            topics.appendAssumeCapacity(.{
                 .name = try c.alloc.dupe(u8, name),
+                .id = id,
                 .partitions = @intCast(@max(0, nparts)),
                 .replication_factor = rf,
                 .internal = internal,
@@ -1761,7 +1840,7 @@ pub const Client = struct {
                 topics.items[j] = item;
             }
         }
-        return topics.items;
+        return topics.toOwnedSlice(c.alloc);
     }
 
     /// Decode the Metadata broker array into c.brokers.
