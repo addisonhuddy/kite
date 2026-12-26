@@ -55,6 +55,18 @@ batch and commit.
 Transactions require `enable.idempotence=true` (Kite's default) and broker
 `transaction.partition.verification.enable=true` (the Kafka 3.6+ default).
 
+## Compression
+
+`kite produce` sends uncompressed batches by default. Set `compression.type`
+to `gzip`, `snappy`, `lz4`, or `zstd` in your config file (`none` turns it
+off), for example in a properties file passed with `--config FILE`:
+
+```properties
+compression.type=zstd
+```
+
+`kite consume` decodes all of these codecs without any setting.
+
 ## CSV input
 
 CSV input accepts a UTF-8 BOM before the header. Column names must be unique,

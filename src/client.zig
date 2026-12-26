@@ -2382,6 +2382,7 @@ pub const Client = struct {
                 c.producer_epoch,
                 base_seq,
                 c.txn_id != null,
+                c.cfg.compression_type,
             ) catch {
                 be.deinit();
                 return error.OutOfMemory;

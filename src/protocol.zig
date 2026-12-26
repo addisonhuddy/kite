@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const decompress = @import("decompress.zig");
+const compress = @import("compress.zig");
 
 pub const api_key = struct {
     pub const find_coordinator: i16 = 10;
@@ -1434,14 +1435,16 @@ pub fn encodeRecordBatch(
     producer_epoch: i16,
     base_sequence: i32,
     transactional: bool,
+    codec: compress.Codec,
 ) ProtoError!void {
     var body = Encoder.init(e.aw.allocator);
     defer body.deinit();
     var r = Encoder.init(e.aw.allocator);
     defer r.deinit();
 
-    // attributes: no compression, ts=CreateTime, bit 4 = transactional
-    try body.i16v(if (transactional) 0x10 else 0);
+    // attributes: bits 0-2 = codec, ts=CreateTime, bit 4 = transactional
+    const transactional_bit: i16 = if (transactional) 0x10 else 0;
+    try body.i16v(transactional_bit | @backingInt(codec));
     try body.i32v(@intCast(records.len - 1)); // last offset delta
     try body.i64v(base_timestamp_ms);
     try body.i64v(base_timestamp_ms); // max timestamp
@@ -1449,6 +1452,10 @@ pub fn encodeRecordBatch(
     try body.i16v(producer_epoch);
     try body.i32v(base_sequence);
     try body.i32v(@intCast(records.len)); // record count
+    var encoded = Encoder.init(e.aw.allocator);
+    defer encoded.deinit();
+    // Only the records are compressed; uncompressed ones go straight to `body`.
+    const sink = if (codec == .none) &body else &encoded;
     for (records, 0..) |rec, idx| {
         r.reset();
         try r.u8v(0); // record attributes
@@ -1477,8 +1484,13 @@ pub fn encodeRecordBatch(
                 try r.varint(-1);
             }
         }
-        try body.varint(@intCast(r.written().len));
-        try body.raw(r.written());
+        try sink.varint(@intCast(r.written().len));
+        try sink.raw(r.written());
+    }
+    if (codec != .none) {
+        const compressed = try compress.compress(e.aw.allocator, codec, encoded.written());
+        defer e.aw.allocator.free(compressed);
+        try body.raw(compressed);
     }
 
     const body_bytes = body.written();
@@ -1551,7 +1563,7 @@ test "decodes record batch v2" {
         .{ .key = "key", .value = "value", .headers = &headers },
         .{ .value = "empty-key" },
     };
-    try encodeRecordBatch(&e, &input, 1000, -1, -1, -1, false);
+    try encodeRecordBatch(&e, &input, 1000, -1, -1, -1, false, .none);
 
     var sink = DecodeTestSink{};
     try std.testing.expectEqual(@as(?i64, 2), try decodeBatches(std.testing.allocator, e.written(), .{}, &sink, decodeTestRecord));
@@ -1565,7 +1577,7 @@ test "record batch v2 uses max timestamp for LogAppendTime" {
     const input = [_]Record{ .{ .value = "first" }, .{ .value = "second" } };
     var e = Encoder.init(alloc);
     defer e.deinit();
-    try encodeRecordBatch(&e, &input, 1000, -1, -1, -1, false);
+    try encodeRecordBatch(&e, &input, 1000, -1, -1, -1, false, .none);
     const batch = e.written();
     std.mem.writeInt(i64, batch[35..43], 2000, .big);
 
@@ -1596,7 +1608,7 @@ test "record batch v2 distinguishes tombstone and empty values" {
     const input = [_]Record{ .{ .key = "k", .value = null }, .{ .key = "k", .value = "" } };
     var e = Encoder.init(std.testing.allocator);
     defer e.deinit();
-    try encodeRecordBatch(&e, &input, 1000, -1, -1, -1, false);
+    try encodeRecordBatch(&e, &input, 1000, -1, -1, -1, false, .none);
 
     const batch_header_len = 61;
     var wire = Decoder.init(e.written()[batch_header_len..]);
@@ -1629,7 +1641,7 @@ test "skips control batches and returns next complete offset" {
     var control_encoder = Encoder.init(std.testing.allocator);
     defer control_encoder.deinit();
     const control_input = [_]Record{.{ .value = "control" }};
-    try encodeRecordBatch(&control_encoder, &control_input, 1000, -1, -1, -1, false);
+    try encodeRecordBatch(&control_encoder, &control_input, 1000, -1, -1, -1, false, .none);
     const control = try std.testing.allocator.dupe(u8, control_encoder.written());
     defer std.testing.allocator.free(control);
     std.mem.writeInt(i16, control[21..23], 1 << 5, .big);
@@ -1638,7 +1650,7 @@ test "skips control batches and returns next complete offset" {
     var normal_encoder = Encoder.init(std.testing.allocator);
     defer normal_encoder.deinit();
     const normal_input = [_]Record{.{ .value = "normal" }};
-    try encodeRecordBatch(&normal_encoder, &normal_input, 2000, -1, -1, -1, false);
+    try encodeRecordBatch(&normal_encoder, &normal_input, 2000, -1, -1, -1, false, .none);
     const normal = try std.testing.allocator.dupe(u8, normal_encoder.written());
     defer std.testing.allocator.free(normal);
     std.mem.writeInt(i64, normal[0..8], 1, .big);
@@ -1679,7 +1691,7 @@ test "filters aborted batches by producer and bounds progress by the last stable
     defer e.deinit();
     for (batches, 1..) |batch, offset| {
         const pos = e.written().len;
-        try encodeRecordBatch(&e, &.{.{ .key = batch.key, .value = "" }}, 0, batch.producer, 0, 0, false);
+        try encodeRecordBatch(&e, &.{.{ .key = batch.key, .value = "" }}, 0, batch.producer, 0, 0, false, .none);
         const encoded = e.written()[pos..];
         std.mem.writeInt(i64, encoded[0..8], @intCast(offset), .big);
         std.mem.writeInt(i16, encoded[21..23], batch.attributes, .big);
@@ -1846,7 +1858,7 @@ test "record batch smoke" {
     var e = Encoder.init(std.testing.allocator);
     defer e.deinit();
     const recs = [_]Record{ .{ .value = "a" }, .{ .value = "b" }, .{ .value = "c" } };
-    try encodeRecordBatch(&e, &recs, 1700000000000, -1, -1, -1, false);
+    try encodeRecordBatch(&e, &recs, 1700000000000, -1, -1, -1, false, .none);
     const batch = e.written();
     var d = Decoder.init(batch);
     try std.testing.expectEqual(@as(i64, 0), try d.i64v());
@@ -1864,7 +1876,7 @@ test "transactional record batch sets transactional attribute bit" {
     var e = Encoder.init(std.testing.allocator);
     defer e.deinit();
     const recs = [_]Record{.{ .value = "tx" }};
-    try encodeRecordBatch(&e, &recs, 1700000000000, 42, 1, 0, true);
+    try encodeRecordBatch(&e, &recs, 1700000000000, 42, 1, 0, true, .none);
     const batch = e.written();
     const attrs = std.mem.readInt(i16, batch[21..23], .big);
     try std.testing.expectEqual(@as(i16, 0x10), attrs);
@@ -1955,4 +1967,31 @@ test "transactional wire requests and responses" {
     var etrd = Decoder.init(etr.written());
     try std.testing.expectEqual(ErrorCode.producer_fenced, try endTxnResponse(&etrd));
     try std.testing.expectEqual(etrd.data.len, etrd.pos);
+}
+
+test "compressed record batches round-trip for every codec" {
+    const a = std.testing.allocator;
+    const records = [_]Record{
+        .{ .key = "key-1", .value = "value value value value value value value" },
+        .{ .value = "value value value value value value value", .headers = &.{.{ .key = "h", .value = "v" }} },
+        .{ .key = "key-3", .value = null },
+    };
+    for (std.enums.values(compress.Codec)) |codec| {
+        var e = Encoder.init(a);
+        defer e.deinit();
+        try encodeRecordBatch(&e, &records, 1000, 42, 1, 0, true, codec);
+        const attributes = std.mem.readInt(i16, e.written()[21..23], .big);
+        try std.testing.expectEqual(0x10 | @as(i16, @backingInt(codec)), attributes);
+
+        var count: usize = 0;
+        _ = try decodeBatches(a, e.written(), .{}, &count, struct {
+            fn onRecord(n: *usize, offset: i64, _: i64, record: Record) anyerror!void {
+                try std.testing.expectEqual(@as(i64, @intCast(n.*)), offset);
+                if (n.* == 1) try std.testing.expectEqualStrings("v", record.headers[0].value.?);
+                if (n.* == 2) try std.testing.expect(record.value == null);
+                n.* += 1;
+            }
+        }.onRecord);
+        try std.testing.expectEqual(records.len, count);
+    }
 }

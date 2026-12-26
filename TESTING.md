@@ -124,9 +124,9 @@ seq 1 100000 | kite produce EXISTING_TOPIC # live rate line, then produce summar
 kite consume -b 127.0.0.1:1 EXISTING_TOPIC # 'connection refused by 127.0.0.1:1'
 ```
 
-For consumer compression coverage, produce batches with another client using
-`none`, `gzip`, `snappy`, and `lz4` (zstd batches fail with
-`UnsupportedCompression`), then compare:
+For compression coverage, produce batches with another client using `none`,
+`gzip`, `snappy`, `lz4`, and `zstd`, and with `kite produce` under each
+`compression.type`, then compare kite's output with the other client's:
 
 ```sh
 zig-out/bin/kite consume -o start --idle 3s EXISTING_TOPIC | sort
