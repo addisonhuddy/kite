@@ -7,16 +7,23 @@ const term = @import("term.zig");
 const transport = @import("transport.zig");
 const json = @import("json.zig");
 const format_mod = @import("format.zig");
+const Regex = @import("topic_regex.zig").Regex;
 
 const Encoder = protocol.Encoder;
 const Decoder = protocol.Decoder;
 const round_arena_retain_limit: usize = 16 << 20;
 const default_follow_metadata_ms = 30_000;
 
+pub const GroupProtocol = config.GroupProtocol;
+
 pub const Options = struct {
     pub const Start = enum { earliest, latest, offset, relative, time };
-    topic: []const u8,
+    topic: []const u8 = "",
+    topics: []const []const u8 = &.{},
+    topic_regex: ?[]const u8 = null,
     group: ?[]const u8 = null,
+    group_protocol: GroupProtocol = .consumer,
+    group_instance_id: ?[]const u8 = null,
     isolation: protocol.Isolation = .read_committed,
     follow: bool = false,
     fetch_wait_ms: ?u64 = null,
@@ -125,6 +132,8 @@ pub const Error = error{
 };
 
 pub const Cursor = struct {
+    topic: []const u8 = "",
+    topic_id: [16]u8 = @splat(0),
     pidx: i32,
     leader: i32,
     offset: i64,
@@ -461,6 +470,7 @@ test "retention before the first discovered fetch resets to earliest regardless 
 const group_rebalance_timeout_ms = 30000;
 const group_session_assumed_ms = 45000;
 const group_commit_floor_ms = 1000;
+const classic_heartbeat_interval_ms = 3000;
 const group_rpc_min_timeout_ms = 1000;
 const idle_fence_timeout_ms = 250;
 const heartbeat_min_timeout_ms = 50;
@@ -485,16 +495,23 @@ const GroupSession = struct {
     c: *client.Client,
     opts: Options,
     member: [32]u8,
+    classic: bool = false,
+    classic_joining: bool = false,
+    classic_member: ?[]const u8 = null,
+    classic_topics: []const []const u8 = &.{},
+    regex: ?Regex = null,
+    last_regex_refresh: std.Io.Timestamp = .zero,
+    topic_names: std.AutoHashMapUnmanaged([16]u8, []const u8) = .empty,
     epoch: i32 = 0,
     interval: u64 = 5000,
     revoke_commit_timeout_ms: u64 = group_rebalance_timeout_ms,
     owned: std.ArrayList(Cursor) = .empty,
     idle_fence: std.ArrayList(Cursor) = .empty,
-    idle_fence_topic_id: ?[16]u8 = null,
+    idle_fence_captured: bool = false,
     fetch_started: bool = false,
     assignment_seen: bool = false,
     positions_pending_initial: bool = false,
-    position_leader: ?i32 = null,
+    position_index: usize = 0,
     position_fetch_due: bool = false,
     joined_once: bool = false,
     heartbeat_due: bool = true,
@@ -517,6 +534,7 @@ const GroupSession = struct {
     lost_commits_overflow: bool = false,
 
     const LostCommit = struct {
+        topic_id: [16]u8 = @splat(0),
         pidx: i32,
         offset: i64,
     };
@@ -615,34 +633,66 @@ const GroupSession = struct {
     }
 
     fn captureIdleFence(s: *GroupSession) !void {
-        if (!s.opts.idle_fence or s.idle_fence_topic_id != null) return;
+        if (!s.opts.idle_fence or s.idle_fence_captured) return;
+        s.idle_fence_captured = true;
+        if (s.subscriptions()) |names| {
+            for (names) |topic| try s.captureTopicFence(topic);
+            return;
+        }
+        const saved_err = s.c.err_ctx;
+        defer s.c.err_ctx = saved_err;
+        const metadata = s.c.listTopics() catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer freeTopicInfo(s.c, metadata);
+        var arena = std.heap.ArenaAllocator.init(s.c.alloc);
+        defer arena.deinit();
+        const names = s.classicTopics(arena.allocator(), metadata) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        for (names) |topic| {
+            _ = s.c.groupRemainingMs() catch break;
+            try s.captureTopicFence(topic);
+        }
+    }
+
+    fn captureTopicFence(s: *GroupSession, topic: []const u8) !void {
+        const saved_err = s.c.err_ctx;
+        defer s.c.err_ctx = saved_err;
+        if (s.opts.topics.len > 1 or s.opts.topic_regex != null) s.c.refreshMetadata(topic) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
         // A snapshot taken after the assignment heartbeat could include late records.
-        s.idle_fence_topic_id = s.c.topic_id;
+        const id = s.c.topic_id;
+        const first = s.idle_fence.items.len;
         for (s.c.partitions.items) |p| {
             if (p.leader < 0) continue;
             try s.idle_fence.append(s.c.alloc, .{
+                .topic_id = id,
                 .pidx = p.index,
                 .leader = p.leader,
                 .leader_epoch = p.epoch,
                 .offset = -1,
             });
         }
-        const saved_err = s.c.err_ctx;
-        defer s.c.err_ctx = saved_err;
+        const fences = s.idle_fence.items[first..];
         var arena = std.heap.ArenaAllocator.init(s.c.alloc);
         defer arena.deinit();
         var retry: client.Retry = .{};
         while (true) {
-            listOffsetsOnce(s.c, arena.allocator(), s.opts.topic, s.idle_fence.items, listOffsetTimestamp(.latest), s.opts.isolation, true) catch |err| {
+            listOffsetsOnce(s.c, arena.allocator(), topic, fences, listOffsetTimestamp(.latest), s.opts.isolation, true) catch |err| {
                 if (err != error.RetryFetch) return err;
                 if (!try retry.pauseOrAbort(s.c)) return;
-                s.c.refreshMetadata(s.opts.topic) catch |refresh_err| switch (refresh_err) {
+                s.c.refreshMetadata(topic) catch |refresh_err| switch (refresh_err) {
                     error.OutOfMemory => return refresh_err,
                     error.TopicAuthorizationFailed => return,
                     else => {},
                 };
-                if (!std.mem.eql(u8, &s.idle_fence_topic_id.?, &s.c.topic_id)) return;
-                for (s.idle_fence.items) |*fence| {
+                if (!std.mem.eql(u8, &id, &s.c.topic_id)) return;
+                for (fences) |*fence| {
                     if (fence.offset == -1) fence.updateLeader(s.c);
                 }
                 _ = arena.reset(.retain_capacity);
@@ -692,7 +742,17 @@ const GroupSession = struct {
             else => err,
         };
         switch (failure) {
+            error.RebalanceInProgress, error.IllegalGeneration => {
+                if (!s.classic) return false;
+                s.classic_joining = true;
+                s.heartbeat_due = true;
+                s.startRecovery();
+            },
             error.FencedMemberEpoch, error.UnknownMemberId => {
+                if (s.classic) {
+                    if (s.classic_member) |id| s.c.alloc.free(id);
+                    s.classic_member = null;
+                }
                 s.recordUncommittedLoss(failure);
                 s.rejoin();
             },
@@ -728,13 +788,13 @@ const GroupSession = struct {
             const offset = pendingCommit(cursor) orelse continue;
             recorded = true;
             var found = false;
-            for (s.lost_commits.items) |*item| if (item.pidx == cursor.pidx) {
+            for (s.lost_commits.items) |*item| if (item.pidx == cursor.pidx and std.mem.eql(u8, &item.topic_id, &cursor.topic_id)) {
                 if (offset > item.offset) item.offset = offset;
                 found = true;
                 break;
             };
             if (!found) {
-                s.lost_commits.append(s.c.alloc, .{ .pidx = cursor.pidx, .offset = offset }) catch {
+                s.lost_commits.append(s.c.alloc, .{ .topic_id = cursor.topic_id, .pidx = cursor.pidx, .offset = offset }) catch {
                     s.lost_commits_overflow = true;
                 };
             }
@@ -742,26 +802,26 @@ const GroupSession = struct {
         if (recorded and s.uncommitted_loss == null) s.uncommitted_loss = err;
     }
 
-    fn recordRevokedUncommittedLoss(s: *GroupSession, assigned: []const i32, err: anyerror) void {
+    fn recordRevokedUncommittedLoss(s: *GroupSession, assigned: []const Cursor, err: anyerror) void {
         var recorded = false;
         for (s.owned.items) |cursor| {
             if (cursor.empty_fetch_only) continue;
             const offset = pendingCommit(cursor) orelse continue;
             var retained = false;
-            for (assigned) |p| if (p == cursor.pidx) {
+            for (assigned) |part| if (samePartition(part, cursor)) {
                 retained = true;
                 break;
             };
             if (retained) continue;
             recorded = true;
             var found = false;
-            for (s.lost_commits.items) |*item| if (item.pidx == cursor.pidx) {
+            for (s.lost_commits.items) |*item| if (item.pidx == cursor.pidx and std.mem.eql(u8, &item.topic_id, &cursor.topic_id)) {
                 if (offset > item.offset) item.offset = offset;
                 found = true;
                 break;
             };
             if (!found) {
-                s.lost_commits.append(s.c.alloc, .{ .pidx = cursor.pidx, .offset = offset }) catch {
+                s.lost_commits.append(s.c.alloc, .{ .topic_id = cursor.topic_id, .pidx = cursor.pidx, .offset = offset }) catch {
                     s.lost_commits_overflow = true;
                 };
             }
@@ -769,12 +829,12 @@ const GroupSession = struct {
         if (recorded and s.uncommitted_loss == null) s.uncommitted_loss = err;
     }
 
-    fn clearCaughtUpLoss(s: *GroupSession, pidx: i32, committed: i64) void {
+    fn clearCaughtUpLoss(s: *GroupSession, pidx: i32, committed: i64, topic_id: [16]u8) void {
         if (s.uncommitted_loss == null or committed < 0) return;
         var i: usize = 0;
         while (i < s.lost_commits.items.len) {
             const item = s.lost_commits.items[i];
-            if (item.pidx == pidx and committed >= item.offset) {
+            if (item.pidx == pidx and committed >= item.offset and std.mem.eql(u8, &item.topic_id, &topic_id)) {
                 _ = s.lost_commits.swapRemove(i);
             } else {
                 i += 1;
@@ -791,14 +851,15 @@ const GroupSession = struct {
         if (s.recovery_deadline == null) s.recovery_deadline = std.Io.Timestamp.now(s.c.io, .awake).addDuration(.fromMilliseconds(group_session_assumed_ms));
         s.owned.clearRetainingCapacity();
         s.idle_fence.clearRetainingCapacity();
-        s.idle_fence_topic_id = null;
+        s.idle_fence_captured = false;
         s.fetch_started = false;
         s.commit_recovery_deadline = null;
         s.epoch = 0;
+        s.classic_joining = s.classic;
         s.heartbeat_due = true;
         s.assignment_seen = false;
         s.positions_pending_initial = false;
-        s.position_leader = null;
+        s.position_index = 0;
         s.position_fetch_due = false;
         s.stale_retries = 0;
         if (s.opts.stats) |display| {
@@ -809,28 +870,37 @@ const GroupSession = struct {
     }
 
     fn commit(s: *GroupSession, alloc: std.mem.Allocator, force: bool) !void {
-        const now = std.Io.Timestamp.now(s.c.io, .awake);
-        var parts: std.ArrayList(protocol.CommitPartition) = .empty;
-        defer parts.deinit(alloc);
-        for (s.owned.items) |cursor| {
-            if (pendingCommit(cursor)) |offset| try parts.append(alloc, .{
-                .partition = cursor.pidx,
-                .offset = offset,
-                .leader_epoch = cursor.emitted_epoch,
-            });
-        }
-        if (parts.items.len == 0) {
+        if (!s.hasPendingCommits()) {
             s.commit_recovery_deadline = null;
             return;
         }
+        const now = std.Io.Timestamp.now(s.c.io, .awake);
         if (!force) if (s.last_commit) |last| {
             if (last.durationTo(now).toMilliseconds() < group_commit_floor_ms) return;
         };
+        var by_topic: std.StringArrayHashMapUnmanaged(std.ArrayList(protocol.CommitPartition)) = .empty;
+        defer {
+            for (by_topic.values()) |*parts| parts.deinit(alloc);
+            by_topic.deinit(alloc);
+        }
+        var count: usize = 0;
+        for (s.owned.items) |cursor| {
+            if (pendingCommit(cursor)) |offset| {
+                const entry = try by_topic.getOrPut(alloc, s.cursorTopic(cursor));
+                if (!entry.found_existing) entry.value_ptr.* = .empty;
+                try entry.value_ptr.append(alloc, .{ .partition = cursor.pidx, .offset = offset, .leader_epoch = cursor.emitted_epoch });
+                count += 1;
+            }
+        }
+        const topics = try alloc.alloc(protocol.CommitTopic, by_topic.count());
+        defer alloc.free(topics);
+        for (topics, by_topic.keys(), by_topic.values()) |*topic, name, parts| topic.* = .{ .name = name, .partitions = parts.items };
         s.c.commitGroupOffsets(alloc, .{
             .group = s.opts.group.?,
-            .member_id = &s.member,
+            .member_id = if (s.classic) s.classic_member orelse "" else &s.member,
             .member_epoch = s.epoch,
-            .topics = &.{.{ .name = s.opts.topic, .partitions = parts.items }},
+            .group_instance_id = s.opts.group_instance_id,
+            .topics = topics,
         }) catch |err| {
             if (s.commit_recovery_deadline == null) s.commit_recovery_deadline = s.attempt_started.addDuration(.fromMilliseconds(group_session_assumed_ms));
             return err;
@@ -840,9 +910,9 @@ const GroupSession = struct {
         for (s.owned.items) |*cursor| if (pendingCommit(cursor.*)) |offset| {
             cursor.committed = offset;
             cursor.empty_fetch_only = false;
-            s.clearCaughtUpLoss(cursor.pidx, offset);
+            s.clearCaughtUpLoss(cursor.pidx, offset, cursor.topic_id);
         };
-        s.c.vlog("committed {d} offsets for group {s}", .{ parts.items.len, s.opts.group.? });
+        s.c.vlog("committed {d} offsets for group {s}", .{ count, s.opts.group.? });
     }
 
     fn deinitPending(s: *GroupSession) void {
@@ -886,39 +956,221 @@ const GroupSession = struct {
     fn assignmentUnchanged(s: *const GroupSession, assignment: ?[]const protocol.TopicAssignment) bool {
         const list = assignment orelse return true;
         if (!s.assignment_seen) return false;
-        var assigned: []const i32 = &.{};
+        var count: usize = 0;
         for (list) |t| {
-            if (!std.mem.eql(u8, &t.topic_id, &s.c.topic_id)) return false;
-            assigned = t.partitions;
+            count += t.partitions.len;
+            for (t.partitions) |p| {
+                if (findCursor(s.owned.items, .{ .topic_id = t.topic_id, .pidx = p, .leader = -1, .offset = -1 }) == null) return false;
+            }
         }
-        return !assignmentChanged(s.owned.items, assigned);
+        return count == s.owned.items.len;
+    }
+
+    fn cursorTopic(s: *const GroupSession, cursor: Cursor) []const u8 {
+        return if (cursor.topic.len != 0) cursor.topic else s.opts.topic;
+    }
+
+    fn subscriptions(s: *const GroupSession) ?[]const []const u8 {
+        if (s.opts.topic_regex != null) return null;
+        if (s.opts.topics.len != 0) return s.opts.topics;
+        if (s.opts.topic.len == 0) return &.{};
+        return (&s.opts.topic)[0..1];
+    }
+
+    fn heartbeatPayload(s: *const GroupSession, alloc: std.mem.Allocator, full: bool) !protocol.Heartbeat {
+        var by_id: std.AutoArrayHashMapUnmanaged([16]u8, std.ArrayList(i32)) = .empty;
+        for (s.owned.items) |cursor| {
+            const entry = try by_id.getOrPut(alloc, cursor.topic_id);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(alloc, cursor.pidx);
+        }
+        const owned = try alloc.alloc(protocol.TopicAssignment, by_id.count());
+        for (owned, by_id.keys(), by_id.values()) |*item, id, parts| item.* = .{ .topic_id = id, .partitions = parts.items };
+        return .{
+            .group = s.opts.group.?,
+            .member_id = &s.member,
+            .member_epoch = s.epoch,
+            .instance_id = s.opts.group_instance_id,
+            .rebalance_timeout_ms = if (full) group_rebalance_timeout_ms else -1,
+            .topics = if (full) s.subscriptions() else null,
+            .subscribed_topic_regex = if (full) s.opts.topic_regex else null,
+            .assignment = if (full) owned else null,
+            .retry_fields = .{
+                .rebalance_timeout_ms = group_rebalance_timeout_ms,
+                .topics = s.subscriptions(),
+                .subscribed_topic_regex = s.opts.topic_regex,
+                .assignment = owned,
+            },
+        };
+    }
+
+    fn fallbackToClassic(s: *GroupSession) void {
+        s.classic = true;
+        s.interval = classic_heartbeat_interval_ms;
+        s.c.vlog("ConsumerGroupHeartbeat unavailable; using classic consumer groups", .{});
+    }
+
+    fn classicTopics(s: *GroupSession, alloc: std.mem.Allocator, cluster: []const client.Client.TopicInfo) ![]const []const u8 {
+        if (s.subscriptions()) |topics| return topics;
+        if (s.regex == null) {
+            s.regex = Regex.compile(s.c.alloc, s.opts.topic_regex.?) catch |err| {
+                if (err == error.InvalidRegex) s.c.setErr("invalid classic topic regex '{s}'", .{s.opts.topic_regex.?});
+                return err;
+            };
+        }
+        var matched: std.ArrayList([]const u8) = .empty;
+        for (cluster) |topic| {
+            if (!topic.internal and try s.regex.?.matches(alloc, topic.name)) try matched.append(alloc, topic.name);
+        }
+        return matched.items;
+    }
+
+    fn classicIdentity(s: *const GroupSession, generation: i32) protocol.ClassicHeartbeat {
+        return .{
+            .group = s.opts.group.?,
+            .generation = generation,
+            .member_id = s.classic_member orelse "",
+            .group_instance_id = s.opts.group_instance_id,
+        };
+    }
+
+    fn classicBeat(s: *GroupSession, alloc: std.mem.Allocator) !void {
+        const sent = std.Io.Timestamp.now(s.c.io, .awake);
+        s.c.group_deadline = sent.addDuration(.fromMilliseconds(classic_heartbeat_interval_ms));
+        try s.c.classicHeartbeat(alloc, s.classicIdentity(s.epoch));
+        s.last_heartbeat = sent;
+        s.heartbeat_due = false;
+        s.heartbeatSucceeded();
+    }
+
+    fn rememberTopic(s: *GroupSession, id: [16]u8, name: []const u8) ![]const u8 {
+        if (s.topic_names.get(id)) |cached| return cached;
+        const stable = try s.c.alloc.dupe(u8, name);
+        errdefer s.c.alloc.free(stable);
+        try s.topic_names.put(s.c.alloc, id, stable);
+        return stable;
+    }
+
+    fn classicJoin(s: *GroupSession, arena: *std.heap.ArenaAllocator) !void {
+        const alloc = arena.allocator();
+        s.abortInFlightHeartbeat();
+        const saved_hook = s.c.wait_hook;
+        s.c.wait_hook = null;
+        defer s.c.wait_hook = saved_hook;
+        s.attempt_started = std.Io.Timestamp.now(s.c.io, .awake);
+        s.c.group_deadline = s.attempt_started.addDuration(.fromMilliseconds(group_rebalance_timeout_ms + group_rpc_min_timeout_ms));
+        var metadata: ?[]client.Client.TopicInfo = null;
+        defer if (metadata) |topics| freeTopicInfo(s.c, topics);
+        if (s.opts.topic_regex != null) metadata = try s.c.listTopics();
+        const names = try s.classicTopics(alloc, metadata orelse &.{});
+        var e = Encoder.init(alloc);
+        defer e.deinit();
+        try protocol.consumerSubscription(&e, names);
+        const joined = try s.c.joinGroup(alloc, .{
+            .group = s.opts.group.?,
+            .member_id = s.classic_member orelse "",
+            .group_instance_id = s.opts.group_instance_id,
+            .session_timeout_ms = group_session_assumed_ms,
+            .rebalance_timeout_ms = group_rebalance_timeout_ms,
+            .subscription = e.written(),
+        });
+        const member_id = try s.c.alloc.dupe(u8, joined.member_id);
+        if (s.classic_member) |old| s.c.alloc.free(old);
+        s.classic_member = member_id;
+        var assignments: []const protocol.SyncAssignment = &.{};
+        if (std.mem.eql(u8, joined.leader, joined.member_id) and !joined.skip_assignment) {
+            if (metadata == null) metadata = try s.c.listTopics();
+            const members = try alloc.alloc(protocol.RangeMember, joined.members.len);
+            var all_names: std.StringHashMapUnmanaged(void) = .empty;
+            for (joined.members, members) |m, *member| {
+                var decoder = Decoder.init(m.subscription);
+                const topics = try protocol.readConsumerSubscription(&decoder, alloc);
+                for (topics) |name| try all_names.put(alloc, name, {});
+                member.* = .{ .member_id = m.member_id, .instance_id = m.instance_id, .topics = topics };
+            }
+            var topics: std.ArrayList(protocol.GroupTopic) = .empty;
+            for (metadata.?) |topic| {
+                if (!all_names.contains(topic.name)) continue;
+                const partitions = try alloc.alloc(i32, topic.partitions);
+                for (partitions, 0..) |*p, i| p.* = @intCast(i);
+                try topics.append(alloc, .{ .name = topic.name, .partitions = partitions });
+            }
+            assignments = try protocol.rangeAssignment(alloc, members, topics.items);
+        }
+        s.c.group_deadline = std.Io.Timestamp.now(s.c.io, .awake).addDuration(.fromMilliseconds(group_rebalance_timeout_ms + group_rpc_min_timeout_ms));
+        const payload = try s.c.syncGroup(alloc, .{ .member = s.classicIdentity(joined.generation), .assignments = assignments });
+        var decoder = Decoder.init(payload);
+        const assigned = if (payload.len == 0) &.{} else try protocol.readConsumerAssignment(&decoder, alloc);
+        if (assigned.len != 0 and metadata == null) metadata = try s.c.listTopics();
+        var topic_assignment: std.ArrayList(protocol.TopicAssignment) = .empty;
+        for (assigned) |topic| {
+            const id = for (metadata.?) |info| {
+                if (std.mem.eql(u8, info.name, topic.name)) break info.id;
+            } else continue;
+            _ = try s.rememberTopic(id, topic.name);
+            try topic_assignment.append(alloc, .{ .topic_id = id, .partitions = topic.partitions });
+        }
+        if (s.opts.topic_regex != null) {
+            var new_topics: std.ArrayList([]const u8) = .empty;
+            errdefer {
+                for (new_topics.items) |name| s.c.alloc.free(name);
+                new_topics.deinit(s.c.alloc);
+            }
+            try new_topics.ensureTotalCapacity(s.c.alloc, names.len);
+            for (names) |name| new_topics.appendAssumeCapacity(try s.c.alloc.dupe(u8, name));
+            const current = try new_topics.toOwnedSlice(s.c.alloc);
+            s.freeClassicTopics();
+            s.classic_topics = current;
+        }
+        s.epoch = joined.generation;
+        s.classic_joining = true;
+        s.joined_once = true;
+        s.last_heartbeat = .now(s.c.io, .awake);
+        s.last_regex_refresh = s.last_heartbeat;
+        s.beginRound();
+        try s.initializeAssignment(arena, topic_assignment.items);
+        s.classic_joining = false;
+        s.heartbeat_due = false;
+        s.c.vlog("joined classic group '{s}', member {s}, generation {d}", .{ s.opts.group.?, member_id, s.epoch });
+        s.heartbeatSucceeded();
+    }
+
+    fn freeClassicTopics(s: *GroupSession) void {
+        for (s.classic_topics) |name| s.c.alloc.free(name);
+        s.c.alloc.free(s.classic_topics);
+        s.classic_topics = &.{};
+    }
+
+    fn refreshClassicRegex(s: *GroupSession, alloc: std.mem.Allocator) !void {
+        if (!s.classic or s.opts.topic_regex == null or s.classic_joining) return;
+        const now = std.Io.Timestamp.now(s.c.io, .awake);
+        if (s.last_regex_refresh.durationTo(now).toMilliseconds() < default_follow_metadata_ms) return;
+        s.last_regex_refresh = now;
+        const metadata = try s.c.listTopics();
+        defer freeTopicInfo(s.c, metadata);
+        const names = try s.classicTopics(alloc, metadata);
+        if (names.len == s.classic_topics.len) {
+            for (names, s.classic_topics) |name, old| {
+                if (!std.mem.eql(u8, name, old)) break;
+            } else return;
+        }
+        try s.commit(alloc, true);
+        s.classic_joining = true;
+        s.heartbeat_due = true;
     }
 
     fn startInFlightHeartbeat(s: *GroupSession, arena: *std.heap.ArenaAllocator, full: bool, in_hook: bool) bool {
         _ = arena.reset(.retain_capacity);
         const alloc = arena.allocator();
-        const parts = alloc.alloc(i32, s.owned.items.len) catch {
-            s.pending_error = error.OutOfMemory;
+        const request = s.heartbeatPayload(alloc, full) catch |err| {
+            s.pending_error = err;
             s.hook_paused = true;
             return true;
         };
-        for (s.owned.items, parts) |cursor, *p| p.* = cursor.pidx;
         const sent = std.Io.Timestamp.now(s.c.io, .awake);
         s.attempt_started = sent;
         const deadline = sent.addDuration(.fromMilliseconds(@intCast(heartbeatTimeoutMs(s.interval, s.hb_timeouts))));
-        const inflight = s.c.startHeartbeat(alloc, .{
-            .group = s.opts.group.?,
-            .member_id = &s.member,
-            .member_epoch = s.epoch,
-            .rebalance_timeout_ms = if (full) group_rebalance_timeout_ms else -1,
-            .topics = if (full) &.{s.opts.topic} else null,
-            .assignment = if (full) (if (parts.len == 0) &.{} else &.{.{ .topic_id = s.c.topic_id, .partitions = parts }}) else null,
-            .retry_fields = .{
-                .rebalance_timeout_ms = group_rebalance_timeout_ms,
-                .topics = &.{s.opts.topic},
-                .assignment = if (parts.len == 0) &.{} else &.{.{ .topic_id = s.c.topic_id, .partitions = parts }},
-            },
-        }, sent, deadline) catch |err| {
+        const inflight = s.c.startHeartbeat(alloc, request, sent, deadline) catch |err| {
             if (err == error.GroupDeadlineExceeded or err == error.IoFailed or err == error.IoTimedOut or err == error.MetadataFailed or err == error.MetadataUnavailable or err == error.CoordinatorNotAvailable or err == error.AllBootstrapFailed) {
                 s.startRecovery();
                 s.heartbeat_due = true;
@@ -951,6 +1203,18 @@ const GroupSession = struct {
         }
         var arena = std.heap.ArenaAllocator.init(s.c.alloc);
         defer arena.deinit();
+
+        if (s.classic) {
+            if (s.classic_joining) return false;
+            const elapsed = s.last_heartbeat.durationTo(.now(s.c.io, .awake)).toMilliseconds();
+            if (!s.heartbeat_due and elapsed < s.interval) return false;
+            s.classicBeat(arena.allocator()) catch |err| {
+                s.pending_error = err;
+                s.hook_paused = true;
+                return true;
+            };
+            return false;
+        }
 
         if (s.in_flight_hb) |*hb| {
             const res = s.c.pollHeartbeat(arena.allocator(), hb);
@@ -1062,26 +1326,21 @@ const GroupSession = struct {
     }
 
     fn beat(s: *GroupSession, arena: *std.heap.ArenaAllocator) !void {
+        if (s.classic) return s.classicJoin(arena);
+        if (!s.joined_once and !s.c.checkVersion(protocol.api_key.consumer_group_heartbeat, protocol.version.consumer_group_heartbeat)) {
+            s.fallbackToClassic();
+            return s.classicJoin(arena);
+        }
         s.abortInFlightHeartbeat();
         s.beginHeartbeatAttempt();
         const alloc = arena.allocator();
-        const parts = try alloc.alloc(i32, s.owned.items.len);
-        for (s.owned.items, parts) |cursor, *p| p.* = cursor.pidx;
         const joining = s.epoch == 0;
         const full = joining or s.heartbeat_due;
-        const result = try s.c.heartbeat(alloc, .{
-            .group = s.opts.group.?,
-            .member_id = &s.member,
-            .member_epoch = s.epoch,
-            .rebalance_timeout_ms = if (full) group_rebalance_timeout_ms else -1,
-            .topics = if (full) &.{s.opts.topic} else null,
-            .assignment = if (full) (if (parts.len == 0) &.{} else &.{.{ .topic_id = s.c.topic_id, .partitions = parts }}) else null,
-            .retry_fields = .{
-                .rebalance_timeout_ms = group_rebalance_timeout_ms,
-                .topics = &.{s.opts.topic},
-                .assignment = if (parts.len == 0) &.{} else &.{.{ .topic_id = s.c.topic_id, .partitions = parts }},
-            },
-        });
+        const result = try s.c.heartbeat(alloc, try s.heartbeatPayload(alloc, full));
+        if (!s.joined_once and classicFallbackCode(result.code)) {
+            s.fallbackToClassic();
+            return s.classicJoin(arena);
+        }
         try s.applyHeartbeat(arena, result);
     }
 
@@ -1106,70 +1365,91 @@ const GroupSession = struct {
 
     fn initializeAssignment(s: *GroupSession, arena: *std.heap.ArenaAllocator, assignment: []const protocol.TopicAssignment) !void {
         _ = try s.c.groupRemainingMs();
+        if (s.assignmentUnchanged(assignment)) return;
         const alloc = arena.allocator();
-        if (!s.assignment_seen) s.last_record = std.Io.Timestamp.now(s.c.io, .awake);
-        s.assignment_seen = true;
-        var assigned: []const i32 = &.{};
-        var refreshed = false;
-        const prev_topic_id = s.c.topic_id;
+        var metadata: ?[]client.Client.TopicInfo = null;
+        defer if (metadata) |topics| freeTopicInfo(s.c, topics);
+        var next: std.ArrayList(Cursor) = .empty;
+        defer next.deinit(s.c.alloc);
+        var replaced: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
         for (assignment) |t| {
-            if (!std.mem.eql(u8, &t.topic_id, &s.c.topic_id)) {
-                if (!refreshed) try s.c.refreshMetadata(s.opts.topic);
-                refreshed = true;
-                if (!std.mem.eql(u8, &t.topic_id, &s.c.topic_id)) return error.UnknownTopicAssignment;
+            if (t.partitions.len == 0) continue;
+            const name = s.topic_names.get(t.topic_id) orelse blk: {
+                if (s.opts.topic.len != 0 and s.opts.topics.len <= 1 and s.opts.topic_regex == null) {
+                    if (!std.mem.eql(u8, &t.topic_id, &s.c.topic_id)) try s.c.refreshMetadata(s.opts.topic);
+                    if (!std.mem.eql(u8, &t.topic_id, &s.c.topic_id)) return error.UnknownTopicAssignment;
+                    break :blk s.opts.topic;
+                }
+                if (metadata == null) metadata = try s.c.listTopics();
+                for (metadata.?) |topic| {
+                    if (std.mem.eql(u8, &t.topic_id, &topic.id)) break :blk try s.rememberTopic(t.topic_id, topic.name);
+                }
+                return error.UnknownTopicAssignment;
+            };
+            for (s.owned.items) |old| {
+                if (std.mem.eql(u8, s.cursorTopic(old), name) and !std.mem.eql(u8, &old.topic_id, &t.topic_id)) {
+                    try replaced.put(alloc, old.topic_id, {});
+                }
             }
-            assigned = t.partitions;
+            var have_metadata = std.mem.eql(u8, &t.topic_id, &s.c.topic_id);
+            for (t.partitions) |p| {
+                const key: Cursor = .{ .topic = name, .topic_id = t.topic_id, .pidx = p, .leader = -1, .offset = -1 };
+                if (findCursor(s.owned.items, key)) |retained| {
+                    try next.append(s.c.alloc, retained);
+                    continue;
+                }
+                if (!have_metadata) {
+                    try s.c.refreshMetadata(name);
+                    if (!std.mem.eql(u8, &t.topic_id, &s.c.topic_id)) return error.UnknownTopicAssignment;
+                    have_metadata = true;
+                }
+                try next.append(s.c.alloc, key);
+                const cursor = &next.items[next.items.len - 1];
+                cursor.awaiting_position = true;
+                cursor.initial_fetch_pending = true;
+                cursor.fetch_recovery_deadline = s.attempt_started.addDuration(.fromMilliseconds(group_session_assumed_ms));
+                cursor.updateLeader(s.c);
+            }
         }
-        const topic_changed = !std.mem.eql(u8, &prev_topic_id, &s.c.topic_id);
-        if (!topic_changed and !assignmentChanged(s.owned.items, assigned)) return;
+        if (!s.assignment_seen) s.last_record = .now(s.c.io, .awake);
+        s.assignment_seen = true;
         if (s.opts.stats) |display| if (display.tracksHeatstrip()) {
             const revoking = for (s.owned.items) |cursor| {
-                if (topic_changed or std.mem.indexOfScalar(i32, assigned, cursor.pidx) == null) break true;
+                if (findCursor(next.items, cursor) == null) break true;
             } else false;
             display.setRebalanceState(if (revoking) .revoking else .rebalancing);
         };
-        var next: std.ArrayList(Cursor) = .empty;
-        defer next.deinit(s.c.alloc);
-        for (assigned) |p| {
-            var retained: ?Cursor = null;
-            if (!topic_changed) {
-                for (s.owned.items) |cursor| if (cursor.pidx == p) {
-                    retained = cursor;
-                };
+        if (replaced.count() != 0) {
+            var i = s.owned.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (replaced.contains(s.owned.items[i].topic_id)) _ = s.owned.orderedRemove(i);
             }
-            try next.append(s.c.alloc, retained orelse .{
-                .pidx = p,
-                .leader = -1,
-                .offset = -1,
-                .awaiting_position = true,
-                .initial_fetch_pending = true,
-                .fetch_recovery_deadline = s.attempt_started.addDuration(.fromMilliseconds(group_session_assumed_ms)),
-            });
-            if (retained == null) next.items[next.items.len - 1].updateLeader(s.c);
-        }
-        if (topic_changed) {
-            s.idle_fence.clearRetainingCapacity();
-            s.idle_fence_topic_id = null;
-            s.lost_commits.clearRetainingCapacity();
-            s.lost_commits_overflow = false;
-            s.uncommitted_loss = null;
+            i = s.lost_commits.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (replaced.contains(s.lost_commits.items[i].topic_id)) _ = s.lost_commits.swapRemove(i);
+            }
+            if (s.lost_commits.items.len == 0 and !s.lost_commits_overflow) s.uncommitted_loss = null;
             s.c.vlog("group '{s}': topic recreated; resetting cursors", .{s.opts.group.?});
+        }
+        if (s.classic) {
+            s.recordRevokedUncommittedLoss(next.items, error.RebalanceInProgress);
         } else {
             s.commitBeforeRevoke(alloc) catch |err| {
-                // Match Apache Kafka's KIP-848 consumer (AbstractMembershipManager):
-                // retry recoverable commit errors within the reconciliation budget, then
-                // release revoked partitions on terminal failure so rebalancing does not stall,
-                // while recording any dirty revoked offsets so exit reports replay risk.
-                s.recordRevokedUncommittedLoss(assigned, err);
+                if (err == error.FencedInstanceId) return err;
+                s.recordRevokedUncommittedLoss(next.items, err);
                 s.c.vlog("group '{s}': revoke commit failed ({s}); progress may replay", .{ s.opts.group.?, @errorName(err) });
             };
-            for (next.items) |*cursor| for (s.owned.items) |owned| {
-                if (cursor.pidx == owned.pidx) cursor.* = owned;
-            };
+        }
+        for (next.items) |*cursor| {
+            if (findCursor(s.owned.items, cursor.*)) |owned| cursor.* = owned;
         }
         std.mem.swap(std.ArrayList(Cursor), &s.owned, &next);
         if (s.opts.stats) |display| {
-            if (topic_changed) display.setAssignedPartitions(&.{});
+            const assigned = try alloc.alloc(i32, s.owned.items.len);
+            for (s.owned.items, assigned) |cursor, *p| p.* = cursor.pidx;
+            if (replaced.count() != 0) display.setAssignedPartitions(&.{});
             display.setAssignedPartitions(assigned);
             display.setRebalanceState(.rebalancing);
         }
@@ -1178,14 +1458,9 @@ const GroupSession = struct {
             s.positions_pending_initial = true;
             break;
         };
-        var pending_offsets = false;
-        for (s.owned.items) |cursor| if (pendingCommit(cursor) != null) {
-            pending_offsets = true;
-            break;
-        };
-        if (!pending_offsets) s.commit_recovery_deadline = null;
+        if (!s.hasPendingCommits()) s.commit_recovery_deadline = null;
         s.abortInFlightHeartbeat();
-        s.heartbeat_due = true;
+        s.heartbeat_due = !s.classic;
         s.c.vlog("group '{s}': assignment {d} partition(s), epoch {d}", .{ s.opts.group.?, s.owned.items.len, s.epoch });
         s.resolvePositions(arena) catch |err| if (!positionRetry(err)) return err;
     }
@@ -1232,12 +1507,16 @@ const GroupSession = struct {
     }
 
     fn resolvePositions(s: *GroupSession, arena: *std.heap.ArenaAllocator) !void {
-        var added: std.ArrayList(i32) = .empty;
+        var added: std.StringArrayHashMapUnmanaged(std.ArrayList(i32)) = .empty;
         const alloc = arena.allocator();
         var pending = false;
         for (s.owned.items) |cursor| if (cursor.awaiting_position) {
             pending = true;
-            if (!cursor.offsets_fetched) try added.append(alloc, cursor.pidx);
+            if (!cursor.offsets_fetched) {
+                const entry = try added.getOrPut(alloc, s.cursorTopic(cursor));
+                if (!entry.found_existing) entry.value_ptr.* = .empty;
+                try entry.value_ptr.append(alloc, cursor.pidx);
+            }
         };
         if (!pending) return;
         _ = try s.c.groupRemainingMs();
@@ -1252,21 +1531,23 @@ const GroupSession = struct {
                 } else if (!cursor.position_attempted) s.positions_pending_initial = true;
             }
         }
-        if (added.items.len > 0) {
+        if (added.count() > 0) {
             for (s.owned.items) |*cursor| if (cursor.awaiting_position and !cursor.offsets_fetched) {
                 cursor.position_attempted = true;
             };
-            const fetched = try s.c.fetchGroupOffsets(arena.allocator(), .{
+            const topics = try alloc.alloc(protocol.GroupTopic, added.count());
+            for (topics, added.keys(), added.values()) |*item, name, parts| item.* = .{ .name = name, .partitions = parts.items };
+            const fetched = try s.c.fetchGroupOffsets(alloc, .{
                 .group = s.opts.group.?,
-                .member_id = &s.member,
-                .member_epoch = s.epoch,
-                .topics = &.{.{ .name = s.opts.topic, .partitions = added.items }},
+                .member_id = if (s.classic) null else &s.member,
+                .member_epoch = if (s.classic) -1 else s.epoch,
+                .topics = topics,
                 // A pending transactional commit can change where we resume, regardless of record isolation.
                 .require_stable = true,
             });
             for (s.owned.items) |*cursor| {
                 if (!cursor.awaiting_position or cursor.offsets_fetched) continue;
-                for (fetched.offsets) |offset| if (offset.partition == cursor.pidx) {
+                for (fetched.offsets) |offset| if (offset.partition == cursor.pidx and std.mem.eql(u8, offset.topic, s.cursorTopic(cursor.*))) {
                     if (offset.code == .unstable_offset_commit) {
                         cursor.unstable_commit = true;
                         if (s.positions_pending_initial) s.c.vlog("group '{s}': waiting for stable offsets on partition {d}", .{ s.opts.group.?, cursor.pidx });
@@ -1276,7 +1557,7 @@ const GroupSession = struct {
                     cursor.position_source = if (offset.offset >= 0) .saved else .fresh;
                     cursor.offset = offset.offset;
                     cursor.committed = offset.offset;
-                    s.clearCaughtUpLoss(cursor.pidx, offset.offset);
+                    s.clearCaughtUpLoss(cursor.pidx, offset.offset, cursor.topic_id);
                     cursor.position_epoch = if (offset.offset >= 0) offset.leader_epoch else -1;
                     cursor.validate_position = cursor.position_epoch >= 0;
                     cursor.offsets_fetched = true;
@@ -1284,49 +1565,45 @@ const GroupSession = struct {
                 };
             }
         }
-        var leaders: std.ArrayList(i32) = .empty;
-        for (s.owned.items) |cursor| {
+        const selected = for (0..s.owned.items.len) |i| {
+            const idx = (s.position_index +% i) % s.owned.items.len;
+            const cursor = &s.owned.items[idx];
             if (!cursor.awaiting_position or !cursor.offsets_fetched or cursor.offset >= 0) continue;
-            if (std.mem.indexOfScalar(i32, leaders.items, cursor.leader) == null) try leaders.append(alloc, cursor.leader);
+            s.position_index = idx + 1;
+            break cursor;
+        } else return;
+        const topic = s.cursorTopic(selected.*);
+        const id = selected.topic_id;
+        if (selected.leader < 0 or selected.leader_stale) {
+            try s.refreshTopicLeaders(topic, id);
+            if (selected.leader < 0) return error.RetryFetch;
         }
-        if (leaders.items.len == 0) return;
-        std.mem.sort(i32, leaders.items, {}, std.sort.asc(i32));
-        var leader = leaders.items[0];
-        if (s.position_leader) |last| for (leaders.items) |node| {
-            if (node > last) {
-                leader = node;
-                break;
-            }
-        };
-        s.position_leader = leader;
-        var selected: ?*Cursor = null;
-        var refresh = leader < 0;
-        for (s.owned.items) |*cursor| if (cursor.awaiting_position and cursor.offsets_fetched and cursor.offset < 0 and cursor.leader == leader) {
-            cursor.position_attempted = true;
-            selected = cursor;
-            refresh = refresh or cursor.leader_stale;
-        };
-        if (refresh) {
-            try s.c.refreshMetadata(s.opts.topic);
-            for (s.owned.items) |*cursor| if (cursor.awaiting_position) {
-                cursor.updateLeader(s.c);
-                cursor.leader_stale = false;
-            };
-            leader = selected.?.leader;
-            if (leader < 0) return error.RetryFetch;
-            s.position_leader = leader;
-        }
+        const leader = selected.leader;
         var parts: std.ArrayList(ListPart) = .empty;
-        for (s.owned.items) |*cursor| if (cursor.awaiting_position and cursor.offsets_fetched and cursor.offset < 0 and cursor.leader == leader) {
+        for (s.owned.items) |*cursor| if (cursor.awaiting_position and cursor.offsets_fetched and cursor.offset < 0 and cursor.leader == leader and std.mem.eql(u8, &cursor.topic_id, &id)) {
             cursor.position_attempted = true;
             try parts.append(alloc, .{ .pidx = cursor.pidx, .cursor = cursor });
         };
-        listOffsetsLeader(s.c, alloc, s.opts.topic, parts.items, s.opts.start, s.opts.isolation) catch |err| {
+        listOffsetsLeader(s.c, alloc, topic, parts.items, s.opts.start, s.opts.isolation) catch |err| {
             for (parts.items) |part| if (part.cursor.offset < 0) {
                 part.cursor.leader_stale = true;
             };
             return err;
         };
+    }
+
+    fn refreshTopicLeaders(s: *GroupSession, topic: []const u8, id: [16]u8) !void {
+        try s.c.refreshMetadata(topic);
+        if (!std.mem.eql(u8, &id, &s.c.topic_id)) {
+            s.heartbeat_due = true;
+            if (s.classic) s.classic_joining = true;
+            return error.GroupDeadlineExceeded;
+        }
+        for (s.owned.items) |*cursor| {
+            if (!std.mem.eql(u8, &cursor.topic_id, &id)) continue;
+            cursor.updateLeader(s.c);
+            cursor.leader_stale = false;
+        }
     }
 
     fn positionRetry(err: anyerror) bool {
@@ -1336,6 +1613,7 @@ const GroupSession = struct {
     fn leave(s: *GroupSession) void {
         s.abortInFlightHeartbeat();
         if (s.epoch <= 0) return;
+        if (s.classic and s.opts.group_instance_id != null) return;
         const saved_err = s.c.err_ctx;
         defer s.c.err_ctx = saved_err;
         if (s.recoveryDeadline()) |deadline| {
@@ -1353,7 +1631,21 @@ const GroupSession = struct {
         } else s.beginAttempt();
         var arena = std.heap.ArenaAllocator.init(s.c.alloc);
         defer arena.deinit();
-        _ = s.c.heartbeat(arena.allocator(), .{ .group = s.opts.group.?, .member_id = &s.member, .member_epoch = -1 }) catch {};
+        if (s.classic) {
+            const id = s.classic_member orelse return;
+            s.c.leaveGroup(arena.allocator(), .{ .group = s.opts.group.?, .member_id = id }) catch {};
+        } else {
+            _ = s.c.heartbeat(arena.allocator(), s.leaveHeartbeat()) catch {};
+        }
+    }
+
+    fn leaveHeartbeat(s: *const GroupSession) protocol.Heartbeat {
+        return .{
+            .group = s.opts.group.?,
+            .member_id = &s.member,
+            .instance_id = s.opts.group_instance_id,
+            .member_epoch = if (s.opts.group_instance_id != null) -2 else -1,
+        };
     }
 
     fn finalCommitFailed(s: *GroupSession, err: anyerror) error{FinalCommitFailed} {
@@ -1370,6 +1662,27 @@ fn pendingCommit(cursor: Cursor) ?i64 {
     return if (cursor.emitted >= 0 and cursor.emitted != cursor.committed) cursor.emitted else null;
 }
 
+fn classicFallbackCode(code: protocol.ErrorCode) bool {
+    return switch (code) {
+        .unsupported_version, .invalid_request, .inconsistent_group_protocol => true,
+        else => false,
+    };
+}
+
+fn samePartition(a: Cursor, b: Cursor) bool {
+    return a.pidx == b.pidx and std.mem.eql(u8, &a.topic_id, &b.topic_id);
+}
+
+fn findCursor(cursors: []const Cursor, key: Cursor) ?Cursor {
+    for (cursors) |cursor| if (samePartition(cursor, key)) return cursor;
+    return null;
+}
+
+fn freeTopicInfo(c: *client.Client, topics: []client.Client.TopicInfo) void {
+    for (topics) |topic| c.alloc.free(topic.name);
+    c.alloc.free(topics);
+}
+
 fn assignmentChanged(owned: []const Cursor, assigned: []const i32) bool {
     if (owned.len != assigned.len) return true;
     for (owned) |cursor| {
@@ -1380,6 +1693,44 @@ fn assignmentChanged(owned: []const Cursor, assigned: []const i32) bool {
         if (!found) return true;
     }
     return false;
+}
+
+test "group heartbeat acknowledges equal partition indices under distinct topic IDs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var session: GroupSession = .{
+        .c = undefined,
+        .opts = .{ .topic = "a", .topics = &.{ "a", "b" }, .group = "g", .group_instance_id = "worker" },
+        .member = @splat('m'),
+        .last_heartbeat = .zero,
+        .last_record = .zero,
+        .assignment_seen = true,
+    };
+    const a: [16]u8 = @splat(1);
+    const b: [16]u8 = @splat(2);
+    try session.owned.appendSlice(arena.allocator(), &.{
+        .{ .topic = "a", .topic_id = a, .pidx = 0, .leader = 1, .offset = 20 },
+        .{ .topic = "b", .topic_id = b, .pidx = 0, .leader = 1, .offset = 10 },
+    });
+    const retry = (try session.heartbeatPayload(arena.allocator(), false)).forRetry();
+    try std.testing.expectEqualStrings("worker", retry.instance_id.?);
+    try std.testing.expectEqualStrings("b", retry.topics.?[1]);
+    try std.testing.expectEqual(@as(usize, 2), retry.assignment.?.len);
+    try std.testing.expect(session.assignmentUnchanged(&.{
+        .{ .topic_id = b, .partitions = &.{0} },
+        .{ .topic_id = a, .partitions = &.{0} },
+    }));
+    try std.testing.expect(!session.assignmentUnchanged(&.{.{ .topic_id = a, .partitions = &.{0} }}));
+    try std.testing.expectEqual(@as(i32, -2), session.leaveHeartbeat().member_epoch);
+    session.opts.group_instance_id = null;
+    try std.testing.expectEqual(@as(i32, -1), session.leaveHeartbeat().member_epoch);
+    session.opts.topic_regex = "a|b";
+    const regex = try session.heartbeatPayload(arena.allocator(), true);
+    try std.testing.expectEqualStrings("a|b", regex.subscribed_topic_regex.?);
+    try std.testing.expect(regex.topics == null);
+    try std.testing.expect(classicFallbackCode(.unsupported_version));
+    try std.testing.expect(classicFallbackCode(.invalid_request));
+    try std.testing.expect(!classicFallbackCode(.fenced_instance_id));
 }
 
 test "group assignment changes and commit watermarks" {
@@ -1831,7 +2182,24 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     var random: [16]u8 = undefined;
     c.io.randomSecure(&random) catch c.io.random(&random);
     const now = std.Io.Timestamp.now(c.io, .awake);
-    var session: GroupSession = .{ .c = c, .opts = opts, .member = std.fmt.bytesToHex(random, .lower), .last_heartbeat = now, .last_record = now };
+    const classic = opts.group_protocol == .classic;
+    var session: GroupSession = .{
+        .c = c,
+        .opts = opts,
+        .member = std.fmt.bytesToHex(random, .lower),
+        .classic = classic,
+        .interval = if (classic) classic_heartbeat_interval_ms else 5000,
+        .last_heartbeat = now,
+        .last_record = now,
+    };
+    defer {
+        if (session.classic_member) |id| c.alloc.free(id);
+        if (session.regex) |*regex| regex.deinit(c.alloc);
+        session.freeClassicTopics();
+        var names = session.topic_names.valueIterator();
+        while (names.next()) |name| c.alloc.free(name.*);
+        session.topic_names.deinit(c.alloc);
+    }
     defer session.owned.deinit(c.alloc);
     defer session.lost_commits.deinit(c.alloc);
     defer session.idle_fence.deinit(c.alloc);
@@ -1881,7 +2249,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         }
         session.beginRound();
         const elapsed = session.last_heartbeat.durationTo(std.Io.Timestamp.now(c.io, .awake)).toMilliseconds();
-        if (session.epoch == 0) {
+        if (session.epoch == 0 or session.classic_joining) {
             try session.captureIdleFence();
             if (opts.stop) |flag| if (flag.load(.acquire)) break;
             session.beat(&arena) catch |err| {
@@ -1898,7 +2266,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                 }
             };
             if (!session.heartbeat_due and session.epoch > 0) beat_timeouts = 0;
-            if (session.heartbeat_due or session.epoch == 0) continue;
+            if (session.heartbeat_due or session.epoch == 0 or session.classic_joining) continue;
         } else if (session.in_flight_hb != null or session.heartbeat_due or elapsed >= session.interval) {
             if (session.stepHeartbeat(false)) continue;
             if (session.in_flight_hb == null and session.heartbeat_due) {
@@ -1911,6 +2279,14 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                 beat_timeouts = 0;
             }
         }
+        session.refreshClassicRegex(arena.allocator()) catch |err| {
+            if (err == error.WaitHookAborted) continue;
+            if (!session.recoverEpoch(err)) {
+                exit_error = err;
+                break;
+            }
+        };
+        if (session.classic_joining) continue;
         if (session.idleExpired(std.Io.Timestamp.now(c.io, .awake))) {
             idle_stopped = true;
             break;
@@ -1973,8 +2349,10 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             continue;
         };
         leader_index = selected +% 1;
+        const topic = session.cursorTopic(session.owned.items[selected]);
+        const topic_id = session.owned.items[selected].topic_id;
         if (session.owned.items[selected].leader_stale) {
-            c.refreshMetadata(opts.topic) catch |err| {
+            session.refreshTopicLeaders(topic, topic_id) catch |err| {
                 if (err == error.WaitHookAborted) continue;
                 if (!session.recoverEpoch(err)) {
                     exit_error = err;
@@ -1983,20 +2361,18 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                 _ = retry.pause(c);
                 continue;
             };
-            for (session.owned.items) |*cursor| {
-                cursor.updateLeader(c);
-                cursor.leader_stale = false;
-            }
         }
         const leader = session.owned.items[selected].leader;
         var parts: std.ArrayList(FetchPart) = .empty;
         for (0..session.owned.items.len) |offset| {
             const cursor = &session.owned.items[(selected + offset) % session.owned.items.len];
-            if (cursor.leader == leader and !cursor.leader_stale and !cursor.awaiting_position) {
+            if (cursor.leader == leader and !cursor.leader_stale and !cursor.awaiting_position and std.mem.eql(u8, &cursor.topic_id, &topic_id)) {
                 try parts.append(arena.allocator(), .{ .pidx = cursor.pidx, .cursor = cursor });
             }
         }
         var fetch_opts = opts;
+        fetch_opts.topic = topic;
+        if (!std.mem.allEqual(u8, &topic_id, 0)) fetch_opts.fetch_topic_id = topic_id;
         const remaining = c.groupRemainingMs() catch {
             session.heartbeat_due = true;
             continue;
@@ -2060,11 +2436,10 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     c.wait_hook = null;
     try out.flush();
     if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;
-    try session.finishExit(&arena);
-    if (!opts.follow and !session.joined_once) {
-        c.setErr("consumer group: recovery ended before joining group '{s}'", .{opts.group.?});
-        return error.GroupJoinFailed;
+    if (exit_error) |err| {
+        if (err == error.FencedInstanceId or !session.joined_once) return err;
     }
+    try session.finishExit(&arena);
     if (exit_error) |err| {
         if (err == error.GroupRecoveryExpired) {
             std.debug.print("kite: warning: consumer group recovery expired; next run may replay records\n", .{});
@@ -2072,37 +2447,42 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
         }
         return err;
     }
+    if (!opts.follow and !session.joined_once) {
+        c.setErr("consumer group: recovery ended before joining group '{s}'", .{opts.group.?});
+        return error.GroupJoinFailed;
+    }
     return count;
 }
 
 fn fetchIdleFence(session: *GroupSession, alloc: std.mem.Allocator, out: *std.Io.Writer, scratch: *std.Io.Writer.Allocating, count: *u64) !void {
-    const topic_id = session.idle_fence_topic_id orelse return;
+    if (!session.idle_fence_captured) return;
     const c = session.c;
-    const fences = if (std.mem.eql(u8, &topic_id, &c.topic_id)) session.idle_fence.items else &.{};
-    var by_leader: std.AutoArrayHashMapUnmanaged(i32, std.ArrayList(FetchPart)) = .empty;
+    const Batch = struct { topic_id: [16]u8, leader: i32 };
+    var by_batch: std.AutoArrayHashMapUnmanaged(Batch, std.ArrayList(FetchPart)) = .empty;
     for (session.owned.items) |*cursor| {
-        const end_offset = for (fences) |fence| {
-            if (fence.pidx == cursor.pidx and fence.leader == cursor.leader and fence.leader_epoch == cursor.leader_epoch and fence.offset >= 0) break fence.offset;
+        const end_offset = for (session.idle_fence.items) |fence| {
+            if (samePartition(fence, cursor.*) and fence.leader == cursor.leader and fence.leader_epoch == cursor.leader_epoch and fence.offset >= 0) break fence.offset;
         } else {
-            std.debug.print("kite: warning: group '{s}': queued records deferred for {s} partition {d}; no idle offset fence available\n", .{ session.opts.group.?, session.opts.topic, cursor.pidx });
+            std.debug.print("kite: warning: group '{s}': queued records deferred for {s} partition {d}; no idle offset fence available\n", .{ session.opts.group.?, session.cursorTopic(cursor.*), cursor.pidx });
             continue;
         };
         if (cursor.awaiting_position or cursor.leader_stale or cursor.offset < 0 or end_offset <= cursor.offset) continue;
-        const entry = try by_leader.getOrPut(alloc, cursor.leader);
+        const entry = try by_batch.getOrPut(alloc, .{ .leader = cursor.leader, .topic_id = cursor.topic_id });
         if (!entry.found_existing) entry.value_ptr.* = .empty;
         try entry.value_ptr.append(alloc, .{ .pidx = cursor.pidx, .cursor = cursor, .end_offset = end_offset });
     }
     var opts = session.opts;
     opts.fetch_wait_ms = 0;
     opts.fetch_idle_deadline = null;
-    if (!std.mem.allEqual(u8, &topic_id, 0)) opts.fetch_topic_id = topic_id;
     session.beginAttempt();
     session.capDeadline(session.attempt_started.addDuration(.fromMilliseconds(idle_fence_timeout_ms)));
     if (session.recoveryDeadline()) |deadline| session.capDeadline(deadline);
-    for (by_leader.values()) |parts| {
+    for (by_batch.keys(), by_batch.values()) |batch, parts| {
         _ = c.groupRemainingMs() catch break;
         if (opts.stop) |stop| if (stop.load(.acquire)) break;
         if (opts.max_records) |max| if (count.* >= max) break;
+        opts.topic = session.cursorTopic(parts.items[0].cursor.*);
+        opts.fetch_topic_id = if (std.mem.allEqual(u8, &batch.topic_id, 0)) null else batch.topic_id;
         var progress = false;
         const outcomes = fetchLeader(c, alloc, opts, parts.items, out, scratch, count, &progress, null) catch |err| {
             if (err == error.WaitHookAborted) break;
@@ -3544,8 +3924,8 @@ test "recreated topic with same or overlapping partitions resets cursors instead
         .assignment_seen = true,
     };
     defer session.owned.deinit(alloc);
-    try session.owned.append(alloc, .{ .pidx = 0, .leader = broker, .offset = 42, .emitted = 42, .committed = 42 });
-    try session.owned.append(alloc, .{ .pidx = 1, .leader = broker, .offset = 99, .emitted = 99, .committed = 99 });
+    try session.owned.append(alloc, .{ .topic_id = old_id, .pidx = 0, .leader = broker, .offset = 42, .emitted = 42, .committed = 42 });
+    try session.owned.append(alloc, .{ .topic_id = old_id, .pidx = 1, .leader = broker, .offset = 99, .emitted = 99, .committed = 99 });
 
     var srv = try io.concurrent(MockBroker.serveMetadata, .{ &server, port });
     defer srv.cancel(io) catch {};
@@ -3758,6 +4138,7 @@ test "revoke commit retries STALE_MEMBER_EPOCH and REQUEST_TIMED_OUT before rele
         defer session.lost_commits.deinit(alloc);
         try session.owned.append(alloc, .{ .pidx = 0, .leader = broker, .offset = 5, .emitted = 5, .committed = 2 });
         try session.owned.append(alloc, .{ .pidx = 1, .leader = broker, .offset = 3, .emitted = 3, .committed = 2 });
+        for (session.owned.items) |*cursor| cursor.topic_id = tid;
 
         const assignment = [_]protocol.TopicAssignment{.{ .topic_id = tid, .partitions = &.{1} }};
         try session.initializeAssignment(&arena, &assignment);
@@ -3827,6 +4208,7 @@ test "revoke commit retries STALE_MEMBER_EPOCH and REQUEST_TIMED_OUT before rele
         defer session.lost_commits.deinit(alloc);
         try session.owned.append(alloc, .{ .pidx = 0, .leader = broker, .offset = 5, .emitted = 5, .committed = 2 });
         try session.owned.append(alloc, .{ .pidx = 1, .leader = broker, .offset = 3, .emitted = 3, .committed = 2 });
+        for (session.owned.items) |*cursor| cursor.topic_id = tid;
 
         const assignment = [_]protocol.TopicAssignment{.{ .topic_id = tid, .partitions = &.{1} }};
         try session.initializeAssignment(&arena, &assignment);
@@ -3940,6 +4322,7 @@ test "terminal revoke commit failure releases partition and fails clean idle exi
         defer session.lost_commits.deinit(alloc);
         try session.owned.append(alloc, .{ .pidx = 0, .leader = broker, .offset = 63650, .emitted = 63650, .committed = 61383 });
         try session.owned.append(alloc, .{ .pidx = 1, .leader = broker, .offset = 3, .emitted = 3, .committed = 3 });
+        for (session.owned.items) |*cursor| cursor.topic_id = tid;
 
         const assignment = [_]protocol.TopicAssignment{.{ .topic_id = tid, .partitions = &.{1} }};
         try session.initializeAssignment(&arena, &assignment);
@@ -4006,6 +4389,7 @@ test "terminal revoke commit failure releases partition and fails clean idle exi
         defer session.lost_commits.deinit(alloc);
         try session.owned.append(alloc, .{ .pidx = 0, .leader = broker, .offset = 10, .emitted = 10, .committed = 4 });
         try session.owned.append(alloc, .{ .pidx = 1, .leader = broker, .offset = 3, .emitted = 3, .committed = 3 });
+        for (session.owned.items) |*cursor| cursor.topic_id = tid;
 
         const assignment = [_]protocol.TopicAssignment{.{ .topic_id = tid, .partitions = &.{1} }};
         try session.initializeAssignment(&arena, &assignment);
@@ -4078,9 +4462,9 @@ test "exit reports FinalCommitFailed when fencing discards uncommitted progress"
     try std.testing.expect(std.mem.indexOf(u8, c.errDetail(), "next run may replay records") != null);
 
     // Case 2b: once the group catches up and commits through every discarded offset, exit succeeds.
-    s2.clearCaughtUpLoss(0, 6);
+    s2.clearCaughtUpLoss(0, 6, @splat(0));
     try std.testing.expect(s2.uncommitted_loss != null);
-    s2.clearCaughtUpLoss(0, 7);
+    s2.clearCaughtUpLoss(0, 7, @splat(0));
     try std.testing.expect(s2.uncommitted_loss == null);
     try s2.finishExit(&arena);
 

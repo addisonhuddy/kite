@@ -57,7 +57,7 @@ _kite() {
         case "$w" in
             --config) ((i++)); config_path=${words[i]-} ;;
             --config=*) config_path=${w#*=} ;;
-            --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset | -g | --group | -H | --key | --txn | -o | --offset | --partition | -n | --max | -t | --idle) ((i++)) ;;
+            --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset | -g | --group | --group-protocol | --group-instance-id | --regex | -H | --key | --txn | -o | --offset | --partition | -n | --max | -t | --idle) ((i++)) ;;
             -* | @*) ;;
             *) if [[ -z $sub ]]; then sub=$w; fi ;;
         esac
@@ -78,7 +78,7 @@ _kite() {
     esac
 
     case "$cur" in
-        --format=* | --config=* | --offset=*)
+        --format=* | --config=* | --offset=* | --group-protocol=*)
             prev=${cur%%=*}
             if [[ $COMP_WORDBREAKS != *=* ]]; then
                 value_prefix=$prev=
@@ -87,18 +87,25 @@ _kite() {
             ;;
         *)
             if [[ $cur == = && $rest == = ]]; then
-                case "$prev" in --format | --config | --offset) cur="" ;; esac
+                case "$prev" in --format | --config | --offset | --group-protocol) cur="" ;; esac
             elif [[ $prev == = && $rest != [[:space:]]* ]]; then
                 case "${words[${#words[@]}-1]}" in
                     --format=) prev=--format ;;
                     --config=) prev=--config ;;
                     --offset=) prev=--offset ;;
+                    --group-protocol=) prev=--group-protocol ;;
                 esac
             fi
             ;;
     esac
 
     case "$prev" in
+        --group-protocol)
+            case "$cmd" in consume | c | tail | peek | replay)
+                COMPREPLY=($(compgen -P "$value_prefix" -W 'consumer classic' -- "$cur")) ;;
+            esac
+            return
+            ;;
         -o | --offset)
             COMPREPLY=($(compgen -P "$value_prefix" -W 'start end' -- "$cur"))
             return
@@ -136,7 +143,7 @@ _kite() {
             done < <(compgen -P "$value_prefix" -f -- "$cur")
             return
             ;;
-        -g | --group | -b | --bootstrap | -H | --key | --txn | --partition | -n | --max | -t | --idle | --set | --unset | -p | --partitions | -r | --replication-factor | -s)
+        -g | --group | --group-instance-id | --regex | -b | --bootstrap | -H | --key | --txn | --partition | -n | --max | -t | --idle | --set | --unset | -p | --partitions | -r | --replication-factor | -s)
             return
             ;;
     esac
@@ -155,7 +162,7 @@ _kite() {
     case "$cmd" in
         consume | c | tail | peek | replay)
             opts="-b --bootstrap --config --format \
-                -g --group -o --offset --partition -n --max --idle \
+                -g --group --group-protocol --group-instance-id --regex -o --offset --partition -n --max --idle \
                 -f --follow --read-uncommitted --heatstrip -q --quiet -v --verbose -h --help"
             ;;
         cluster)

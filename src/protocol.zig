@@ -7,6 +7,10 @@ const decompress = @import("decompress.zig");
 
 pub const api_key = struct {
     pub const find_coordinator: i16 = 10;
+    pub const join_group: i16 = 11;
+    pub const heartbeat: i16 = 12;
+    pub const leave_group: i16 = 13;
+    pub const sync_group: i16 = 14;
     pub const offset_commit: i16 = 8;
     pub const offset_fetch: i16 = 9;
     pub const describe_groups: i16 = 15;
@@ -33,6 +37,10 @@ pub const api_key = struct {
 /// Request versions this client pins, all flexible (Kafka 4.x baseline).
 pub const version = struct {
     pub const find_coordinator: i16 = 6;
+    pub const join_group: i16 = 9;
+    pub const heartbeat: i16 = 4;
+    pub const leave_group: i16 = 5;
+    pub const sync_group: i16 = 5;
     pub const offset_commit: i16 = 9;
     pub const offset_fetch: i16 = 9;
     pub const describe_groups: i16 = 6;
@@ -112,6 +120,13 @@ pub const ErrorCode = enum(i16) {
     invalid_record = 87,
     unknown_topic_id = 100,
     unknown_member_id = 25,
+    illegal_generation = 22,
+    inconsistent_group_protocol = 23,
+    invalid_group_id = 24,
+    rebalance_in_progress = 27,
+    member_id_required = 79,
+    fenced_instance_id = 82,
+    unsupported_assignor = 112,
     group_authorization_failed = 30,
     group_id_not_found = 69,
     non_empty_group = 68,
@@ -124,6 +139,13 @@ pub const ErrorCode = enum(i16) {
     pub fn name(self: ErrorCode) []const u8 {
         return switch (self) {
             .unknown_member_id => "UNKNOWN_MEMBER_ID",
+            .illegal_generation => "ILLEGAL_GENERATION",
+            .inconsistent_group_protocol => "INCONSISTENT_GROUP_PROTOCOL",
+            .invalid_group_id => "INVALID_GROUP_ID",
+            .rebalance_in_progress => "REBALANCE_IN_PROGRESS",
+            .member_id_required => "MEMBER_ID_REQUIRED",
+            .fenced_instance_id => "FENCED_INSTANCE_ID",
+            .unsupported_assignor => "UNSUPPORTED_ASSIGNOR",
             .group_authorization_failed => "GROUP_AUTHORIZATION_FAILED",
             .group_id_not_found => "GROUP_ID_NOT_FOUND",
             .non_empty_group => "NON_EMPTY_GROUP",
@@ -1013,6 +1035,7 @@ pub const OffsetCommit = struct {
     group: []const u8,
     member_id: []const u8 = "",
     member_epoch: i32 = -1,
+    group_instance_id: ?[]const u8 = null,
     topics: []const CommitTopic,
 };
 
@@ -1020,7 +1043,7 @@ pub fn offsetCommitRequest(e: *Encoder, req: OffsetCommit) ProtoError!void {
     try e.compactString(req.group);
     try e.i32v(req.member_epoch);
     try e.compactString(req.member_id);
-    try e.compactString(null);
+    try e.compactString(req.group_instance_id);
     try e.compactArrayLen(req.topics.len);
     for (req.topics) |t| {
         try e.compactString(t.name);
@@ -1042,12 +1065,15 @@ pub const Heartbeat = struct {
     group: []const u8,
     member_id: []const u8,
     member_epoch: i32,
+    instance_id: ?[]const u8 = null,
+    subscribed_topic_regex: ?[]const u8 = null,
     rebalance_timeout_ms: i32 = -1,
     topics: ?[]const []const u8 = null,
     assignment: ?[]const TopicAssignment = null,
     retry_fields: ?struct {
         rebalance_timeout_ms: i32,
-        topics: []const []const u8,
+        topics: ?[]const []const u8,
+        subscribed_topic_regex: ?[]const u8 = null,
         assignment: []const TopicAssignment,
     } = null,
 
@@ -1056,6 +1082,7 @@ pub const Heartbeat = struct {
         if (req.retry_fields) |fields| {
             full.rebalance_timeout_ms = fields.rebalance_timeout_ms;
             full.topics = fields.topics;
+            full.subscribed_topic_regex = fields.subscribed_topic_regex;
             full.assignment = fields.assignment;
         }
         return full;
@@ -1066,14 +1093,14 @@ pub fn heartbeatRequest(e: *Encoder, req: Heartbeat) ProtoError!void {
     try e.compactString(req.group);
     try e.compactString(req.member_id);
     try e.i32v(req.member_epoch);
-    try e.compactString(null);
+    try e.compactString(req.instance_id);
     try e.compactString(null);
     try e.i32v(req.rebalance_timeout_ms);
     if (req.topics) |topics| {
         try e.compactArrayLen(topics.len);
         for (topics) |t| try e.compactString(t);
     } else try e.uvarint(0);
-    try e.compactString(null); // subscribed_topic_regex (v1)
+    try e.compactString(req.subscribed_topic_regex);
     try e.compactString(null);
     if (req.assignment) |assignment| {
         try e.compactArrayLen(assignment.len);
@@ -1085,6 +1112,281 @@ pub fn heartbeatRequest(e: *Encoder, req: Heartbeat) ProtoError!void {
         }
     } else try e.uvarint(0);
     try e.tagBuffer();
+}
+
+// ---------------------------------------------------------------------------
+// Classic consumer groups
+// ---------------------------------------------------------------------------
+
+pub const JoinGroup = struct {
+    group: []const u8,
+    member_id: []const u8,
+    group_instance_id: ?[]const u8,
+    session_timeout_ms: i32,
+    rebalance_timeout_ms: i32,
+    subscription: []const u8,
+};
+
+pub fn joinGroupRequest(e: *Encoder, req: JoinGroup) ProtoError!void {
+    try e.compactString(req.group);
+    try e.i32v(req.session_timeout_ms);
+    try e.i32v(req.rebalance_timeout_ms);
+    try e.compactString(req.member_id);
+    try e.compactString(req.group_instance_id);
+    try e.compactString("consumer");
+    try e.compactArrayLen(1);
+    try e.compactString("range");
+    try e.compactBytes(req.subscription);
+    try e.tagBuffer();
+    try e.compactString(null);
+    try e.tagBuffer();
+}
+
+pub const JoinMember = struct { member_id: []const u8, instance_id: ?[]const u8, subscription: []const u8 };
+pub const JoinResult = struct {
+    code: ErrorCode,
+    generation: i32,
+    leader: []const u8,
+    skip_assignment: bool,
+    member_id: []const u8,
+    members: []JoinMember,
+};
+
+pub fn joinGroupResponse(d: *Decoder, alloc: std.mem.Allocator) ProtoError!JoinResult {
+    _ = try d.i32v();
+    const code: ErrorCode = @fromBackingInt(try d.i16v());
+    const generation = try d.i32v();
+    _ = try d.compactString();
+    _ = try d.compactString();
+    const leader = (try d.compactString()) orelse return error.NegativeLength;
+    const skip_assignment = try d.boolean();
+    const member_id = (try d.compactString()) orelse return error.NegativeLength;
+    const members = try alloc.alloc(JoinMember, try groupArrayLen(d));
+    errdefer alloc.free(members);
+    for (members) |*m| {
+        m.* = .{
+            .member_id = (try d.compactString()) orelse return error.NegativeLength,
+            .instance_id = try d.compactString(),
+            .subscription = (try d.compactBytes()) orelse return error.NegativeLength,
+        };
+        try d.tagBuffer();
+    }
+    try d.tagBuffer();
+    return .{ .code = code, .generation = generation, .leader = leader, .skip_assignment = skip_assignment, .member_id = member_id, .members = members };
+}
+
+pub const ClassicHeartbeat = struct {
+    group: []const u8,
+    generation: i32,
+    member_id: []const u8,
+    group_instance_id: ?[]const u8,
+};
+
+fn classicMember(e: *Encoder, req: ClassicHeartbeat) ProtoError!void {
+    try e.compactString(req.group);
+    try e.i32v(req.generation);
+    try e.compactString(req.member_id);
+    try e.compactString(req.group_instance_id);
+}
+
+pub fn classicHeartbeatRequest(e: *Encoder, req: ClassicHeartbeat) ProtoError!void {
+    try classicMember(e, req);
+    try e.tagBuffer();
+}
+
+pub fn classicHeartbeatResponse(d: *Decoder) ProtoError!ErrorCode {
+    _ = try d.i32v();
+    const code: ErrorCode = @fromBackingInt(try d.i16v());
+    try d.tagBuffer();
+    return code;
+}
+
+pub const SyncAssignment = struct { member_id: []const u8, assignment: []const u8 };
+pub const SyncGroup = struct { member: ClassicHeartbeat, assignments: []const SyncAssignment };
+pub fn syncGroupRequest(e: *Encoder, req: SyncGroup) ProtoError!void {
+    try classicMember(e, req.member);
+    try e.compactString("consumer");
+    try e.compactString("range");
+    try e.compactArrayLen(req.assignments.len);
+    for (req.assignments) |m| {
+        try e.compactString(m.member_id);
+        try e.compactBytes(m.assignment);
+        try e.tagBuffer();
+    }
+    try e.tagBuffer();
+}
+
+pub const SyncResult = struct { code: ErrorCode, assignment: []const u8 };
+pub fn syncGroupResponse(d: *Decoder) ProtoError!SyncResult {
+    _ = try d.i32v();
+    const code: ErrorCode = @fromBackingInt(try d.i16v());
+    _ = try d.compactString();
+    _ = try d.compactString();
+    const assignment = (try d.compactBytes()) orelse return error.NegativeLength;
+    try d.tagBuffer();
+    return .{ .code = code, .assignment = assignment };
+}
+
+pub const LeaveGroup = struct { group: []const u8, member_id: []const u8 };
+pub fn leaveGroupRequest(e: *Encoder, req: LeaveGroup) ProtoError!void {
+    try e.compactString(req.group);
+    try e.compactArrayLen(1);
+    try e.compactString(req.member_id);
+    try e.compactString(null);
+    try e.compactString(null);
+    try e.tagBuffer();
+    try e.tagBuffer();
+}
+
+pub fn leaveGroupResponse(d: *Decoder) ProtoError!ErrorCode {
+    _ = try d.i32v();
+    var code: ErrorCode = @fromBackingInt(try d.i16v());
+    const count = try groupArrayLen(d);
+    for (0..count) |_| {
+        _ = try d.compactString();
+        _ = try d.compactString();
+        const member_code: ErrorCode = @fromBackingInt(try d.i16v());
+        if (code == .none) code = member_code;
+        try d.tagBuffer();
+    }
+    try d.tagBuffer();
+    return code;
+}
+
+pub fn consumerSubscription(e: *Encoder, topics: []const []const u8) ProtoError!void {
+    try e.i16v(0);
+    try e.i32v(std.math.cast(i32, topics.len) orelse return error.Overflow);
+    for (topics) |topic| {
+        if (topic.len > std.math.maxInt(i16)) return error.Overflow;
+        try e.string(topic);
+    }
+    try e.i32v(-1);
+}
+
+fn legacyCount(d: *Decoder, min_item_size: usize) ProtoError!usize {
+    const n = try d.i32v();
+    if (n < 0) return error.NegativeLength;
+    if (n > (d.data.len - d.pos) / min_item_size) return error.Truncated;
+    return @intCast(n);
+}
+
+fn legacyString(d: *Decoder) ProtoError![]const u8 {
+    const n = try d.i16v();
+    if (n < 0) return error.NegativeLength;
+    const start = d.pos;
+    try d.skip(@intCast(n));
+    return d.data[start..d.pos];
+}
+
+fn skipConsumerUserData(d: *Decoder) ProtoError!void {
+    const n = try d.i32v();
+    if (n < -1) return error.NegativeLength;
+    if (n >= 0) try d.skip(@intCast(n));
+}
+
+pub fn readConsumerSubscription(d: *Decoder, alloc: std.mem.Allocator) ProtoError![][]const u8 {
+    // Newer subscription versions append fields after the v0 prefix.
+    if (try d.i16v() < 0) return error.NegativeLength;
+    const topics = try alloc.alloc([]const u8, try legacyCount(d, 2));
+    errdefer alloc.free(topics);
+    for (topics) |*topic| topic.* = try legacyString(d);
+    try skipConsumerUserData(d);
+    return topics;
+}
+
+pub fn consumerAssignment(e: *Encoder, topics: []const GroupTopic) ProtoError!void {
+    try e.i16v(0);
+    try e.i32v(std.math.cast(i32, topics.len) orelse return error.Overflow);
+    for (topics) |topic| {
+        if (topic.name.len > std.math.maxInt(i16)) return error.Overflow;
+        try e.string(topic.name);
+        try e.i32v(std.math.cast(i32, topic.partitions.len) orelse return error.Overflow);
+        for (topic.partitions) |part| try e.i32v(part);
+    }
+    try e.i32v(-1);
+}
+
+pub fn readConsumerAssignment(d: *Decoder, alloc: std.mem.Allocator) ProtoError![]GroupTopic {
+    if (try d.i16v() < 0) return error.NegativeLength;
+    var used: usize = 0;
+    const topics = try alloc.alloc(GroupTopic, try legacyCount(d, 6));
+    errdefer alloc.free(topics);
+    errdefer for (topics[0..used]) |topic| alloc.free(topic.partitions);
+    for (topics) |*topic| {
+        const name = try legacyString(d);
+        const partitions = try alloc.alloc(i32, try legacyCount(d, 4));
+        topic.* = .{ .name = name, .partitions = partitions };
+        used += 1;
+        for (partitions) |*part| part.* = try d.i32v();
+    }
+    try skipConsumerUserData(d);
+    return topics;
+}
+
+pub const RangeMember = struct {
+    member_id: []const u8,
+    instance_id: ?[]const u8,
+    topics: []const []const u8,
+};
+
+pub fn rangeAssignment(alloc: std.mem.Allocator, members: []const RangeMember, topics: []const GroupTopic) ProtoError![]SyncAssignment {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const ordered = try tmp.dupe(RangeMember, members);
+    std.mem.sort(RangeMember, ordered, {}, struct {
+        fn less(_: void, a: RangeMember, b: RangeMember) bool {
+            if (a.instance_id) |id| {
+                if (b.instance_id) |other| return std.mem.lessThan(u8, id, other);
+                return true;
+            }
+            if (b.instance_id != null) return false;
+            return std.mem.lessThan(u8, a.member_id, b.member_id);
+        }
+    }.less);
+    const ordered_topics = try tmp.dupe(GroupTopic, topics);
+    std.mem.sort(GroupTopic, ordered_topics, {}, struct {
+        fn less(_: void, a: GroupTopic, b: GroupTopic) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.less);
+    const assignments = try tmp.alloc(std.ArrayList(GroupTopic), ordered.len);
+    @memset(assignments, .empty);
+    const subscribed = try tmp.alloc(usize, ordered.len);
+    for (ordered_topics) |topic| {
+        var len: usize = 0;
+        for (ordered, 0..) |member, i| {
+            for (member.topics) |name| if (std.mem.eql(u8, name, topic.name)) {
+                subscribed[len] = i;
+                len += 1;
+                break;
+            };
+        }
+        if (len == 0) continue;
+        const parts = try tmp.dupe(i32, topic.partitions);
+        std.mem.sort(i32, parts, {}, std.sort.asc(i32));
+        const base = parts.len / len;
+        const extra = parts.len % len;
+        var start: usize = 0;
+        for (subscribed[0..len], 0..) |index, rank| {
+            const count = base + @intFromBool(rank < extra);
+            if (count != 0) try assignments[index].append(tmp, .{ .name = topic.name, .partitions = parts[start..][0..count] });
+            start += count;
+        }
+    }
+    var used: usize = 0;
+    const result = try alloc.alloc(SyncAssignment, ordered.len);
+    errdefer alloc.free(result);
+    errdefer for (result[0..used]) |member| alloc.free(member.assignment);
+    var e = Encoder.init(tmp);
+    defer e.deinit();
+    for (ordered, assignments, result) |member, assignment, *out| {
+        e.reset();
+        try consumerAssignment(&e, assignment.items);
+        out.* = .{ .member_id = member.member_id, .assignment = try alloc.dupe(u8, e.written()) };
+        used += 1;
+    }
+    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -1793,6 +2095,114 @@ test "Kafka OFFSET_NOT_AVAILABLE is retriable" {
     const code: ErrorCode = @fromBackingInt(@intCast(78));
     try std.testing.expectEqualStrings("OFFSET_NOT_AVAILABLE", code.name());
     try std.testing.expect(code.retriable());
+}
+
+test "classic group request bodies use Kafka flexible v9/v5/v4 schemas" {
+    var e = Encoder.init(std.testing.allocator);
+    defer e.deinit();
+    try joinGroupRequest(&e, .{
+        .group = "g",
+        .member_id = "",
+        .group_instance_id = "s",
+        .session_timeout_ms = 1,
+        .rebalance_timeout_ms = 2,
+        .subscription = "x",
+    });
+    try std.testing.expectEqualSlices(u8, "\x02g\x00\x00\x00\x01\x00\x00\x00\x02\x01\x02s\x09consumer\x02\x06range\x02x\x00\x00\x00", e.written());
+    const member: ClassicHeartbeat = .{ .group = "g", .generation = 3, .member_id = "m", .group_instance_id = "s" };
+    e.reset();
+    try syncGroupRequest(&e, .{ .member = member, .assignments = &.{.{ .member_id = "m", .assignment = "a" }} });
+    try std.testing.expectEqualSlices(u8, "\x02g\x00\x00\x00\x03\x02m\x02s\x09consumer\x06range\x02\x02m\x02a\x00\x00", e.written());
+    e.reset();
+    try classicHeartbeatRequest(&e, member);
+    try std.testing.expectEqualSlices(u8, "\x02g\x00\x00\x00\x03\x02m\x02s\x00", e.written());
+    e.reset();
+    try leaveGroupRequest(&e, .{ .group = "g", .member_id = "m" });
+    try std.testing.expectEqualSlices(u8, "\x02g\x02\x02m\x00\x00\x00\x00", e.written());
+    e.reset();
+    try offsetCommitRequest(&e, .{ .group = "g", .member_epoch = 3, .member_id = "m", .group_instance_id = "s", .topics = &.{} });
+    try std.testing.expectEqualSlices(u8, "\x02g\x00\x00\x00\x03\x02m\x02s\x01\x00", e.written());
+}
+
+test "classic responses decode member identity, sync assignment and errors" {
+    const a = std.testing.allocator;
+    var d = Decoder.init("\x00\x00\x00\x00\x00\x4f\xff\xff\xff\xff\x00\x00\x01\x00\x02m\x01\x00");
+    const required = try joinGroupResponse(&d, a);
+    defer a.free(required.members);
+    try std.testing.expectEqual(ErrorCode.member_id_required, required.code);
+    try std.testing.expectEqualStrings("m", required.member_id);
+    try std.testing.expectEqual(@as(usize, 0), required.members.len);
+    d = Decoder.init("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x09consumer\x06range\x02m\x01\x02m\x02\x02m\x02s\x02x\x00\x00");
+    const joined = try joinGroupResponse(&d, a);
+    defer a.free(joined.members);
+    try std.testing.expectEqual(ErrorCode.none, joined.code);
+    try std.testing.expect(joined.skip_assignment);
+    try std.testing.expectEqualStrings("m", joined.leader);
+    try std.testing.expectEqualStrings("s", joined.members[0].instance_id.?);
+    try std.testing.expectEqualStrings("x", joined.members[0].subscription);
+    d = Decoder.init("\x00\x00\x00\x00\x00\x00\x09consumer\x06range\x02a\x00");
+    try std.testing.expectEqualStrings("a", (try syncGroupResponse(&d)).assignment);
+    d = Decoder.init("\x00\x00\x00\x00\x00\x1b\x00");
+    try std.testing.expectEqual(ErrorCode.rebalance_in_progress, try classicHeartbeatResponse(&d));
+    d = Decoder.init("\x00\x00\x00\x00\x00\x00\x02\x02m\x00\x00\x52\x00\x00");
+    try std.testing.expectEqual(ErrorCode.fenced_instance_id, try leaveGroupResponse(&d));
+    d = Decoder.init("");
+    try std.testing.expectError(error.Truncated, joinGroupResponse(&d, a));
+    try std.testing.expectError(error.Truncated, syncGroupResponse(&d));
+    try std.testing.expectError(error.Truncated, classicHeartbeatResponse(&d));
+    try std.testing.expectError(error.Truncated, leaveGroupResponse(&d));
+}
+
+test "classic subscription and range assignment handle topic overlap and empty members" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var e = Encoder.init(a);
+    defer e.deinit();
+    try consumerSubscription(&e, &.{ "a", "b" });
+    try std.testing.expectEqualSlices(u8, "\x00\x00\x00\x00\x00\x02\x00\x01a\x00\x01b\xff\xff\xff\xff", e.written());
+    var d = Decoder.init(e.written());
+    const names = try readConsumerSubscription(&d, a);
+    try std.testing.expectEqualStrings("b", names[1]);
+    d = Decoder.init(e.written()[0 .. e.written().len - 1]);
+    try std.testing.expectError(error.Truncated, readConsumerSubscription(&d, a));
+    const result = try rangeAssignment(a, &.{
+        .{ .member_id = "dynamic", .instance_id = null, .topics = &.{"a"} },
+        .{ .member_id = "z", .instance_id = "static", .topics = names },
+        .{ .member_id = "idle", .instance_id = null, .topics = &.{} },
+    }, &.{
+        .{ .name = "b", .partitions = &.{0} },
+        .{ .name = "a", .partitions = &.{ 2, 0, 1 } },
+    });
+    try std.testing.expectEqualStrings("z", result[0].member_id);
+    d = Decoder.init(result[0].assignment);
+    const assigned = try readConsumerAssignment(&d, a);
+    try std.testing.expectEqualStrings("a", assigned[0].name);
+    try std.testing.expectEqualSlices(i32, &.{ 0, 1 }, assigned[0].partitions);
+    try std.testing.expectEqualStrings("b", assigned[1].name);
+    d = Decoder.init(result[1].assignment);
+    try std.testing.expectEqualSlices(i32, &.{2}, (try readConsumerAssignment(&d, a))[0].partitions);
+    d = Decoder.init(result[2].assignment);
+    try std.testing.expectEqual(@as(usize, 0), (try readConsumerAssignment(&d, a)).len);
+    d = Decoder.init(result[0].assignment[0..4]);
+    try std.testing.expectError(error.Truncated, readConsumerAssignment(&d, a));
+}
+
+test "consumer heartbeat encodes static instance, regex, and static leave" {
+    var e = Encoder.init(std.testing.allocator);
+    defer e.deinit();
+    try heartbeatRequest(&e, .{
+        .group = "g",
+        .member_id = "m",
+        .member_epoch = 0,
+        .instance_id = "s",
+        .subscribed_topic_regex = "a.*",
+        .assignment = &.{},
+    });
+    try std.testing.expectEqualSlices(u8, "\x02g\x02m\x00\x00\x00\x00\x02s\x00\xff\xff\xff\xff\x00\x04a.*\x00\x01\x00", e.written());
+    e.reset();
+    try heartbeatRequest(&e, .{ .group = "g", .member_id = "m", .member_epoch = -2, .instance_id = "s" });
+    try std.testing.expectEqualSlices(u8, "\x02g\x02m\xff\xff\xff\xfe\x02s\x00\xff\xff\xff\xff\x00\x00\x00\x00\x00", e.written());
 }
 
 test "heartbeat retries restore all fields after lost responses" {

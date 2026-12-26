@@ -5,6 +5,7 @@ const yaml = @import("yaml.zig");
 
 pub const SecurityProtocol = enum { plaintext, ssl, sasl_ssl, sasl_plaintext };
 pub const SaslMechanism = enum { plain, scram_sha_256, scram_sha_512 };
+pub const GroupProtocol = enum { consumer, classic };
 
 pub const max_fetch_bytes: usize = transport.max_response_len - (1 << 20);
 
@@ -19,6 +20,8 @@ pub const Config = struct {
     batch_size: usize = 1 << 20,
     fetch_max_bytes: usize = 8 << 20,
     fetch_max_wait_ms: u64 = 500,
+    group_protocol: GroupProtocol = .consumer,
+    group_instance_id: ?[]const u8 = null,
     /// Idempotent produce: InitProducerId handshake + per-partition sequence
     /// numbers so broker-side retries/dedup can never duplicate records.
     enable_idempotence: bool = true,
@@ -97,6 +100,8 @@ pub const Key = enum {
     batch_size,
     fetch_max_bytes,
     fetch_max_wait_ms,
+    group_protocol,
+    group_instance_id,
     enable_idempotence,
     transaction_timeout_ms,
 };
@@ -125,6 +130,8 @@ pub const key_names = std.EnumArray(Key, []const u8).init(.{
     .batch_size = "batch.size",
     .fetch_max_bytes = "fetch.max.bytes",
     .fetch_max_wait_ms = "fetch.max.wait.ms",
+    .group_protocol = "group.protocol",
+    .group_instance_id = "group.instance.id",
     .enable_idempotence = "enable.idempotence",
     .transaction_timeout_ms = "transaction.timeout.ms",
 });
@@ -155,6 +162,8 @@ pub fn valueString(cfg: *const Config, alloc: std.mem.Allocator, key: Key) ![]co
         .batch_size => return fmtInt(alloc, cfg.batch_size),
         .fetch_max_bytes => return fmtInt(alloc, cfg.fetch_max_bytes),
         .fetch_max_wait_ms => return fmtInt(alloc, cfg.fetch_max_wait_ms),
+        .group_protocol => return @tagName(cfg.group_protocol),
+        .group_instance_id => return cfg.group_instance_id orelse "",
         .enable_idempotence => return if (cfg.enable_idempotence) "true" else "false",
         .transaction_timeout_ms => return fmtInt(alloc, @intCast(cfg.transaction_timeout_ms)),
     }
@@ -309,6 +318,8 @@ const env_keys = [_][2][]const u8{
     .{ "SASL_USERNAME", "sasl.username" },
     .{ "SASL_PASSWORD", "sasl.password" },
     .{ "SSL_TRUSTSTORE_LOCATION", "ssl.truststore.location" },
+    .{ "GROUP_PROTOCOL", "group.protocol" },
+    .{ "GROUP_INSTANCE_ID", "group.instance.id" },
 };
 
 fn overriddenByEnv(env: *std.process.Environ.Map, key: []const u8) bool {
@@ -682,6 +693,17 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
                 cfg.fetch_max_wait_ms = 500;
             }
         },
+        .group_protocol => cfg.group_protocol = std.meta.stringToEnum(GroupProtocol, val) orelse {
+            warn("invalid group.protocol '{f}' ignored (want consumer or classic)", .{term.escaped(val)});
+            return;
+        },
+        .group_instance_id => {
+            if (val.len == 0) {
+                warn("empty group.instance.id ignored", .{});
+                return;
+            }
+            cfg.group_instance_id = try alloc.dupe(u8, val);
+        },
         .enable_idempotence => if (std.ascii.eqlIgnoreCase(val, "true")) {
             cfg.enable_idempotence = true;
         } else if (std.ascii.eqlIgnoreCase(val, "false")) {
@@ -960,6 +982,23 @@ test "origins track the highest-precedence writer" {
     try std.testing.expectEqualStrings("from-env", cfg.sasl_username.?);
     try applyKey(&cfg, arena.allocator(), &src, .flag, "bootstrap.servers", "h:1");
     try std.testing.expectEqual(Origin.flag, src.origins.get(.bootstrap_servers));
+}
+
+test "group config defaults to consumer and accepts static classic membership" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg: Config = .{ .bootstrap_servers = &.{} };
+    var source: Source = .{};
+    try std.testing.expectEqual(GroupProtocol.consumer, cfg.group_protocol);
+    try std.testing.expectEqual(@as(?[]const u8, null), cfg.group_instance_id);
+    try applyKey(&cfg, a, &source, .file, "group.protocol", "classic");
+    try applyKey(&cfg, a, &source, .file, "group.instance.id", "worker-1");
+    try applyKey(&cfg, a, &source, .env, "group.protocol", "invalid");
+    try applyKey(&cfg, a, &source, .env, "group.instance.id", "");
+    try std.testing.expectEqualStrings("classic", try valueString(&cfg, a, .group_protocol));
+    try std.testing.expectEqualStrings("worker-1", try valueString(&cfg, a, .group_instance_id));
+    try std.testing.expectEqual(Origin.file, source.origins.get(.group_protocol));
 }
 
 test "transaction.timeout.ms parses positive ints and ignores invalid values" {

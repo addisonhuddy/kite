@@ -34,7 +34,11 @@ pub const ProduceArgs = struct {
 
 pub const ConsumeArgs = struct {
     topic: []const u8,
+    topics: []const []const u8 = &.{},
+    topic_regex: ?[]const u8 = null,
     group: ?[]const u8 = null,
+    group_protocol: ?consumer.GroupProtocol = null,
+    group_instance_id: ?[]const u8 = null,
     isolation: protocol.Isolation = .read_committed,
     common: Common = .{},
     start: consumer.Options.Start = .latest,
@@ -322,7 +326,7 @@ pub const produce_usage =
     "Try 'kite produce --help' for examples.\n";
 
 pub const consume_usage =
-    "Usage: kite consume [OPTIONS] [@CLUSTER] TOPIC\n" ++
+    "Usage: kite consume [OPTIONS] [@CLUSTER] TOPIC[,TOPIC...] | --group GROUP --regex PATTERN\n" ++
     "Try 'kite consume --help' for examples.\n";
 
 pub const overview_usage =
@@ -506,7 +510,8 @@ pub const consume_help =
     "kite consume - Read Kafka records to stdout\n" ++
     "\n" ++
     "Usage:\n" ++
-    "  kite consume [OPTIONS] [@CLUSTER] TOPIC   ('c' works too)\n" ++
+    "  kite consume [OPTIONS] [@CLUSTER] TOPIC[,TOPIC...]   ('c' works too)\n" ++
+    "  kite consume [OPTIONS] [@CLUSTER] --group GROUP --regex PATTERN\n" ++
     "\n  Default offset: end.\n\n" ++ consume_options_help ++
     "Examples:\n" ++
     "  kite consume events\n" ++
@@ -514,6 +519,8 @@ pub const consume_help =
     "  kite consume --partition 0 --offset 42 -n 10 --idle 3s events\n" ++
     "  kite consume -o 5m --format json events | jq -c .value\n" ++
     "  kite consume @prod events\n" ++
+    "  kite consume --group audit --group-protocol classic login,logout\n" ++
+    "  kite consume --group audit --regex '^audit-.*$'\n" ++
     "\n" ++ config_help;
 
 const consume_options_help =
@@ -537,6 +544,10 @@ const consume_options_help =
     "  @NAME                 Use cluster NAME from kite.yaml for this run only.\n" ++
     "  -g, --group GROUP     Join a group and commit flushed records.\n" ++
     "                        Only start/end offsets; no --partition.\n" ++
+    "  --group-protocol MODE consumer (default, falls back to classic) or classic.\n" ++
+    "  --group-instance-id ID  Use a stable member ID (requires --group).\n" ++
+    "  --regex PATTERN       Subscribe to matching topic names instead of TOPIC.\n" ++
+    "                        Regex or comma-separated topics require --group.\n" ++
     "  --partition P         Read partition P only (default: all partitions).\n" ++
     "  --read-uncommitted    Include open and aborted transactions.\n\n" ++
     "Output format:\n" ++
@@ -784,10 +795,10 @@ pub fn parseHeaderArg(s: []const u8) !protocol.Header {
 }
 
 const produce_only = [_][]const u8{ "-H", "--csv", "--key", "--txn", "--require-existing" };
-const consume_only = [_][]const u8{ "-g", "--group", "-B", "--from-beginning", "-o", "--offset", "--partition", "-n", "--max", "-t", "--idle", "-f", "--follow", "--read-uncommitted" };
+const consume_only = [_][]const u8{ "-g", "--group", "--group-protocol", "--group-instance-id", "--regex", "-B", "--from-beginning", "-o", "--offset", "--partition", "-n", "--max", "-t", "--idle", "-f", "--follow", "--read-uncommitted" };
 
 const produce_options = [_][]const u8{ "--bootstrap", "--config", "--format", "--json", "--csv", "--key", "--txn", "--require-existing", "--heatstrip", "--quiet", "--verbose", "--help" };
-const consume_options = [_][]const u8{ "--bootstrap", "--config", "--group", "--from-beginning", "--offset", "--partition", "--max", "--idle", "--follow", "--read-uncommitted", "--format", "--json", "--heatstrip", "--quiet", "--verbose", "--help" };
+const consume_options = [_][]const u8{ "--bootstrap", "--config", "--group", "--group-protocol", "--group-instance-id", "--regex", "--from-beginning", "--offset", "--partition", "--max", "--idle", "--follow", "--read-uncommitted", "--format", "--json", "--heatstrip", "--quiet", "--verbose", "--help" };
 const cluster_options = [_][]const u8{ "--config", "--json", "--format", "--quiet", "--verbose", "--help" };
 const update_options = [_][]const u8{"--help"};
 const topic_options = [_][]const u8{ "--bootstrap", "--config", "--format", "--json", "--all", "--partitions", "--replication-factor", "--set", "--unset", "--yes", "--if-exists", "--if-not-exists", "--quiet", "--verbose", "--help" };
@@ -1096,6 +1107,18 @@ pub fn parseConsumeCommand(alloc: std.mem.Allocator, command: Command, args: []c
             const value = group_value orelse return .{ .err = "--group requires a value" };
             if (value.len == 0) return .{ .err = "--group must not be empty" };
             parsed.group = value;
+        } else if (optionValue(args, &i, &group_value, arg, "", "--group-protocol")) {
+            const value = group_value orelse return .{ .err = "--group-protocol requires a value" };
+            parsed.group_protocol = std.meta.stringToEnum(consumer.GroupProtocol, value) orelse
+                return errorResult(ConsumeArgs, alloc, "--group-protocol: invalid mode '{s}' (want consumer or classic)", .{value});
+        } else if (optionValue(args, &i, &group_value, arg, "", "--group-instance-id")) {
+            const value = group_value orelse return .{ .err = "--group-instance-id requires a value" };
+            if (value.len == 0) return .{ .err = "--group-instance-id must not be empty" };
+            parsed.group_instance_id = value;
+        } else if (optionValue(args, &i, &group_value, arg, "", "--regex")) {
+            const value = group_value orelse return .{ .err = "--regex requires a value" };
+            if (value.len == 0) return .{ .err = "--regex must not be empty" };
+            parsed.topic_regex = value;
         } else if (std.mem.eql(u8, arg, "-B") or std.mem.eql(u8, arg, "--from-beginning")) {
             if (offset_seen)
                 return errorResult(ConsumeArgs, alloc, "--offset cannot be combined with --from-beginning", .{});
@@ -1187,8 +1210,36 @@ pub fn parseConsumeCommand(alloc: std.mem.Allocator, command: Command, args: []c
         }
     }
 
-    const topic_name = topic orelse return errorResult(ConsumeArgs, alloc, "missing TOPIC", .{});
-    if (topic_name.len == 0) return errorResult(ConsumeArgs, alloc, "TOPIC must not be empty", .{});
+    if (parsed.group == null) {
+        if (parsed.group_protocol != null) return .{ .err = "--group-protocol requires --group" };
+        if (parsed.group_instance_id != null) return .{ .err = "--group-instance-id requires --group" };
+        if (parsed.topic_regex != null) return .{ .err = "--regex requires --group" };
+    }
+    if (parsed.topic_regex != null) {
+        if (topic != null) return .{ .err = "--regex cannot be combined with TOPIC" };
+    } else {
+        const names = topic orelse return errorResult(ConsumeArgs, alloc, "missing TOPIC", .{});
+        if (names.len == 0) return errorResult(ConsumeArgs, alloc, "TOPIC must not be empty", .{});
+        const count = 1 + std.mem.count(u8, names, ",");
+        if (count > 1) {
+            if (parsed.group == null) return .{ .err = "multiple topics require --group" };
+            var split = std.mem.splitScalar(u8, names, ',');
+            while (split.next()) |name| if (name.len == 0) return .{ .err = "TOPIC must not be empty" };
+            const topics = alloc.alloc([]const u8, count) catch return .{ .err = "out of memory" };
+            split.reset();
+            var used: usize = 0;
+            while (split.next()) |name| {
+                for (topics[0..used]) |previous| {
+                    if (std.mem.eql(u8, previous, name)) break;
+                } else {
+                    topics[used] = name;
+                    used += 1;
+                }
+            }
+            parsed.topics = topics[0..used];
+            parsed.topic = topics[0];
+        } else parsed.topic = names;
+    }
     switch (command) {
         .consume => {},
         .tail => if (parsed.idle_ms == null) {
@@ -1216,7 +1267,6 @@ pub fn parseConsumeCommand(alloc: std.mem.Allocator, command: Command, args: []c
     if (parsed.common.format == .csv)
         return errorResult(ConsumeArgs, alloc, "--format csv is only valid when producing", .{});
     if (finishCommon(parsed.common)) |m| return .{ .err = m };
-    parsed.topic = topic_name;
     return .{ .ok = parsed };
 }
 
@@ -1894,6 +1944,31 @@ test "consuming defaults to committed isolation with an opt-out for groups" {
     try std.testing.expectEqual(protocol.Isolation.read_committed, default.ok.isolation);
     const opt_out = parseConsume(alloc, &.{ "-g", "g", "--read-uncommitted", "events" });
     try std.testing.expectEqual(protocol.Isolation.read_uncommitted, opt_out.ok.isolation);
+}
+
+test "group options accept named topics or a regex and require a group" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const named = parseConsume(a, &.{ "--group-protocol=classic", "--group-instance-id", "worker-1", "login,logout", "-g", "audit" }).ok;
+    try std.testing.expectEqual(consumer.GroupProtocol.classic, named.group_protocol.?);
+    try std.testing.expectEqualStrings("worker-1", named.group_instance_id.?);
+    try std.testing.expectEqualStrings("login", named.topic);
+    try std.testing.expectEqual(@as(usize, 2), named.topics.len);
+    try std.testing.expectEqualStrings("logout", named.topics[1]);
+    const regex = parseConsume(a, &.{ "--regex=^audit-.*$", "--group=audit", "@prod", "--group-protocol", "consumer" }).ok;
+    try std.testing.expectEqualStrings("^audit-.*$", regex.topic_regex.?);
+    try std.testing.expectEqualStrings("prod", regex.common.target.?);
+    try std.testing.expectEqual(@as(usize, 0), regex.topics.len);
+    try expectErr(ConsumeArgs, parseConsume(a, &.{ "--group-protocol=classic", "t" }), "--group-protocol requires --group");
+    try expectErr(ConsumeArgs, parseConsume(a, &.{ "--group-instance-id=x", "t" }), "--group-instance-id requires --group");
+    try expectErr(ConsumeArgs, parseConsume(a, &.{ "--group=audit", "--group-instance-id=", "t" }), "--group-instance-id must not be empty");
+    try expectErr(ConsumeArgs, parseConsume(a, &.{ "--group=audit", "--group-protocol=bad", "t" }), "--group-protocol: invalid mode 'bad' (want consumer or classic)");
+    try expectErr(ConsumeArgs, parseConsume(a, &.{"--regex=x"}), "--regex requires --group");
+    try expectErr(ConsumeArgs, parseConsume(a, &.{ "--group=audit", "--regex=x", "t" }), "--regex cannot be combined with TOPIC");
+    try expectErr(ConsumeArgs, parseConsume(a, &.{ "--group=audit", "--regex=" }), "--regex must not be empty");
+    try expectErr(ConsumeArgs, parseConsume(a, &.{"a,b"}), "multiple topics require --group");
+    try expectErr(ConsumeArgs, parseConsume(a, &.{ "--group=audit", "a,,b" }), "TOPIC must not be empty");
 }
 
 test "parser reports exact argument errors" {

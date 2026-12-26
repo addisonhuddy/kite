@@ -105,6 +105,9 @@ complete -c kite -n '__kite_context "produce p"' -l heatstrip -d 'Show live per-
 
 # consume only.
 complete -c kite -n '__kite_context "consume c tail peek replay"' -s g -l group -d 'Join consumer group' -x
+complete -c kite -n '__kite_context "consume c tail peek replay"' -l group-protocol -d 'Consumer group protocol' -xa 'consumer classic'
+complete -c kite -n '__kite_context "consume c tail peek replay"' -l group-instance-id -d 'Static group member ID' -x
+complete -c kite -n '__kite_context "consume c tail peek replay"' -l regex -d 'Subscribe to matching topic names' -x
 complete -c kite -n '__kite_context "consume c tail peek replay"' -s o -l offset -d 'Start, end, N, -N, or a lookback like 5m' -xa 'start end'
 complete -c kite -n '__kite_context "consume c tail peek replay"' -l partition -d 'Read one partition' -x
 complete -c kite -n '__kite_context "consume c tail peek replay"' -s n -l max -d 'Stop after MAX records' -x
