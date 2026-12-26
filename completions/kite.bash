@@ -180,7 +180,7 @@ _kite() {
             ;;
         produce | p)
             opts="-b --bootstrap --config --format -H --key --txn \
-                --require-existing --heatstrip -q --quiet -v --verbose -h --help"
+                --create --require-existing --heatstrip -q --quiet -v --verbose -h --help"
             ;;
         update)
             opts="-h --help"

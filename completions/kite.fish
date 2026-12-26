@@ -100,6 +100,7 @@ complete -c kite -n '__kite_context "consume c tail peek replay"' -l format -d '
 complete -c kite -n '__kite_context "produce p"' -s H -d 'Add a name: value header' -x
 complete -c kite -n '__kite_context "produce p"' -l key -d 'Use CSV column as record key' -x
 complete -c kite -n '__kite_context "produce p"' -l txn -d 'Produce stdin atomically under transactional ID' -x
+complete -c kite -n '__kite_context "produce p"' -l create -d 'Explicitly create a missing topic'
 complete -c kite -n '__kite_context "produce p"' -l require-existing -d 'Fail if the topic does not exist'
 complete -c kite -n '__kite_context "produce p"' -l heatstrip -d 'Show live per-partition activity'
 

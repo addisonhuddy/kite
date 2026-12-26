@@ -23,11 +23,13 @@ pub const Config = struct {
     batch_size: usize = 1 << 20,
     fetch_max_bytes: usize = 8 << 20,
     fetch_max_wait_ms: u64 = 500,
+    client_rack: []const u8 = "",
     group_protocol: GroupProtocol = .consumer,
     group_instance_id: ?[]const u8 = null,
     /// Idempotent produce: InitProducerId handshake + per-partition sequence
     /// numbers so broker-side retries/dedup can never duplicate records.
     enable_idempotence: bool = true,
+    allow_auto_create_topics: bool = true,
     /// Transaction timeout sent in InitProducerId for `produce --txn`.
     transaction_timeout_ms: i32 = 60_000,
     /// Verbose diagnostics on stderr (-v / --verbose flag).
@@ -108,9 +110,11 @@ pub const Key = enum {
     batch_size,
     fetch_max_bytes,
     fetch_max_wait_ms,
+    client_rack,
     group_protocol,
     group_instance_id,
     enable_idempotence,
+    allow_auto_create_topics,
     transaction_timeout_ms,
 };
 
@@ -141,9 +145,11 @@ pub const key_names = std.EnumArray(Key, []const u8).init(.{
     .batch_size = "batch.size",
     .fetch_max_bytes = "fetch.max.bytes",
     .fetch_max_wait_ms = "fetch.max.wait.ms",
+    .client_rack = "client.rack",
     .group_protocol = "group.protocol",
     .group_instance_id = "group.instance.id",
     .enable_idempotence = "enable.idempotence",
+    .allow_auto_create_topics = "allow.auto.create.topics",
     .transaction_timeout_ms = "transaction.timeout.ms",
 });
 
@@ -176,9 +182,11 @@ pub fn valueString(cfg: *const Config, alloc: std.mem.Allocator, key: Key) ![]co
         .batch_size => return fmtInt(alloc, cfg.batch_size),
         .fetch_max_bytes => return fmtInt(alloc, cfg.fetch_max_bytes),
         .fetch_max_wait_ms => return fmtInt(alloc, cfg.fetch_max_wait_ms),
+        .client_rack => return cfg.client_rack,
         .group_protocol => return @tagName(cfg.group_protocol),
         .group_instance_id => return cfg.group_instance_id orelse "",
         .enable_idempotence => return if (cfg.enable_idempotence) "true" else "false",
+        .allow_auto_create_topics => return if (cfg.allow_auto_create_topics) "true" else "false",
         .transaction_timeout_ms => return fmtInt(alloc, @intCast(cfg.transaction_timeout_ms)),
     }
 }
@@ -690,6 +698,7 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
         .ssl_truststore_location => cfg.ssl_truststore_location = val,
         .ssl_keystore_location => cfg.ssl_keystore_location = val,
         .ssl_keystore_key => cfg.ssl_keystore_key = val,
+        .client_rack => cfg.client_rack = val,
         .linger_ms => cfg.linger_ms = std.fmt.parseInt(u64, val, 10) catch {
             warn("invalid linger.ms '{f}' ignored", .{term.escaped(val)});
             return;
@@ -740,6 +749,14 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
             cfg.enable_idempotence = false;
         } else {
             warn("invalid enable.idempotence '{f}' ignored", .{term.escaped(val)});
+            return;
+        },
+        .allow_auto_create_topics => if (std.ascii.eqlIgnoreCase(val, "true")) {
+            cfg.allow_auto_create_topics = true;
+        } else if (std.ascii.eqlIgnoreCase(val, "false")) {
+            cfg.allow_auto_create_topics = false;
+        } else {
+            warn("invalid allow.auto.create.topics '{f}' ignored", .{term.escaped(val)});
             return;
         },
         .transaction_timeout_ms => {
@@ -1079,6 +1096,31 @@ test "group config defaults to consumer and accepts static classic membership" {
     try std.testing.expectEqual(Origin.file, source.origins.get(.group_protocol));
 }
 
+test "allow.auto.create.topics defaults to true and tracks valid overrides" {
+    const alloc = std.testing.allocator;
+    var cfg: Config = .{ .bootstrap_servers = &.{} };
+    var src: Source = .{};
+    const key: Key = .allow_auto_create_topics;
+    const name = "allow.auto.create.topics";
+    try std.testing.expect(cfg.allow_auto_create_topics);
+    try std.testing.expectEqualStrings("true", try valueString(&cfg, alloc, key));
+    try std.testing.expectEqual(Origin.default, src.origins.get(key));
+
+    try applyKey(&cfg, alloc, &src, .file, name, "false");
+    try std.testing.expect(!cfg.allow_auto_create_topics);
+    try std.testing.expectEqualStrings("false", try valueString(&cfg, alloc, key));
+    try std.testing.expectEqual(Origin.file, src.origins.get(key));
+
+    try applyKey(&cfg, alloc, &src, .target, name, "invalid");
+    try std.testing.expect(!cfg.allow_auto_create_topics);
+    try std.testing.expectEqual(Origin.file, src.origins.get(key));
+
+    try applyKey(&cfg, alloc, &src, .target, name, "TRUE");
+    try std.testing.expect(cfg.allow_auto_create_topics);
+    try std.testing.expectEqualStrings("true", try valueString(&cfg, alloc, key));
+    try std.testing.expectEqual(Origin.target, src.origins.get(key));
+}
+
 test "transaction.timeout.ms parses positive ints and ignores invalid values" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1092,6 +1134,18 @@ test "transaction.timeout.ms parses positive ints and ignores invalid values" {
     try std.testing.expectEqual(@as(i32, 15_000), cfg.transaction_timeout_ms);
     try applyKey(&cfg, arena.allocator(), &src, .file, "transaction.timeout.ms", "-5");
     try std.testing.expectEqual(@as(i32, 15_000), cfg.transaction_timeout_ms);
+}
+
+test "client.rack is an optional string config key" {
+    const alloc = std.testing.allocator;
+    var cfg: Config = .{ .bootstrap_servers = &.{} };
+    var src: Source = .{};
+    try std.testing.expectEqualStrings("", cfg.client_rack);
+    try applyKey(&cfg, alloc, &src, .file, "client.rack", "west-1");
+    try std.testing.expectEqualStrings("west-1", cfg.client_rack);
+    try std.testing.expectEqual(Origin.file, src.origins.get(.client_rack));
+    try applyKey(&cfg, alloc, &src, .target, "client.rack", "");
+    try std.testing.expectEqualStrings("", cfg.client_rack);
 }
 
 test "fetch.max.bytes honors transport limit and rejects zero" {

@@ -23,6 +23,7 @@ pub const ProduceArgs = struct {
     common: Common = .{},
     key_col: ?[]const u8 = null,
     txn: ?[]const u8 = null,
+    create: bool = false,
     require_existing: bool = false,
     heatstrip: bool = false,
     headers: []const protocol.Header,
@@ -453,9 +454,12 @@ pub const produce_help =
     "  printf 'hello\\n' | kite produce -b localhost:9092 events\n" ++
     "\n" ++
     "Missing topics:\n" ++
+    "  By default kite asks the broker to auto-create missing topics, if enabled\n" ++
+    "  on the broker. Set allow.auto.create.topics=false to disable this request.\n" ++
+    "  Use --create to explicitly create a missing topic with CreateTopics.\n" ++
     "  If stderr is a terminal and /dev/tty is available, kite prompts there\n" ++
     "  before creating a missing topic, even with piped stdin or -q. Otherwise\n" ++
-    "  (including redirected stderr), kite creates the topic without prompting.\n" ++
+    "  (including redirected stderr), kite requests creation without prompting.\n" ++
     "  Creation happens before stdin is read, even if input is empty or invalid.\n" ++
     "  Use --require-existing to fail instead of prompting or creating.\n" ++
     "\n" ++
@@ -472,6 +476,8 @@ pub const produce_help =
     "  --config FILE         Read this properties file instead of searching.\n" ++
     "  @NAME                 Use cluster NAME from kite.yaml for this\n" ++
     "                        run only (also $KITE_TARGET).\n" ++
+    "  --create             Explicitly create a missing topic with CreateTopics.\n" ++
+    "                       Conflicts with --require-existing.\n" ++
     "  --require-existing   Fail if the topic does not exist; never create it.\n" ++
     "  --txn ID              Produce all of stdin atomically under transactional\n" ++
     "                        ID (commits on EOF, aborts on error or interrupt;\n" ++
@@ -794,10 +800,10 @@ pub fn parseHeaderArg(s: []const u8) !protocol.Header {
     return .{ .key = name, .value = std.mem.trim(u8, s[colon + 1 ..], " \t") };
 }
 
-const produce_only = [_][]const u8{ "-H", "--csv", "--key", "--txn", "--require-existing" };
+const produce_only = [_][]const u8{ "-H", "--csv", "--key", "--txn", "--create", "--require-existing" };
 const consume_only = [_][]const u8{ "-g", "--group", "--group-protocol", "--group-instance-id", "--regex", "-B", "--from-beginning", "-o", "--offset", "--partition", "-n", "--max", "-t", "--idle", "-f", "--follow", "--read-uncommitted" };
 
-const produce_options = [_][]const u8{ "--bootstrap", "--config", "--format", "--json", "--csv", "--key", "--txn", "--require-existing", "--heatstrip", "--quiet", "--verbose", "--help" };
+const produce_options = [_][]const u8{ "--bootstrap", "--config", "--format", "--json", "--csv", "--key", "--txn", "--create", "--require-existing", "--heatstrip", "--quiet", "--verbose", "--help" };
 const consume_options = [_][]const u8{ "--bootstrap", "--config", "--group", "--group-protocol", "--group-instance-id", "--regex", "--from-beginning", "--offset", "--partition", "--max", "--idle", "--follow", "--read-uncommitted", "--format", "--json", "--heatstrip", "--quiet", "--verbose", "--help" };
 const cluster_options = [_][]const u8{ "--config", "--json", "--format", "--quiet", "--verbose", "--help" };
 const update_options = [_][]const u8{"--help"};
@@ -1017,6 +1023,7 @@ pub fn parseProduce(alloc: std.mem.Allocator, args: []const []const u8) Result(P
     var common: Common = .{};
     var key_col: ?[]const u8 = null;
     var txn: ?[]const u8 = null;
+    var create = false;
     var require_existing = false;
     var heatstrip = false;
     var i: usize = 0;
@@ -1053,6 +1060,8 @@ pub fn parseProduce(alloc: std.mem.Allocator, args: []const []const u8) Result(P
             txn = args[i];
         } else if (std.mem.startsWith(u8, arg, "--txn=")) {
             txn = arg["--txn=".len..];
+        } else if (std.mem.eql(u8, arg, "--create")) {
+            create = true;
         } else if (std.mem.eql(u8, arg, "--require-existing")) {
             require_existing = true;
         } else if (std.mem.eql(u8, arg, "--heatstrip")) {
@@ -1066,6 +1075,8 @@ pub fn parseProduce(alloc: std.mem.Allocator, args: []const []const u8) Result(P
         }
     }
 
+    if (create and require_existing)
+        return errorResult(ProduceArgs, alloc, "--create conflicts with --require-existing", .{});
     const topic_name = topic orelse return errorResult(ProduceArgs, alloc, "missing TOPIC", .{});
     if (topic_name.len == 0) return errorResult(ProduceArgs, alloc, "TOPIC must not be empty", .{});
     if (key_col != null and common.format != .csv) return errorResult(ProduceArgs, alloc, "--key requires --format csv", .{});
@@ -1076,6 +1087,7 @@ pub fn parseProduce(alloc: std.mem.Allocator, args: []const []const u8) Result(P
         .common = common,
         .key_col = key_col,
         .txn = txn,
+        .create = create,
         .require_existing = require_existing,
         .heatstrip = heatstrip,
         .headers = headers.items,
@@ -1493,6 +1505,13 @@ test "produce parser accepts option spellings and zero-independent fields" {
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "produce parser accepts explicit creation unless requiring an existing topic" {
+    const alloc = std.heap.page_allocator;
+    try std.testing.expect(!parseProduce(alloc, &.{"events"}).ok.create);
+    try std.testing.expect(parseProduce(alloc, &.{ "--create", "events" }).ok.create);
+    try expectErr(ProduceArgs, parseProduce(alloc, &.{ "--create", "--require-existing", "events" }), "--create conflicts with --require-existing");
 }
 
 test "quiet flag parses and conflicts with verbose" {

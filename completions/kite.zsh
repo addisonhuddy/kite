@@ -107,6 +107,7 @@ _kite() {
                 '-H[add a name: value header]:header:' \
                 '--key[use CSV column as record key]:column:' \
                 '--txn[produce stdin atomically under transactional ID]:id:' \
+                '--create[explicitly create a missing topic]' \
                 '--require-existing[fail if the topic does not exist]' \
                 '--heatstrip[show live per-partition activity]' \
                 '*:arg: _kite_clusters @'
