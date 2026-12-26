@@ -1750,7 +1750,7 @@ const GroupSession = struct {
     }
 
     fn discardTopicProgress(s: *GroupSession, id: [16]u8) void {
-        s.fetch_sessions.resetTopic(id);
+        s.fetch_sessions.resetTopic(s.c.alloc, id);
         var i = s.owned.items.len;
         while (i > 0) {
             i -= 1;
@@ -3344,10 +3344,12 @@ const FetchSessions = struct {
         return entry.value_ptr;
     }
 
-    fn resetTopic(sessions: *FetchSessions, id: [16]u8) void {
+    fn resetTopic(sessions: *FetchSessions, alloc: std.mem.Allocator, id: [16]u8) void {
         var entries = sessions.brokers.iterator();
         while (entries.next()) |entry| {
-            if (std.mem.eql(u8, &entry.key_ptr.topic_id, &id)) entry.value_ptr.reset();
+            if (!std.mem.eql(u8, &entry.key_ptr.topic_id, &id)) continue;
+            entry.value_ptr.sent.deinit(alloc);
+            sessions.brokers.removeByPtr(entry.key_ptr);
         }
     }
 
@@ -3395,7 +3397,15 @@ test "broker fetch sessions isolate identical partitions on different topics" {
     (try sessions.get(alloc, 2, b)).accept(33);
     try std.testing.expectEqual(11, (try sessions.get(alloc, 1, a)).id);
     try std.testing.expectEqual(22, (try sessions.get(alloc, 1, b)).id);
-    sessions.resetTopic(a);
+    const state: FetchSession.Partition = .{ .offset = 0, .leader_epoch = 0, .max_bytes = 4096 };
+    try (try sessions.get(alloc, 1, a)).sent.put(alloc, 0, state);
+    try (try sessions.get(alloc, 2, a)).sent.put(alloc, 0, state);
+    sessions.resetTopic(alloc, @splat(3));
+    try std.testing.expectEqual(4, sessions.brokers.count());
+    sessions.resetTopic(alloc, a);
+    try std.testing.expectEqual(2, sessions.brokers.count());
+    try std.testing.expect(!sessions.brokers.contains(.{ .node = 1, .topic_id = a }));
+    try std.testing.expect(!sessions.brokers.contains(.{ .node = 2, .topic_id = a }));
     try std.testing.expectEqual(0, (try sessions.get(alloc, 1, a)).id);
     try std.testing.expectEqual(0, (try sessions.get(alloc, 1, @splat(3))).id);
     try std.testing.expectEqual(22, (try sessions.get(alloc, 1, b)).id);
@@ -4920,8 +4930,7 @@ test "recreated topic with same or overlapping partitions resets cursors instead
     try session.owned.append(alloc, .{ .topic_id = old_id, .pidx = 0, .leader = broker, .offset = 42, .emitted = 42, .committed = 42 });
     try session.owned.append(alloc, .{ .topic_id = old_id, .pidx = 1, .leader = broker, .offset = 99, .emitted = 99, .committed = 99 });
     defer session.fetch_sessions.deinit(alloc);
-    const fetch_session = try session.fetch_sessions.get(alloc, broker, old_id);
-    fetch_session.accept(42);
+    (try session.fetch_sessions.get(alloc, broker, old_id)).accept(42);
 
     var srv = try io.concurrent(MockBroker.serveMetadata, .{ &server, port });
     defer srv.cancel(io) catch {};
@@ -4932,6 +4941,8 @@ test "recreated topic with same or overlapping partitions resets cursors instead
     try srv.await(io);
 
     try std.testing.expectEqualSlices(u8, &new_id, &c.topic_id);
+    try std.testing.expect(!session.fetch_sessions.brokers.contains(.{ .node = broker, .topic_id = old_id }));
+    const fetch_session = try session.fetch_sessions.get(alloc, broker, old_id);
     try std.testing.expectEqual(@as(i32, 0), fetch_session.id);
     try std.testing.expectEqual(@as(i32, 0), fetch_session.next_epoch);
     try std.testing.expectEqual(@as(usize, 2), session.owned.items.len);
