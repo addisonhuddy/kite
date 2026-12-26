@@ -1034,6 +1034,13 @@ const GroupSession = struct {
         };
     }
 
+    fn subscribesTo(names: []const []const u8, name: []const u8) bool {
+        for (names) |subscribed| {
+            if (std.mem.eql(u8, subscribed, name)) return true;
+        }
+        return false;
+    }
+
     fn classicBeat(s: *GroupSession, alloc: std.mem.Allocator) !void {
         const sent = std.Io.Timestamp.now(s.c.io, .awake);
         s.c.group_deadline = sent.addDuration(.fromMilliseconds(classic_heartbeat_interval_ms));
@@ -1104,6 +1111,7 @@ const GroupSession = struct {
         if (assigned.len != 0 and metadata == null) metadata = try s.c.listTopics();
         var topic_assignment: std.ArrayList(protocol.TopicAssignment) = .empty;
         for (assigned) |topic| {
+            if (!subscribesTo(names, topic.name)) continue;
             const id = for (metadata.?) |info| {
                 if (std.mem.eql(u8, info.name, topic.name)) break info.id;
             } else continue;
@@ -1654,6 +1662,13 @@ const GroupSession = struct {
         return error.FinalCommitFailed;
     }
 };
+
+test "classic cached assignments must belong to the current subscription" {
+    const names = &.{ "current", "other" };
+    try std.testing.expect(GroupSession.subscribesTo(names, "current"));
+    try std.testing.expect(!GroupSession.subscribesTo(names, "previous"));
+    try std.testing.expect(!GroupSession.subscribesTo(&.{}, "previous"));
+}
 
 fn pendingCommit(cursor: Cursor) ?i64 {
     // A failed or partial epoch lookup can leave several positions unchecked,
