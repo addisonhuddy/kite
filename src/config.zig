@@ -19,6 +19,7 @@ pub const Config = struct {
     batch_size: usize = 1 << 20,
     fetch_max_bytes: usize = 8 << 20,
     fetch_max_wait_ms: u64 = 500,
+    client_rack: []const u8 = "",
     /// Idempotent produce: InitProducerId handshake + per-partition sequence
     /// numbers so broker-side retries/dedup can never duplicate records.
     enable_idempotence: bool = true,
@@ -97,6 +98,7 @@ pub const Key = enum {
     batch_size,
     fetch_max_bytes,
     fetch_max_wait_ms,
+    client_rack,
     enable_idempotence,
     transaction_timeout_ms,
 };
@@ -125,6 +127,7 @@ pub const key_names = std.EnumArray(Key, []const u8).init(.{
     .batch_size = "batch.size",
     .fetch_max_bytes = "fetch.max.bytes",
     .fetch_max_wait_ms = "fetch.max.wait.ms",
+    .client_rack = "client.rack",
     .enable_idempotence = "enable.idempotence",
     .transaction_timeout_ms = "transaction.timeout.ms",
 });
@@ -155,6 +158,7 @@ pub fn valueString(cfg: *const Config, alloc: std.mem.Allocator, key: Key) ![]co
         .batch_size => return fmtInt(alloc, cfg.batch_size),
         .fetch_max_bytes => return fmtInt(alloc, cfg.fetch_max_bytes),
         .fetch_max_wait_ms => return fmtInt(alloc, cfg.fetch_max_wait_ms),
+        .client_rack => return cfg.client_rack,
         .enable_idempotence => return if (cfg.enable_idempotence) "true" else "false",
         .transaction_timeout_ms => return fmtInt(alloc, @intCast(cfg.transaction_timeout_ms)),
     }
@@ -649,6 +653,7 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
         .sasl_username => cfg.sasl_username = val,
         .sasl_password => cfg.sasl_password = val,
         .ssl_truststore_location => cfg.ssl_truststore_location = val,
+        .client_rack => cfg.client_rack = val,
         .linger_ms => cfg.linger_ms = std.fmt.parseInt(u64, val, 10) catch {
             warn("invalid linger.ms '{f}' ignored", .{term.escaped(val)});
             return;
@@ -975,6 +980,18 @@ test "transaction.timeout.ms parses positive ints and ignores invalid values" {
     try std.testing.expectEqual(@as(i32, 15_000), cfg.transaction_timeout_ms);
     try applyKey(&cfg, arena.allocator(), &src, .file, "transaction.timeout.ms", "-5");
     try std.testing.expectEqual(@as(i32, 15_000), cfg.transaction_timeout_ms);
+}
+
+test "client.rack is an optional string config key" {
+    const alloc = std.testing.allocator;
+    var cfg: Config = .{ .bootstrap_servers = &.{} };
+    var src: Source = .{};
+    try std.testing.expectEqualStrings("", cfg.client_rack);
+    try applyKey(&cfg, alloc, &src, .file, "client.rack", "west-1");
+    try std.testing.expectEqualStrings("west-1", cfg.client_rack);
+    try std.testing.expectEqual(Origin.file, src.origins.get(.client_rack));
+    try applyKey(&cfg, alloc, &src, .target, "client.rack", "");
+    try std.testing.expectEqualStrings("", cfg.client_rack);
 }
 
 test "fetch.max.bytes honors transport limit and rejects zero" {
