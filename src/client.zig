@@ -124,16 +124,10 @@ pub const Client = struct {
     io: std.Io,
     env: *std.process.Environ.Map,
     cfg: *const config.Config,
-    /// conn_key (node<<32 | slot) -> connection. Produce uses a small pool of
-    /// connections per partition: while a partition has un-acked batches in
-    /// flight they all ride the same socket (order preserved); once drained it
-    /// migrates to the next slot, so throughput scales with connection count
-    /// on ingest-capped services without ever racing a partition's records.
+    /// conn_key (node<<32 | slot) -> connection. Produce uses slot 0.
     conns: std.AutoHashMapUnmanaged(u64, *Conn),
-    /// pidx -> the conn key it is currently bound to + outstanding count.
+    /// pidx -> its pinned broker and outstanding count.
     inflight: std.AutoHashMapUnmanaged(i32, Inflight),
-    /// pidx -> alternation counter for picking the partition's next conn slot.
-    alt: std.AutoHashMapUnmanaged(i32, u32),
     /// conn used for metadata; also the bootstrap connection
     control: ?*Conn,
     /// node_id -> advertised broker address from metadata
@@ -210,7 +204,6 @@ pub const Client = struct {
             .cfg = cfg,
             .conns = .empty,
             .inflight = .empty,
-            .alt = .empty,
             .control = null,
             .brokers = .empty,
             .partitions = .empty,
@@ -234,17 +227,10 @@ pub const Client = struct {
         c.conns.deinit(c.alloc);
         c.inflight.deinit(c.alloc);
         c.produce_throttles.deinit(c.alloc);
-        c.alt.deinit(c.alloc);
         c.freeBrokers(&c.brokers);
         c.partitions.deinit(c.alloc);
         c.api_ranges.deinit(c.alloc);
-        for (c.outstanding.items) |*o| {
-            for (o.encoders.items) |*e| e.deinit();
-            o.encoders.deinit(c.alloc);
-            c.alloc.free(o.pidx);
-            c.alloc.free(o.batches);
-            c.alloc.free(o.counts);
-        }
+        for (c.outstanding.items) |*o| o.deinit(c.alloc);
         c.outstanding.deinit(c.alloc);
         c.seqs.deinit(c.alloc);
         c.txn_added_parts.deinit(c.alloc);
@@ -896,7 +882,11 @@ pub const Client = struct {
     /// Fetch metadata for `topic` over the control connection; refreshes the
     /// broker map and the topic's partition->leader table.
     pub fn refreshMetadata(c: *Client, topic: []const u8) !void {
-        const resp = try c.metadataRequest(topic);
+        return c.refreshMetadataWithAutoCreate(topic, false);
+    }
+
+    pub fn refreshMetadataWithAutoCreate(c: *Client, topic: []const u8, allow_auto_topic_creation: bool) !void {
+        const resp = try c.metadataRequest(.{ .topic = topic, .allow_auto_topic_creation = allow_auto_topic_creation });
         defer c.alloc.free(resp.frame);
 
         var d = Decoder.init(resp.body);
@@ -1377,8 +1367,7 @@ pub const Client = struct {
 
     /// Admin requests go to the controller when its node id/address is known
     /// — that is the only broker that can change topics — else to the control
-    /// connection. Produce conn keys are pidx*conns_per_partition+slot, so
-    /// slot 0xFFFF_FFFF for the controller cannot collide with them.
+    /// connection. The controller uses a separate slot from Produce.
     fn adminConn(c: *Client) !*Conn {
         const conn = c.control orelse {
             c.setErr("no control connection", .{});
@@ -1650,9 +1639,14 @@ pub const Client = struct {
         internal: bool,
     };
 
-    /// Metadata request body: `t` names one topic, null asks for all.
-    fn metadataBody(e: *Encoder, t: ?[]const u8) protocol.ProtoError!void {
-        if (t) |name| {
+    /// A null topic asks for all topics.
+    const MetadataReq = struct {
+        topic: ?[]const u8,
+        allow_auto_topic_creation: bool = false,
+    };
+
+    fn metadataBody(e: *Encoder, req: MetadataReq) protocol.ProtoError!void {
+        if (req.topic) |name| {
             try e.compactArrayLen(1);
             try e.raw(&@as([16]u8, @splat(0))); // topic_id: zero uuid
             try e.compactString(name);
@@ -1660,16 +1654,16 @@ pub const Client = struct {
         } else {
             try e.uvarint(0); // topics: null = all topics
         }
-        try e.boolean(false); // allow_auto_topic_creation
+        try e.boolean(req.topic != null and req.allow_auto_topic_creation);
         try e.boolean(false); // include_topic_authorized_operations
         try e.tagBuffer();
     }
 
     /// Metadata on the control connection, falling back to discovered and
     /// configured addresses until one answers.
-    fn metadataRequest(c: *Client, t: ?[]const u8) !Resp {
+    fn metadataRequest(c: *Client, req: MetadataReq) !Resp {
         if (c.control) |conn| {
-            if (c.sendRequest(conn, protocol.api_key.metadata, protocol.version.metadata, t, metadataBody)) |resp| {
+            if (c.sendRequest(conn, protocol.api_key.metadata, protocol.version.metadata, req, metadataBody)) |resp| {
                 return resp;
             } else |err| {
                 c.vlog("metadata request failed — reconnecting control connection", .{});
@@ -1679,14 +1673,14 @@ pub const Client = struct {
         }
         var brokers = c.brokers.valueIterator();
         while (brokers.next()) |addr| {
-            return c.connectMetadata(t, addr.*) catch |err| {
+            return c.connectMetadata(req, addr.*) catch |err| {
                 if (err == error.WaitHookAborted) return err;
                 continue;
             };
         }
         for (c.cfg.bootstrap_servers) |server| {
             const addr = parseBootstrapServer(server) catch continue;
-            return c.connectMetadata(t, addr) catch |err| {
+            return c.connectMetadata(req, addr) catch |err| {
                 if (err == error.WaitHookAborted) return err;
                 continue;
             };
@@ -1695,7 +1689,7 @@ pub const Client = struct {
         return error.MetadataFailed;
     }
 
-    fn connectMetadata(c: *Client, t: ?[]const u8, addr: BrokerAddr) !Resp {
+    fn connectMetadata(c: *Client, req: MetadataReq, addr: BrokerAddr) !Resp {
         const conn = try c.connectOne(addr.host, addr.port, .control);
         errdefer {
             conn.close();
@@ -1704,7 +1698,7 @@ pub const Client = struct {
         const prev_control_busy = c.control_busy;
         c.control_busy = true;
         defer c.control_busy = prev_control_busy;
-        const resp = try c.sendRequest(conn, protocol.api_key.metadata, protocol.version.metadata, t, metadataBody);
+        const resp = try c.sendRequest(conn, protocol.api_key.metadata, protocol.version.metadata, req, metadataBody);
         c.dropControl();
         c.control = conn;
         c.vlog("control connected {s}:{d}", .{ addr.host, addr.port });
@@ -1716,7 +1710,7 @@ pub const Client = struct {
     /// map/controller id like refreshMetadata but leaves `partitions` alone.
     /// Names are duped into c.alloc — the response frame is freed.
     pub fn listTopics(c: *Client) ![]TopicInfo {
-        const resp = try c.metadataRequest(null);
+        const resp = try c.metadataRequest(.{ .topic = null });
         defer c.alloc.free(resp.frame);
 
         var d = Decoder.init(resp.body);
@@ -2345,18 +2339,18 @@ pub const Client = struct {
             };
             defer c.alloc.free(frame);
             conn.setReadDeadline(null);
-            if (!results.contains(o.pidx[0])) {
+            for (o.pidx[0..o.pending]) |pidx| {
+                if (results.contains(pidx)) continue;
                 unsettled = true;
                 c.dropConn(o.ckey);
-                continue;
+                break;
             }
             o.corr = -1;
         }
         return unsettled or c.txn_produce_unsettled_until != null;
     }
 
-    /// A ProduceRequest for exactly one partition. The encoder keeps the batch
-    /// alive so it can be resent.
+    /// A ProduceRequest. Encoders keep the batches alive for retries.
     const Outstanding = struct {
         ckey: u64,
         corr: i32, // <0 on a queued entry means the batch needs a retry
@@ -2364,41 +2358,60 @@ pub const Client = struct {
         batches: [][]const u8,
         /// Records not yet counted as acknowledged, per batch.
         counts: []u32,
+        pending: usize = 0,
         bytes: usize,
         /// When the batch was queued; delivery.timeout.ms counts from here.
         queued: ?std.Io.Timestamp = null,
         /// When the send completed; valid only when corr >= 0.
         sent: std.Io.Timestamp = undefined,
         encoders: std.ArrayListUnmanaged(Encoder) = .empty,
+
+        fn init(alloc: std.mem.Allocator, key: u64, n: usize) !Outstanding {
+            const pidx = try alloc.alloc(i32, n);
+            errdefer alloc.free(pidx);
+            const batches = try alloc.alloc([]const u8, n);
+            errdefer alloc.free(batches);
+            return .{
+                .ckey = key,
+                .corr = -1,
+                .pidx = pidx,
+                .batches = batches,
+                .counts = try alloc.alloc(u32, n),
+                .bytes = 0,
+            };
+        }
+
+        fn deinit(o: *Outstanding, alloc: std.mem.Allocator) void {
+            for (o.encoders.items) |*e| e.deinit();
+            o.encoders.deinit(alloc);
+            alloc.free(o.pidx);
+            alloc.free(o.batches);
+            alloc.free(o.counts);
+        }
     };
 
-    const Inflight = struct { node: i32, key: u64, n: usize };
-    const conns_per_partition = 2;
+    const Inflight = struct { node: i32, n: usize };
 
     pub fn connKey(node: i32, slot: u32) u64 {
         return (@as(u64, @as(u32, @bitCast(node))) << 32) | slot;
     }
 
-    /// Pick (and pin) the connection for partition `pidx`: if the partition
-    /// still has un-acked requests, reuse that conn; otherwise migrate it to
-    /// the next of its conns_per_partition slots.
+    fn produceLeader(c: *const Client, pidx: i32) ?i32 {
+        return if (c.inflight.get(pidx)) |inf| inf.node else c.partitionLeader(pidx);
+    }
+
+    /// Pin a partition to its current broker while it has un-acked batches.
     fn claimConn(c: *Client, pidx: i32) !struct { node: i32, key: u64 } {
         if (c.inflight.getPtr(pidx)) |inf| {
             inf.n += 1;
-            return .{ .node = inf.node, .key = inf.key };
+            return .{ .node = inf.node, .key = connKey(inf.node, 0) };
         }
         const node = c.partitionLeader(pidx) orelse {
             c.setErr("no leader for partition {d}", .{pidx});
             return error.MetadataFailed;
         };
-        // Without acks nothing drains a socket before the next batch, so a
-        // partition stays on one to keep its records ordered.
-        const a = if (c.cfg.acks == .none) 0 else c.alt.get(pidx) orelse 0;
-        try c.alt.put(c.alloc, pidx, a + 1);
-        const slot = @as(u32, @intCast(pidx)) * conns_per_partition + a % conns_per_partition;
-        const key = connKey(node, slot);
-        try c.inflight.put(c.alloc, pidx, .{ .node = node, .key = key, .n = 1 });
-        return .{ .node = node, .key = key };
+        try c.inflight.put(c.alloc, pidx, .{ .node = node, .n = 1 });
+        return .{ .node = node, .key = connKey(node, 0) };
     }
 
     /// One of the partition's outstanding requests resolved; when the count
@@ -2426,8 +2439,8 @@ pub const Client = struct {
         return if (seq.established) max_inflight else 1;
     }
 
-    /// Encode `sets` into record batches and send one ProduceRequest per
-    /// partition on that partition's own connection — all in flight at once.
+    /// Encode `sets` into record batches and group ready partitions on their
+    /// broker's Produce connection.
     /// Returns after the sends complete; call produceDrain() to collect
     /// responses (mandatory before exit, and whenever outstanding_bytes grows).
     pub fn produceEnqueue(
@@ -2436,6 +2449,8 @@ pub const Client = struct {
         parts: []const usize,
         sets: []const []const protocol.Record,
     ) !void {
+        std.debug.assert(parts.len == sets.len);
+        if (parts.len == 0) return;
         try c.ensureProducerId();
         if (c.txn_id != null and !c.txn_v2) {
             var new_parts: std.ArrayListUnmanaged(i32) = .empty;
@@ -2453,55 +2468,88 @@ pub const Client = struct {
             }
             if (new_parts.items.len > 0) try c.addPartitionsToTxn(topic, new_parts.items);
         }
-        var delayed: std.ArrayListUnmanaged(usize) = .empty;
-        defer delayed.deinit(c.alloc);
-        var next: usize = 0;
-        while (next < parts.len or delayed.items.len != 0) {
-            const fresh = next < parts.len;
-            const i = if (fresh) blk: {
-                next += 1;
-                break :blk next - 1;
-            } else blk: {
-                var best: usize = 0;
-                for (delayed.items, 0..) |idx, j| {
-                    if (c.throttleUntil(@intCast(parts[idx])) < c.throttleUntil(@intCast(parts[delayed.items[best]])))
-                        best = j;
-                }
-                break :blk delayed.orderedRemove(best);
-            };
-            const pidx: i32 = @intCast(parts[i]);
-            // The SASL exchange must not read outstanding Produce responses.
-            if (c.inflight.get(pidx)) |inf| {
-                if (c.conns.get(inf.key)) |conn| {
-                    if (c.saslRenewalDue(conn))
-                        try c.produceDrainStop(topic, .{ .partition_inflight = .{ .pidx = pidx, .max = 0 } });
-                }
-            }
-            // Drain before allocating a sequence and queuing another batch.
-            if (c.producer_inited) {
-                const limit = c.produceInflightLimit(pidx);
-                if (c.inflight.get(pidx)) |inf| {
-                    if (inf.n >= limit)
-                        c.vlog("partition {d}: {d} in flight — draining for a slot", .{ pidx, inf.n });
-                }
-                try c.produceDrainStop(topic, .{ .partition_inflight = .{ .pidx = pidx, .max = limit - 1 } });
-            }
+        const remaining = try c.alloc.alloc(usize, parts.len);
+        defer c.alloc.free(remaining);
+        for (remaining, 0..) |*index, i| index.* = i;
+        var pending = remaining;
+        var group: std.ArrayListUnmanaged(usize) = .empty;
+        defer group.deinit(c.alloc);
+        var grouped: std.AutoHashMapUnmanaged(i32, void) = .empty;
+        defer grouped.deinit(c.alloc);
+
+        while (pending.len != 0) {
             try c.produceDrainStop(topic, .ready);
-            if (fresh and c.produce_throttles.count() > 0 and c.throttleUntil(pidx) > std.Io.Timestamp.now(c.io, .awake).nanoseconds) {
-                try delayed.append(c.alloc, i);
+            const now = std.Io.Timestamp.now(c.io, .awake).nanoseconds;
+            var earliest = pending[0];
+            const ready = for (pending) |i| {
+                const pidx: i32 = @intCast(parts[i]);
+                if (c.throttleUntil(pidx) < c.throttleUntil(@intCast(parts[earliest]))) earliest = i;
+                if (c.throttleUntil(pidx) <= now and c.produceBlock(pidx) == null) break i;
+            } else {
+                const pidx: i32 = @intCast(parts[earliest]);
+                if (c.throttleUntil(pidx) > now) {
+                    try c.waitForProduce(c.produceLeader(pidx).?, null);
+                } else {
+                    try c.produceDrainStop(topic, c.produceBlock(pidx).?);
+                }
                 continue;
-            }
-            const leader = if (c.inflight.get(pidx)) |inf| inf.node else c.partitionLeader(pidx);
-            if (leader) |node| try c.waitForProduce(node, null);
-            var o: Outstanding = .{
-                .ckey = 0,
-                .corr = -1,
-                .pidx = try c.alloc.alloc(i32, 1),
-                .batches = try c.alloc.alloc([]const u8, 1),
-                .counts = try c.alloc.alloc(u32, 1),
-                .bytes = 0,
-                .queued = std.Io.Timestamp.now(c.io, .awake),
             };
+            const leader = c.produceLeader(@intCast(parts[ready]));
+            group.clearRetainingCapacity();
+            grouped.clearRetainingCapacity();
+            var kept: usize = 0;
+            for (pending) |i| {
+                const pidx: i32 = @intCast(parts[i]);
+                if ((i == ready or (leader != null and c.produceLeader(pidx) == leader)) and
+                    c.produceBlock(pidx) == null and !(try grouped.getOrPut(c.alloc, pidx)).found_existing)
+                {
+                    try group.append(c.alloc, i);
+                } else {
+                    pending[kept] = i;
+                    kept += 1;
+                }
+            }
+            pending = pending[0..kept];
+            try c.enqueueProduceGroup(topic, parts, sets, group.items, leader);
+        }
+    }
+
+    fn produceBlock(c: *Client, pidx: i32) ?DrainStop {
+        if (c.producer_inited) {
+            const limit = c.produceInflightLimit(pidx);
+            if (c.inflight.get(pidx)) |inf| {
+                if (inf.n >= limit) return .{ .partition_inflight = .{ .pidx = pidx, .max = limit - 1 } };
+            }
+        }
+        if (c.produceLeader(pidx)) |node| {
+            const key = connKey(node, 0);
+            if (c.conns.get(key)) |conn| {
+                if (c.saslRenewalDue(conn) and c.hasProduceResponses(key)) return .{ .broker_inflight = key };
+            }
+        }
+        return null;
+    }
+
+    fn hasProduceResponses(c: *const Client, key: u64) bool {
+        for (c.outstanding.items) |o| {
+            if (o.ckey == key and o.corr >= 0) return true;
+        }
+        return false;
+    }
+
+    fn enqueueProduceGroup(c: *Client, topic: []const u8, parts: []const usize, sets: []const []const protocol.Record, group: []const usize, leader: ?i32) !void {
+        const key = if (leader) |node| connKey(node, 0) else 0;
+        try c.outstanding.ensureUnusedCapacity(c.alloc, 1);
+        var o = try Outstanding.init(c.alloc, key, group.len);
+        var owned = true;
+        defer if (owned) o.deinit(c.alloc);
+        o.queued = std.Io.Timestamp.now(c.io, .awake);
+        try o.encoders.ensureTotalCapacity(c.alloc, group.len);
+        if (leader != null) try c.inflight.ensureUnusedCapacity(c.alloc, @intCast(group.len));
+        const page_size = std.heap.pageSize();
+        o.bytes = 4 * page_size;
+        for (group, 0..) |i, j| {
+            const pidx: i32 = @intCast(parts[i]);
             // Assign the batch's base sequence up front; the counter advances
             // at encode time so retries under the same ID keep their sequence.
             const sequence = if (c.producer_inited) blk: {
@@ -2524,34 +2572,29 @@ pub const Client = struct {
                 return error.OutOfMemory;
             };
             if (sequence) |seq| seq.next = advanceSequence(base_seq, sets[i].len);
-            try o.encoders.append(c.alloc, be);
-            o.pidx[0] = pidx;
-            o.batches[0] = be.written();
-            o.counts[0] = @intCast(sets[i].len);
-            const page_size = std.heap.pageSize();
-            o.bytes = std.mem.alignForward(usize, be.aw.writer.buffer.len, page_size) + 4 * page_size;
-            try c.outstanding.ensureUnusedCapacity(c.alloc, 1);
-            c.outstanding_bytes += o.bytes;
-            if (c.claimConn(pidx)) |claim| {
-                o.ckey = claim.key;
-                if (c.connFor(claim.node, claim.key)) |conn| {
-                    o.corr = c.produceSend(conn, topic, o.pidx, o.batches) catch blk: {
-                        c.markProduceUnsettled();
-                        break :blk -1;
-                    };
-                    if (o.corr < 0)
-                        c.dropConn(claim.key)
-                    else
-                        o.sent = std.Io.Timestamp.now(c.io, .awake);
-                } else |_| {}
-            } else |_| {}
-            c.outstanding.appendAssumeCapacity(o);
-            // Do not send a higher sequence on a new socket before retrying
-            // requests lost with the old socket (or a batch with no leader).
-            if (o.corr < 0 or c.cfg.acks == .none) {
-                try c.produceDrain(topic);
-            }
+            o.encoders.appendAssumeCapacity(be);
+            o.pidx[j] = pidx;
+            o.batches[j] = be.written();
+            o.counts[j] = @intCast(sets[i].len);
+            o.bytes += std.mem.alignForward(usize, be.aw.writer.buffer.len, page_size);
         }
+        o.pending = group.len;
+        if (leader) |node| {
+            for (o.pidx) |pidx| _ = c.claimConn(pidx) catch unreachable;
+            if (c.connFor(node, key)) |conn| {
+                o.corr = c.sendProduceBatches(conn, key, topic, o.pidx, o.batches) catch blk: {
+                    c.markProduceUnsettled();
+                    c.dropConn(key);
+                    break :blk -1;
+                };
+                if (o.corr >= 0) o.sent = std.Io.Timestamp.now(c.io, .awake);
+            } else |_| {}
+        }
+        c.outstanding_bytes += o.bytes;
+        c.outstanding.appendAssumeCapacity(o);
+        owned = false;
+        // Settle failures before sending later sequences on a new socket.
+        if (o.corr < 0 or c.cfg.acks == .none) try c.produceDrain(topic);
     }
 
     /// Drain every outstanding ProduceResponse in send order, then retry
@@ -2608,6 +2651,7 @@ pub const Client = struct {
         bytes_floor: usize,
         /// Drain while partition pidx has more than `max` un-acked requests.
         partition_inflight: struct { pidx: i32, max: usize },
+        broker_inflight: u64,
     };
 
     fn drainStopActive(c: *Client, stop: DrainStop, done: usize) bool {
@@ -2616,6 +2660,7 @@ pub const Client = struct {
             .complete_response => |waiting| c.selectReadyResponse(c.outstanding.items[done..], waiting),
             .bytes_floor => |f| c.outstanding_bytes > f,
             .partition_inflight => |s| if (c.inflight.get(s.pidx)) |inf| inf.n > s.max else false,
+            .broker_inflight => |key| c.hasProduceResponses(key),
         };
     }
 
@@ -2639,7 +2684,7 @@ pub const Client = struct {
                 }
             }
             const first = for (queue[0..i], 0..) |prev, j| {
-                if (prev.ckey == o.ckey) break j;
+                if (prev.ckey == o.ckey and (waiting == null or prev.corr >= 0)) break j;
             } else i;
             std.mem.rotate(Outstanding, queue[0 .. first + 1], first);
             return true;
@@ -2663,13 +2708,7 @@ pub const Client = struct {
 
         var done: usize = 0;
         defer {
-            for (c.outstanding.items[0..done]) |*o| {
-                for (o.encoders.items) |*e| e.deinit();
-                o.encoders.deinit(c.alloc);
-                c.alloc.free(o.pidx);
-                c.alloc.free(o.batches);
-                c.alloc.free(o.counts);
-            }
+            for (c.outstanding.items[0..done]) |*o| o.deinit(c.alloc);
             const rest = c.outstanding.items.len - done;
             std.mem.copyForwards(Outstanding, c.outstanding.items[0..rest], c.outstanding.items[done..]);
             c.outstanding.items.len = rest;
@@ -2682,68 +2721,67 @@ pub const Client = struct {
             (c.producer_reset_pending or retry.items.len > 0 or c.drainStopActive(stop, done)))
         {
             const o = &c.outstanding.items[done];
-            std.debug.assert(o.pidx.len == 1 and o.batches.len == 1 and o.counts.len == 1);
-            var defer_retry = false;
-            defer if (!defer_retry) {
-                done += 1;
-                c.outstanding_bytes -= o.bytes;
-                c.releaseConn(o.pidx[0]);
-            };
             const queued = o.queued orelse std.Io.Timestamp.now(c.io, .awake);
             if (o.corr >= 0 and c.cfg.acks == .none) {
                 // The broker sends no response: a completed send is all there is.
-                try c.noteUnacked(o.pidx[0], &o.counts[0]);
+                for (o.pidx[0..o.pending], o.counts[0..o.pending]) |pi, *count| {
+                    try c.noteUnacked(pi, count);
+                    c.releaseConn(pi);
+                }
+                o.pending = 0;
             } else if (o.corr >= 0 and c.conns.contains(o.ckey)) {
                 var results: std.AutoHashMapUnmanaged(i32, ProduceResult) = .empty;
                 defer results.deinit(c.alloc);
                 if (c.produceRecv(c.conns.get(o.ckey).?, o.corr, &results, .{
                     .node = @intCast(o.ckey >> 32),
-                    .pidx = o.pidx[0],
-                    .count = &o.counts[0],
+                    .pidx = o.pidx[0..o.pending],
+                    .counts = o.counts[0..o.pending],
                 })) |frame| {
                     defer c.alloc.free(frame);
                     o.corr = -1;
                     c.recordAck(o.sent);
-                    for (o.pidx, o.encoders.items, o.counts) |pi, *e, count| {
-                        const b = e.written();
-                        const result = results.get(pi) orelse ProduceResult{};
-                        const code = result.code;
-                        switch (code) {
-                            // duplicate_sequence_number: broker already
-                            // appended this batch — dedup success.
-                            .none, .duplicate_sequence_number => {},
-                            else => if (c.needsProducerReset(code)) {
-                                c.producer_reset_pending = true;
-                                if (idle) {
-                                    defer_retry = true;
-                                    return;
-                                }
-                                try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count, .queued = queued });
-                            } else if (code.retriable()) {
-                                c.dropConn(o.ckey);
-                                if (idle)
-                                    defer_retry = true
-                                else
-                                    try retry.append(c.alloc, .{ .pidx = pi, .batch = b, .count = count, .queued = queued });
+                    for (o.pidx[0..o.pending]) |pi| {
+                        if (c.needsProducerReset(results.get(pi).?.code)) c.producer_reset_pending = true;
+                    }
+                    var failed: ?struct { pidx: i32, batch_len: usize, result: ProduceResult } = null;
+                    var left: usize = 0;
+                    for (o.pidx[0..o.pending], o.batches[0..o.pending], o.counts[0..o.pending]) |pi, b, count| {
+                        const result = results.get(pi).?;
+                        const reset = c.needsProducerReset(result.code);
+                        switch (result.code) {
+                            .none, .duplicate_sequence_number => c.releaseConn(pi),
+                            else => if (reset or result.code.retriable()) {
+                                o.pidx[left] = pi;
+                                o.batches[left] = b;
+                                o.counts[left] = count;
+                                left += 1;
+                                // Replay later sequences behind the failed batch.
+                                if (c.producer_inited and !c.producer_reset_pending and c.inflight.get(pi).?.n > 1) c.dropConn(o.ckey);
                             } else {
-                                c.produceErr(topic, pi, result, b.len);
-                                return error.ProduceFailed;
+                                c.releaseConn(pi);
+                                if (failed == null) failed = .{ .pidx = pi, .batch_len = b.len, .result = result };
                             },
                         }
                     }
+                    o.pending = left;
+                    if (failed) |f| {
+                        c.produceErr(topic, f.pidx, f.result, f.batch_len);
+                        return error.ProduceFailed;
+                    }
                 } else |_| {
                     c.dropConn(o.ckey);
-                    if (idle) {
-                        defer_retry = true;
-                    } else {
-                        for (o.pidx, o.encoders.items, o.counts) |pi, *e, count|
-                            try retry.append(c.alloc, .{ .pidx = pi, .batch = e.written(), .count = count, .queued = queued });
-                    }
                 }
-            } else {
-                for (o.pidx, o.encoders.items, o.counts) |pi, *e, count|
-                    try retry.append(c.alloc, .{ .pidx = pi, .batch = e.written(), .count = count, .queued = queued });
             }
+            if (idle and c.producer_reset_pending) return;
+            if (idle and o.pending != 0) continue;
+            try retry.ensureUnusedCapacity(c.alloc, o.pending);
+            for (o.pidx[0..o.pending], o.batches[0..o.pending], o.counts[0..o.pending]) |pi, b, count| {
+                // The batch slice refers to the encoder's owned, mutable bytes.
+                retry.appendAssumeCapacity(.{ .pidx = pi, .batch = @constCast(b), .count = count, .queued = queued });
+                c.releaseConn(pi);
+            }
+            c.outstanding_bytes -= o.bytes;
+            done += 1;
         }
 
         if (retry.items.len == 0) return;
@@ -2816,30 +2854,27 @@ pub const Client = struct {
                     try retry.append(c.alloc, pp.*);
                     continue;
                 };
+                defer c.releaseConn(pp.pidx);
                 const conn = blk: {
                     const previous = c.boundBy(deadline);
                     defer c.group_deadline = previous;
                     break :blk c.connFor(claim.node, claim.key);
                 } catch {
-                    c.releaseConn(pp.pidx);
                     try retry.append(c.alloc, pp.*);
                     continue;
                 };
                 if (std.Io.Timestamp.now(c.io, .awake).nanoseconds >= deadline.nanoseconds) {
-                    c.releaseConn(pp.pidx);
                     try retry.append(c.alloc, pp.*);
                     continue;
                 }
-                const corr = c.produceSend(conn, topic, &.{pp.pidx}, &.{pp.batch}) catch {
+                const corr = c.sendProduceBatches(conn, claim.key, topic, &.{pp.pidx}, &.{pp.batch}) catch {
                     c.markProduceUnsettled();
                     c.dropConn(claim.key);
-                    c.releaseConn(pp.pidx);
                     try retry.append(c.alloc, pp.*);
                     continue;
                 };
                 if (c.cfg.acks == .none) {
                     try c.noteUnacked(pp.pidx, &pp.count);
-                    c.releaseConn(pp.pidx);
                     continue;
                 }
                 const sent = std.Io.Timestamp.now(c.io, .awake);
@@ -2847,29 +2882,25 @@ pub const Client = struct {
                 defer results.deinit(c.alloc);
                 const frame = c.produceRecv(conn, corr, &results, .{
                     .node = claim.node,
-                    .pidx = pp.pidx,
-                    .count = &pp.count,
+                    .pidx = &.{pp.pidx},
+                    .counts = (&pp.count)[0..1],
                 }) catch {
                     c.markProduceUnsettled();
                     c.dropConn(claim.key);
-                    c.releaseConn(pp.pidx);
                     try retry.append(c.alloc, pp.*);
                     continue;
                 };
                 defer c.alloc.free(frame);
                 c.recordAck(sent);
-                const result = results.get(pp.pidx) orelse ProduceResult{};
+                const result = results.get(pp.pidx).?;
                 const code = result.code;
                 switch (code) {
-                    .none, .duplicate_sequence_number => c.releaseConn(pp.pidx),
+                    .none, .duplicate_sequence_number => {},
                     else => if (c.needsProducerReset(code)) {
                         c.producer_reset_pending = true;
-                        c.releaseConn(pp.pidx);
                         try retry.appendSlice(c.alloc, items[i..]);
                         break;
                     } else if (code.retriable()) {
-                        c.dropConn(claim.key);
-                        c.releaseConn(pp.pidx);
                         try retry.append(c.alloc, pp.*);
                     } else {
                         c.produceErr(topic, pp.pidx, result, pp.batch.len);
@@ -2914,13 +2945,13 @@ pub const Client = struct {
         c.produce_acked += 1;
     }
 
-    pub fn partitionInfo(c: *Client, pidx: i32) ?Partition {
+    pub fn partitionInfo(c: *const Client, pidx: i32) ?Partition {
         for (c.partitions.items) |p|
             if (p.index == pidx) return p;
         return null;
     }
 
-    pub fn partitionLeader(c: *Client, pidx: i32) ?i32 {
+    pub fn partitionLeader(c: *const Client, pidx: i32) ?i32 {
         const p = c.partitionInfo(pidx) orelse return null;
         return if (p.leader >= 0) p.leader else null;
     }
@@ -3071,14 +3102,15 @@ pub const Client = struct {
     /// partition) on `conn` without waiting for the response; returns the
     /// correlation id. Batch bytes are spliced into the frame verbatim —
     /// never copied into a contiguous request buffer.
-    fn produceSend(
+    fn sendProduceBatches(
         c: *Client,
         conn: *Conn,
+        key: u64,
         topic: []const u8,
         pidx: []const i32,
         batches: []const []const u8,
     ) !i32 {
-        if (c.inflight.get(pidx[0]).?.n == 1) try c.renewSasl(conn);
+        if (c.saslRenewalDue(conn) and !c.hasProduceResponses(key)) try c.renewSasl(conn);
         transport.setTimeout(conn, c.cfg.request_timeout_ms + 1000);
         c.produce_requests += 1;
         var parts: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -3110,10 +3142,10 @@ pub const Client = struct {
             try keep.append(c.alloc, ph);
             try parts.append(c.alloc, keep.items[keep.items.len - 1].written());
             try parts.append(c.alloc, b);
+            try parts.append(c.alloc, &.{0}); // partition tags
         }
 
         var tail = Encoder.init(c.alloc);
-        try tail.tagBuffer(); // partition tags
         try tail.tagBuffer(); // topic tags
         try tail.tagBuffer(); // request tags
         try keep.append(c.alloc, tail);
@@ -3126,7 +3158,7 @@ pub const Client = struct {
 
     fn throttleUntil(c: *Client, pidx: i32) i96 {
         if (c.produce_throttles.count() == 0) return 0;
-        const node = if (c.inflight.get(pidx)) |inf| inf.node else c.partitionLeader(pidx) orelse return 0;
+        const node = c.produceLeader(pidx) orelse return 0;
         return if (c.produce_throttles.get(node)) |until| until.nanoseconds else 0;
     }
 
@@ -3149,7 +3181,7 @@ pub const Client = struct {
         _ = c.produce_throttles.remove(node);
     }
 
-    const ProduceAck = struct { node: i32 = 0, pidx: i32, count: *u32 };
+    const ProduceAck = struct { node: i32 = 0, pidx: []const i32, counts: []u32 };
 
     /// Read the ProduceResponse for correlation id `corr`. The caller owns
     /// the returned frame, which holds the per-partition result messages.
@@ -3203,6 +3235,11 @@ pub const Client = struct {
         }
         const throttle = try d.i32v();
         try d.tagBuffer();
+        if (ack) |batch| {
+            for (batch.pidx) |pidx| {
+                if (!results.contains(pidx)) return error.MalformedResponse;
+            }
+        }
         if (throttle > 0) {
             if (ack) |batch| {
                 const until = std.Io.Timestamp.now(c.io, .awake).addDuration(.fromMilliseconds(throttle));
@@ -3216,24 +3253,25 @@ pub const Client = struct {
                 std.debug.print("kite: broker throttled produce {d}ms\n", .{throttle});
         }
         if (ack) |batch| {
-            const result = results.get(batch.pidx) orelse return;
-            const count = batch.count.*;
-            if (count == 0) return;
-            switch (result.code) {
-                .none, .duplicate_sequence_number => {
-                    const last: ?i64 = if (result.base_offset >= 0)
-                        std.math.add(i64, result.base_offset, @as(i64, count) - 1) catch null
-                    else
-                        null;
-                    try c.notePartitionAck(batch.pidx, last);
-                    if (c.seqs.getPtr(batch.pidx)) |seq| seq.established = true;
-                    if (last) |offset| {
-                        if (c.last_offset == null or offset > c.last_offset.?) c.last_offset = offset;
-                    }
-                    c.acked_records += count;
-                    batch.count.* = 0;
-                },
-                else => {},
+            for (batch.pidx, batch.counts) |pidx, *count| {
+                if (count.* == 0) continue;
+                const result = results.get(pidx).?;
+                switch (result.code) {
+                    .none, .duplicate_sequence_number => {
+                        const last: ?i64 = if (result.base_offset >= 0)
+                            std.math.add(i64, result.base_offset, @as(i64, count.*) - 1) catch null
+                        else
+                            null;
+                        try c.notePartitionAck(pidx, last);
+                        if (c.seqs.getPtr(pidx)) |seq| seq.established = true;
+                        if (last) |offset| {
+                            if (c.last_offset == null or offset > c.last_offset.?) c.last_offset = offset;
+                        }
+                        c.acked_records += count.*;
+                        count.* = 0;
+                    },
+                    else => {},
+                }
             }
         }
     }
@@ -3243,6 +3281,13 @@ fn encodeProduceResponse(e: *Encoder, pidx: i32, code: protocol.ErrorCode, base_
     try e.compactArrayLen(1);
     try e.compactString("topic");
     try e.compactArrayLen(1);
+    try encodeProducePartitionResponse(e, pidx, code, base_offset);
+    try e.tagBuffer(); // topic tags
+    try e.i32v(0); // throttle_time_ms
+    try e.tagBuffer(); // response tags
+}
+
+fn encodeProducePartitionResponse(e: *Encoder, pidx: i32, code: protocol.ErrorCode, base_offset: i64) !void {
     try e.i32v(pidx);
     try e.i16v(@backingInt(code));
     try e.i64v(base_offset);
@@ -3251,9 +3296,168 @@ fn encodeProduceResponse(e: *Encoder, pidx: i32, code: protocol.ErrorCode, base_
     try e.compactArrayLen(0); // record_errors
     try e.compactString(null);
     try e.tagBuffer(); // partition tags
-    try e.tagBuffer(); // topic tags
-    try e.i32v(0); // throttle_time_ms
-    try e.tagBuffer(); // response tags
+}
+
+test "produce batches partitions on one broker socket and retries only the failed partition" {
+    const check = struct {
+        fn write(w: *std.Io.Writer, e: *Encoder) !void {
+            var len: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len, @intCast(e.written().len), .big);
+            try w.writeAll(&len);
+            try w.writeAll(e.written());
+            try w.flush();
+        }
+
+        fn request(r: *std.Io.Reader, corr: i32, partitions: []const i32) !void {
+            const len = std.mem.readInt(u32, try r.takeArray(4), .big);
+            var buf: [1024]u8 = undefined;
+            try std.testing.expect(len <= buf.len);
+            try r.readSliceAll(buf[0..len]);
+            var d = Decoder.init(buf[0..len]);
+            try std.testing.expectEqual(protocol.api_key.produce, try d.i16v());
+            try std.testing.expectEqual(protocol.version.produce, try d.i16v());
+            try std.testing.expectEqual(corr, try d.i32v());
+            try d.skip(@intCast(try d.i16v())); // client id
+            try d.tagBuffer();
+            try std.testing.expectEqual(null, try d.compactString()); // transactional id
+            try std.testing.expectEqual(-1, try d.i16v()); // acks
+            try d.skip(4); // timeout
+            try std.testing.expectEqual(1, try d.compactArrayLen());
+            try std.testing.expectEqualStrings("topic", (try d.compactString()).?);
+            try std.testing.expectEqual(@as(i64, @intCast(partitions.len)), try d.compactArrayLen());
+            for (partitions) |pidx| {
+                try std.testing.expectEqual(pidx, try d.i32v());
+                try std.testing.expect((try d.compactBytes()).?.len > 0);
+                try d.tagBuffer();
+            }
+            try d.tagBuffer();
+            try d.tagBuffer();
+            try std.testing.expectEqual(len, d.pos);
+        }
+    };
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+    var c = Client.init(alloc, io, &env, &cfg);
+    defer c.deinit();
+    try c.produceEnqueue("topic", &.{}, &.{});
+    try std.testing.expectEqual(0, c.produce_requests);
+
+    c.producer_inited = true;
+    c.producer_id = 1;
+    c.producer_epoch = 0;
+    for (0..2) |i| try c.partitions.append(alloc, .{ .index = @intCast(i), .leader = 1 });
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    const conn = try transport.connect(io, alloc, &env, "127.0.0.1", port, null, null);
+    try c.conns.put(alloc, Client.connKey(1, 0), conn);
+    const peer = try server.accept(io);
+    defer peer.close(io);
+    c.control = try transport.connect(io, alloc, &env, "127.0.0.1", port, null, null);
+    const control_peer = try server.accept(io);
+    defer control_peer.close(io);
+
+    const records: []const protocol.Record = &.{.{ .value = "value" }};
+    try c.produceEnqueue("topic", &.{ 0, 1 }, &.{ records, records });
+    try std.testing.expectEqual(1, c.produce_requests);
+    try std.testing.expectEqual(1, c.conns.count());
+    const corr = c.outstanding.items[0].corr;
+    var rbuf: [1024]u8 = undefined;
+    var reader = peer.reader(io, &rbuf);
+    try check.request(&reader.interface, corr, &.{ 0, 1 });
+
+    var body = Encoder.init(alloc);
+    defer body.deinit();
+    try body.i32v(corr);
+    try body.tagBuffer();
+    try body.compactArrayLen(1);
+    try body.compactString("topic");
+    try body.compactArrayLen(2);
+    try encodeProducePartitionResponse(&body, 1, .not_leader_or_follower, -1);
+    try encodeProducePartitionResponse(&body, 0, .none, 10);
+    try body.tagBuffer();
+    try body.i32v(0);
+    try body.tagBuffer();
+    var wbuf: [256]u8 = undefined;
+    var writer = peer.writer(io, &wbuf);
+    try check.write(&writer.interface, &body);
+    try std.testing.expect(!try c.produceDrainReady("topic"));
+    try std.testing.expectEqual(1, c.acked_records);
+    try std.testing.expectEqual(1, c.outstanding.items[0].pending);
+    try std.testing.expect(!c.inflight.contains(0));
+    try std.testing.expect(c.seqs.get(0).?.established);
+    try std.testing.expect(!c.seqs.get(1).?.established);
+
+    // The retry refreshes metadata, then uses the same socket for partition 1.
+    body.reset();
+    try body.i32v(corr + 1);
+    try body.tagBuffer();
+    try body.i32v(0); // throttle
+    try body.compactArrayLen(1);
+    try body.i32v(1);
+    try body.compactString("127.0.0.1");
+    try body.i32v(port);
+    try body.compactString(null); // rack
+    try body.tagBuffer();
+    try body.compactString(null); // cluster id
+    try body.i32v(1); // controller
+    try body.compactArrayLen(1);
+    try body.i16v(0); // topic error
+    try body.compactString("topic");
+    try body.raw(&@as([16]u8, @splat(0)));
+    try body.boolean(false);
+    try body.compactArrayLen(2);
+    for (0..2) |i| {
+        try body.i16v(0);
+        try body.i32v(@intCast(i));
+        try body.i32v(1);
+        try body.i32v(0);
+        for (0..3) |_| try body.compactArrayLen(0);
+        try body.tagBuffer();
+    }
+    try body.i32v(0);
+    try body.tagBuffer();
+    try body.tagBuffer();
+    var cwbuf: [256]u8 = undefined;
+    var control_writer = control_peer.writer(io, &cwbuf);
+    try check.write(&control_writer.interface, &body);
+    body.reset();
+    try body.i32v(corr + 2);
+    try body.tagBuffer();
+    try encodeProduceResponse(&body, 1, .none, 20);
+    try check.write(&writer.interface, &body);
+    try c.produceDrain("topic");
+    try check.request(&reader.interface, corr + 2, &.{1});
+    try std.testing.expectEqual(2, c.produce_requests);
+    try std.testing.expectEqual(1, c.produce_retries);
+    try std.testing.expectEqual(2, c.acked_records);
+    try std.testing.expectEqual(0, c.inflight.count());
+    try std.testing.expectEqual(0, c.outstanding_bytes);
+    try std.testing.expectEqualSlices(Client.PartOffset, &.{
+        .{ .pidx = 0, .offset = 10 },
+        .{ .pidx = 1, .offset = 20 },
+    }, c.last_offsets.items);
+
+    try c.produceEnqueue("topic", &.{ 0, 1 }, &.{ records, records });
+    body.reset();
+    try body.i32v(c.outstanding.items[0].corr);
+    try body.tagBuffer();
+    try body.compactArrayLen(1);
+    try body.compactString("topic");
+    try body.compactArrayLen(2);
+    try encodeProducePartitionResponse(&body, 0, .message_too_large, -1);
+    try encodeProducePartitionResponse(&body, 1, .none, 21);
+    try body.tagBuffer();
+    try body.i32v(0);
+    try body.tagBuffer();
+    try check.write(&writer.interface, &body);
+    try std.testing.expectError(error.ProduceFailed, c.produceDrain("topic"));
+    try std.testing.expectEqual(3, c.acked_records);
+    try std.testing.expectEqual(0, c.inflight.count());
 }
 
 test "idempotent produce replaces rejected identity and resequences only unacknowledged batches" {
@@ -3276,9 +3480,20 @@ test "idempotent produce replaces rejected identity and resequences only unackno
             try e.tagBuffer();
         }
 
-        fn produce(peer: std.Io.net.Stream, e: *Encoder, corr: i32, pidx: i32, code: protocol.ErrorCode) !void {
+        fn produce(peer: std.Io.net.Stream, e: *Encoder, corr: i32, pidx: i32, code: protocol.ErrorCode, mixed: bool) !void {
             try header(e, corr);
-            try encodeProduceResponse(e, pidx, code, if (code == .none) 10 else -1);
+            if (mixed) {
+                try e.compactArrayLen(1);
+                try e.compactString("topic");
+                try e.compactArrayLen(2);
+                try encodeProducePartitionResponse(e, pidx, code, -1);
+                try encodeProducePartitionResponse(e, 1, .none, 10);
+                try e.tagBuffer();
+                try e.i32v(0);
+                try e.tagBuffer();
+            } else {
+                try encodeProduceResponse(e, pidx, code, if (code == .none) 10 else -1);
+            }
             try write(peer, e);
         }
 
@@ -3323,7 +3538,7 @@ test "idempotent produce replaces rejected identity and resequences only unackno
             try write(peer, e);
         }
 
-        fn checkRequest(reader: *std.Io.Reader, count: i32, sequence: i32, pid: i64, epoch: i16) !void {
+        fn checkRequest(reader: *std.Io.Reader, count: i32, sequence: i32, pid: i64, epoch: i16, mixed: bool) !void {
             const len = std.mem.readInt(u32, try reader.takeArray(4), .big);
             var data: [256]u8 = undefined;
             try std.testing.expect(len <= data.len);
@@ -3337,7 +3552,7 @@ test "idempotent produce replaces rejected identity and resequences only unackno
             try d.skip(6); // acks, timeout
             try std.testing.expectEqual(1, try d.compactArrayLen());
             try std.testing.expectEqualStrings("topic", (try d.compactString()).?);
-            try std.testing.expectEqual(1, try d.compactArrayLen());
+            try std.testing.expectEqual(@as(i64, if (mixed) 2 else 1), try d.compactArrayLen());
             try std.testing.expectEqual(0, try d.i32v());
             const batch = (try d.compactBytes()).?;
             try std.testing.expectEqual(pid, std.mem.readInt(i64, batch[43..51], .big));
@@ -3369,12 +3584,12 @@ test "idempotent produce replaces rejected identity and resequences only unackno
             var server = try addr.listen(io, .{});
             defer server.deinit(io);
             const port = server.socket.address.getPort();
-            var peers: [4]std.Io.net.Stream = undefined;
+            var peers: [2]std.Io.net.Stream = undefined;
             var n_peers: usize = 0;
             defer for (peers[0..n_peers]) |peer| peer.close(io);
             for (0..if (transactional) @as(usize, 1) else peers.len) |slot| {
                 const conn = try transport.connect(io, alloc, &env, "127.0.0.1", port, null, null);
-                if (slot == 3)
+                if (slot == 1)
                     c.control = conn
                 else
                     try c.conns.put(alloc, Client.connKey(1, @intCast(slot)), conn);
@@ -3387,11 +3602,11 @@ test "idempotent produce replaces rejected identity and resequences only unackno
                 try c.produceEnqueue("topic", &.{0}, &.{records})
             else {
                 try c.produceDrain("topic");
-                try c.produceEnqueue("topic", &.{ 0, 0, 1 }, &.{ records, records[0..1], records[0..1] });
+                try c.produceEnqueue("topic", &.{ 0, 1, 0 }, &.{ records, records[0..1], records[0..1] });
             }
             var e = Encoder.init(alloc);
             defer e.deinit();
-            try Broker.produce(peers[0], &e, c.outstanding.items[0].corr, 0, code);
+            try Broker.produce(peers[0], &e, c.outstanding.items[0].corr, 0, code, !transactional);
             if (transactional) {
                 try std.testing.expectError(error.ProduceFailed, c.produceDrain("topic"));
                 try std.testing.expect(std.mem.endsWith(u8, c.errDetail(), code.name()));
@@ -3405,22 +3620,21 @@ test "idempotent produce replaces rejected identity and resequences only unackno
                 try std.testing.expect(c.producer_reset_pending);
                 try std.testing.expectEqual(0, c.produce_retries);
             }
-            try Broker.produce(peers[0], &e, c.outstanding.items[1].corr, 0, .out_of_order_sequence_number);
-            try Broker.produce(peers[2], &e, c.outstanding.items[2].corr, 1, .none);
+            try Broker.produce(peers[0], &e, c.outstanding.items[1].corr, 0, .out_of_order_sequence_number, false);
             try c.api_ranges.put(alloc, protocol.api_key.init_producer_id, .{ .min = 0, .max = protocol.version.init_producer_id });
             const corr = protocol.lastCorrelationId();
-            try Broker.metadata(peers[3], &e, corr + 1, port);
-            try Broker.initId(peers[3], &e, corr + 2, 25);
+            try Broker.metadata(peers[1], &e, corr + 1, port);
+            try Broker.initId(peers[1], &e, corr + 2, 25);
             const reset_again = code == .invalid_producer_epoch;
             if (reset_again) {
-                try Broker.produce(peers[1], &e, corr + 3, 0, .unknown_producer_id);
-                try Broker.metadata(peers[3], &e, corr + 4, port);
-                try Broker.initId(peers[3], &e, corr + 5, 26);
-                try Broker.produce(peers[0], &e, corr + 6, 0, .none);
-                try Broker.produce(peers[1], &e, corr + 7, 0, .none);
+                try Broker.produce(peers[0], &e, corr + 3, 0, .unknown_producer_id, false);
+                try Broker.metadata(peers[1], &e, corr + 4, port);
+                try Broker.initId(peers[1], &e, corr + 5, 26);
+                try Broker.produce(peers[0], &e, corr + 6, 0, .none, false);
+                try Broker.produce(peers[0], &e, corr + 7, 0, .none, false);
             } else {
-                try Broker.produce(peers[1], &e, corr + 3, 0, .none);
-                try Broker.produce(peers[0], &e, corr + 4, 0, .none);
+                try Broker.produce(peers[0], &e, corr + 3, 0, .none, false);
+                try Broker.produce(peers[0], &e, corr + 4, 0, .none, false);
             }
             try c.produceDrain("topic");
 
@@ -3435,15 +3649,11 @@ test "idempotent produce replaces rejected identity and resequences only unackno
 
             var buf: [256]u8 = undefined;
             var reader = peers[0].reader(io, &buf);
-            try Broker.checkRequest(&reader.interface, 2, 5, 1, 2);
-            try Broker.checkRequest(&reader.interface, 1, 7, 1, 2);
-            if (reset_again)
-                try Broker.checkRequest(&reader.interface, 2, 0, 26, 4)
-            else
-                try Broker.checkRequest(&reader.interface, 1, 2, 25, 4);
-            reader = peers[1].reader(io, &buf);
-            try Broker.checkRequest(&reader.interface, 2, 0, 25, 4);
-            if (reset_again) try Broker.checkRequest(&reader.interface, 1, 2, 26, 4);
+            try Broker.checkRequest(&reader.interface, 2, 5, 1, 2, true);
+            try Broker.checkRequest(&reader.interface, 1, 7, 1, 2, false);
+            try Broker.checkRequest(&reader.interface, 2, 0, 25, 4, false);
+            if (reset_again) try Broker.checkRequest(&reader.interface, 2, 0, 26, 4, false);
+            try Broker.checkRequest(&reader.interface, 1, 2, if (reset_again) 26 else 25, 4, false);
         }
     }
 }
@@ -3464,14 +3674,10 @@ test "idempotent produce waits for the first ack before pipelining a partition" 
     const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
     var server = try addr.listen(io, .{});
     defer server.deinit(io);
-    for (0..2) |slot| {
-        const conn = try transport.connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), null, null);
-        try c.conns.put(alloc, Client.connKey(1, @intCast(slot)), conn);
-    }
+    const conn = try transport.connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), null, null);
+    try c.conns.put(alloc, Client.connKey(1, 0), conn);
     const peer = try server.accept(io);
     defer peer.close(io);
-    const next_peer = try server.accept(io);
-    defer next_peer.close(io);
 
     const records: []const []const protocol.Record = &.{&.{.{ .value = "value" }}};
     try c.produceEnqueue("topic", &.{0}, records);
@@ -3501,13 +3707,71 @@ test "idempotent produce waits for the first ack before pipelining a partition" 
     try std.testing.expectEqual(2, c.outstanding.items.len);
     try std.testing.expectEqual(3, c.seqs.get(0).?.next);
 
-    try next_peer.shutdown(io, .send);
+    try peer.shutdown(io, .send);
     try std.testing.expect(!try c.produceDrainReady("topic"));
     try std.testing.expectEqual(2, c.outstanding.items.len);
     for (c.outstanding.items) |o| {
         try std.testing.expect(o.corr >= 0);
         try std.testing.expect(c.conns.get(o.ckey).?.closed);
     }
+}
+
+test "non-idempotent partial failure preserves later replies on the broker socket" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{}, .enable_idempotence = false };
+    var c = Client.init(alloc, io, &env, &cfg);
+    defer c.deinit();
+    for (0..2) |i| try c.partitions.append(alloc, .{ .index = @intCast(i), .leader = 1 });
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const conn = try transport.connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), null, null);
+    const key = Client.connKey(1, 0);
+    try c.conns.put(alloc, key, conn);
+    const peer = try server.accept(io);
+    defer peer.close(io);
+
+    const records: []const protocol.Record = &.{.{ .value = "value" }};
+    try c.produceEnqueue("topic", &.{0}, &.{records});
+    try c.produceEnqueue("topic", &.{ 0, 1 }, &.{ records, records });
+    try std.testing.expectEqual(2, c.inflight.get(0).?.n);
+
+    var frame = Encoder.init(alloc);
+    defer frame.deinit();
+    var wbuf: [256]u8 = undefined;
+    var writer = peer.writer(io, &wbuf);
+    for (c.outstanding.items, 0..) |o, i| {
+        frame.reset();
+        try frame.i32v(o.corr);
+        try frame.tagBuffer();
+        if (i == 0) {
+            try encodeProduceResponse(&frame, 0, .not_leader_or_follower, -1);
+        } else {
+            try frame.compactArrayLen(1);
+            try frame.compactString("topic");
+            try frame.compactArrayLen(2);
+            try encodeProducePartitionResponse(&frame, 0, .none, 0);
+            try encodeProducePartitionResponse(&frame, 1, .none, 0);
+            try frame.tagBuffer();
+            try frame.i32v(0);
+            try frame.tagBuffer();
+        }
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(frame.written().len), .big);
+        try writer.interface.writeAll(&len);
+        try writer.interface.writeAll(frame.written());
+    }
+    try writer.interface.flush();
+
+    try std.testing.expect(!try c.produceDrainReady("topic"));
+    try std.testing.expect(c.conns.contains(key));
+    try std.testing.expectEqual(2, c.acked_records);
+    try std.testing.expectEqual(1, c.outstanding.items.len);
+    try std.testing.expectEqualSlices(i32, &.{0}, c.outstanding.items[0].pidx[0..c.outstanding.items[0].pending]);
 }
 
 test "idle produce drain defers retries without waiting for other broker replies" {
@@ -3534,7 +3798,7 @@ test "idle produce drain defers retries without waiting for other broker replies
         try c.partitions.append(alloc, .{ .index = pidx, .leader = pidx });
         try c.txn_added_parts.put(alloc, pidx, {});
         const conn = try transport.connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), null, null);
-        try c.conns.put(alloc, Client.connKey(pidx, @intCast(i * Client.conns_per_partition)), conn);
+        try c.conns.put(alloc, Client.connKey(pidx, 0), conn);
         peers[i] = try server.accept(io);
         n_peers += 1;
     }
@@ -3682,12 +3946,12 @@ fn serveMockProduce(io: std.Io, stream: std.Io.net.Stream, broker: *MockBroker) 
     }
 }
 
-/// Connections from a Client to mockProduceBroker threads. Deinit after the
-/// client, whose closing sockets end the threads.
+/// Connections from a Client to mockProduceBroker threads, which answer once
+/// serve() runs. Deinit after the client, whose closing sockets end them.
 const MockProduce = struct {
     server: std.Io.net.Server,
-    peers: [5]std.Io.net.Stream = undefined,
-    threads: [5]std.Thread = undefined,
+    peers: [2]std.Io.net.Stream = undefined,
+    threads: [2]?std.Thread = @splat(null),
     n: usize = 0,
     broker: MockBroker,
 
@@ -3698,7 +3962,7 @@ const MockProduce = struct {
 
     fn deinit(m: *MockProduce) void {
         for (m.threads[0..m.n], m.peers[0..m.n]) |thread, peer| {
-            thread.join();
+            if (thread) |t| t.join();
             peer.close(std.testing.io);
         }
         m.server.deinit(std.testing.io);
@@ -3708,21 +3972,24 @@ const MockProduce = struct {
         const io = std.testing.io;
         const conn = try transport.connect(io, std.testing.allocator, env, "127.0.0.1", m.server.socket.address.getPort(), null, null);
         m.peers[m.n] = try m.server.accept(io);
-        m.threads[m.n] = try std.Thread.spawn(.{}, mockProduceBroker, .{ io, m.peers[m.n], &m.broker });
         m.n += 1;
         return conn;
     }
 
-    /// Two connections per partition of node 1, plus the control connection.
+    fn serve(m: *MockProduce) !void {
+        for (m.peers[0..m.n], m.threads[0..m.n]) |peer, *thread|
+            thread.* = try std.Thread.spawn(.{}, mockProduceBroker, .{ std.testing.io, peer, &m.broker });
+    }
+
+    /// The Produce connection of node 1, plus the control connection.
     fn attach(m: *MockProduce, c: *Client, env: *std.process.Environ.Map) !void {
         c.producer_inited = true;
         c.producer_id = 1;
         c.producer_epoch = 0;
         for (0..2) |p| {
             try c.partitions.append(c.alloc, .{ .index = @intCast(p), .leader = 1 });
-            for (0..2) |slot|
-                try c.conns.put(c.alloc, Client.connKey(1, @intCast(p * Client.conns_per_partition + slot)), try m.connect(env));
         }
+        try c.conns.put(c.alloc, Client.connKey(1, 0), try m.connect(env));
         c.control = try m.connect(env);
     }
 };
@@ -3737,6 +4004,7 @@ test "an idle producer resends a rejected batch without more input" {
     var c = Client.init(alloc, std.testing.io, &env, &cfg);
     defer c.deinit();
     try mock.attach(&c, &env);
+    try mock.serve();
 
     const records: []const []const protocol.Record = &.{&.{.{ .value = "value" }}};
     try c.produceEnqueue("topic", &.{0}, records);
@@ -3759,6 +4027,7 @@ test "an idle producer replaces a rejected identity without more input" {
     var c = Client.init(alloc, std.testing.io, &env, &cfg);
     defer c.deinit();
     try mock.attach(&c, &env);
+    try mock.serve();
     try c.api_ranges.put(alloc, protocol.api_key.init_producer_id, .{ .min = 0, .max = protocol.version.init_producer_id });
 
     const records: []const []const protocol.Record = &.{&.{.{ .value = "value" }}};
@@ -3783,6 +4052,7 @@ test "replacing a producer id cannot outlast the delivery timeout" {
     var c = Client.init(alloc, io, &env, &cfg);
     defer c.deinit();
     try mock.attach(&c, &env);
+    try mock.serve();
     try c.api_ranges.put(alloc, protocol.api_key.init_producer_id, .{ .min = 0, .max = protocol.version.init_producer_id });
 
     const records: []const []const protocol.Record = &.{&.{.{ .value = "value" }}};
@@ -3808,8 +4078,10 @@ test "an expiring batch does not shorten the delivery window of a newer one" {
     try mock.attach(&c, &env);
 
     const records: []const protocol.Record = &.{.{ .value = "value" }};
-    try c.produceEnqueue("topic", &.{ 0, 1 }, &.{ records, records });
+    try c.produceEnqueue("topic", &.{0}, &.{records});
+    try c.produceEnqueue("topic", &.{1}, &.{records});
     c.outstanding.items[0].queued = c.outstanding.items[0].queued.?.addDuration(.fromMilliseconds(-2500));
+    try mock.serve();
     try c.produceDrain("topic");
     try std.testing.expectEqual(2, c.acked_records);
 }
@@ -4089,7 +4361,7 @@ test "produce throttle waits only for the responding broker" {
     const bytes = body.aw.written();
     std.mem.writeInt(i32, bytes[bytes.len - 5 ..][0..4], 20, .big);
     var count: u32 = 1;
-    try c.parseProduceResponse(bytes, &results, .{ .node = 7, .pidx = 0, .count = &count });
+    try c.parseProduceResponse(bytes, &results, .{ .node = 7, .pidx = &.{0}, .counts = (&count)[0..1] });
     const until = c.produce_throttles.get(7).?;
     try c.waitForProduce(8, null);
     try std.testing.expect(c.produce_throttles.contains(7));
@@ -4118,19 +4390,20 @@ test "duplicate sequence retry acknowledges records and partitions once" {
 
     const total = 3;
     var count: u32 = total;
-    const ack: Client.ProduceAck = .{ .pidx = 0, .count = &count };
-    try c.seqs.put(alloc, ack.pidx, .{ .next = total });
-    try encodeResponse(&body, ack.pidx, .none, 10);
+    const pidx = 0;
+    const ack: Client.ProduceAck = .{ .pidx = &.{pidx}, .counts = (&count)[0..1] };
+    try c.seqs.put(alloc, pidx, .{ .next = total });
+    try encodeResponse(&body, pidx, .none, 10);
     try std.testing.expectError(error.Truncated, c.parseProduceResponse(body.written()[0 .. body.written().len - 1], &results, ack));
     try std.testing.expectEqual(0, c.acked_records);
     try std.testing.expectEqual(0, c.last_offsets.items.len);
-    try std.testing.expectEqual(1, c.produceInflightLimit(ack.pidx));
+    try std.testing.expectEqual(1, c.produceInflightLimit(pidx));
     results.clearRetainingCapacity();
 
-    try encodeResponse(&body, ack.pidx, .duplicate_sequence_number, -1);
+    try encodeResponse(&body, pidx, .duplicate_sequence_number, -1);
     try c.parseProduceResponse(body.written(), &results, ack);
     try std.testing.expectEqual(total, c.acked_records);
-    try std.testing.expectEqual(Client.max_inflight, c.produceInflightLimit(ack.pidx));
+    try std.testing.expectEqual(Client.max_inflight, c.produceInflightLimit(pidx));
     try std.testing.expectEqualSlices(Client.PartOffset, &.{.{ .pidx = 0, .offset = null }}, c.last_offsets.items);
     try std.testing.expectEqual(null, c.last_offset);
 
@@ -4140,7 +4413,7 @@ test "duplicate sequence retry acknowledges records and partitions once" {
 
     count = total;
     results.clearRetainingCapacity();
-    try encodeResponse(&body, ack.pidx, .duplicate_sequence_number, 20);
+    try encodeResponse(&body, pidx, .duplicate_sequence_number, 20);
     try c.parseProduceResponse(body.written(), &results, ack);
     try std.testing.expectEqual(2 * total, c.acked_records);
     try std.testing.expectEqualSlices(Client.PartOffset, &.{.{ .pidx = 0, .offset = 22 }}, c.last_offsets.items);
@@ -4280,8 +4553,6 @@ test "acks=0 keeps a partition on one connection and counts sends as acknowledge
     try c.partitions.append(c.alloc, .{ .index = 0, .leader = 2 });
     c.inflight = .empty;
     defer c.inflight.deinit(c.alloc);
-    c.alt = .empty;
-    defer c.alt.deinit(c.alloc);
     for (0..2) |_| {
         const claim = try c.claimConn(0);
         try std.testing.expectEqual(Client.connKey(2, 0), claim.key);
@@ -4362,9 +4633,7 @@ test "draining all inflight batches releases the old leader binding" {
     try c.partitions.append(c.alloc, .{ .index = 0, .leader = 2 });
     c.inflight = .empty;
     defer c.inflight.deinit(c.alloc);
-    c.alt = .empty;
-    defer c.alt.deinit(c.alloc);
-    try c.inflight.put(c.alloc, 0, .{ .node = 1, .key = Client.connKey(1, 0), .n = 2 });
+    try c.inflight.put(c.alloc, 0, .{ .node = 1, .n = 2 });
     c.releaseConn(0);
     try std.testing.expect(c.inflight.contains(0));
     c.releaseConn(0);
@@ -4495,11 +4764,21 @@ test "bootstrap server parser rejects invalid explicit ports" {
 test "Metadata v12 has only two flags before the tag buffer" {
     var e = Encoder.init(std.testing.allocator);
     defer e.deinit();
-    try Client.metadataBody(&e, null);
+    try Client.metadataBody(&e, .{ .topic = null });
     try std.testing.expectEqualStrings("\x00\x00\x00\x00", e.written());
     e.reset();
-    try Client.metadataBody(&e, "t");
+    try Client.metadataBody(&e, .{ .topic = "t" });
     try std.testing.expectEqualStrings("\x02" ++ @as([16]u8, @splat(0)) ++ "\x02t\x00\x00\x00\x00", e.written());
+}
+
+test "Metadata v12 only allows auto-creation for a named topic" {
+    var e = Encoder.init(std.testing.allocator);
+    defer e.deinit();
+    try Client.metadataBody(&e, .{ .topic = "t", .allow_auto_topic_creation = true });
+    try std.testing.expectEqualStrings("\x02" ++ @as([16]u8, @splat(0)) ++ "\x02t\x00\x01\x00\x00", e.written());
+    e.reset();
+    try Client.metadataBody(&e, .{ .topic = null, .allow_auto_topic_creation = true });
+    try std.testing.expectEqualStrings("\x00\x00\x00\x00", e.written());
 }
 
 test "group APIs check versions lazily and coordinator cache is group scoped" {
@@ -4851,6 +5130,7 @@ test "abort treats fenced producer as already aborted by broker while commit sti
         .ckey = prod_key,
         .corr = 77,
         .pidx = pidx_slice,
+        .pending = 1,
         .batches = try alloc.alloc([]const u8, 0),
         .counts = try alloc.alloc(u32, 0),
         .bytes = 0,

@@ -65,7 +65,7 @@ zig build
 scripts/smoke.sh TOPIC
 ```
 
-The topic is created on first produce if it does not exist (consume never
+Pre-create the topic if broker auto-creation is disabled (consume never
 creates topics). `smoke.sh` produces
 marked plain and keyed records, consumes them from the beginning with an idle
 timeout, compares the roundtrip, checks a JSON-envelope produce/consume roundtrip
@@ -82,7 +82,8 @@ single-node KRaft container on `127.0.0.1:9092`, creates a `kite-e2e` topic,
 and runs `smoke.sh` plus broker-dependent edge cases (a quickstart-style
 round trip on a fresh topic, produce auto-creation with both terminal and
 redirected stderr, empty or invalid input, and `-q`; named cluster prompts;
-`--require-existing` with missing and existing topics; `-n` vs `--idle`
+`--require-existing` with missing and existing topics; config opt-out and
+explicit `--create`; `-n` vs `--idle`
 stopping behaviour, early pipe closure,
 `/dev/full` write errors, and `kite topic` management: create with
 partitions/configs, `--if-not-exists`, partition growth, `--set`/`--unset`
