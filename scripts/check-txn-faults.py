@@ -17,6 +17,7 @@ API_PRODUCE = 0
 API_METADATA = 3
 API_FIND_COORDINATOR = 10
 API_API_VERSIONS = 18
+API_INIT_PRODUCER_ID = 22
 API_ADD_PARTITIONS_TO_TXN = 24
 API_END_TXN = 26
 ERR_NOT_COORDINATOR = 16
@@ -67,11 +68,34 @@ def parse_end_txn_committed(req):
     if cid_len > 0:
         pos += cid_len
     _, pos = decode_uvarint(req, pos)  # header tag buffer
-    # Body (EndTxn v4): compact_string txn_id, producer_id(8), producer_epoch(2), committed(1)
+    # Body (EndTxn v4/v5): compact_string txn_id, producer_id(8), producer_epoch(2), committed(1)
     txn_len_plus1, pos = decode_uvarint(req, pos)
     pos += max(0, txn_len_plus1 - 1)
     pos += 8 + 2
     return req[pos] != 0
+
+
+def end_txn_error_response(req, corr_id, error):
+    (version,) = struct.unpack_from(">h", req, 2)
+    body = struct.pack(">iBih", corr_id, 0, 0, error)
+    if version >= 5:
+        body += struct.pack(">qh", -1, -1)
+    return body + b"\x00"
+
+
+def cap_produce_version(resp, max_version):
+    # ApiVersions v3 has no response header tags.
+    count, pos = decode_uvarint(resp, 6)
+    for _ in range(count - 1):
+        key, _min, advertised_max = struct.unpack_from(">hhh", resp, pos)
+        if key == API_PRODUCE and advertised_max > max_version:
+            return resp[:pos + 4] + struct.pack(">h", max_version) + resp[pos + 6:]
+        tags, pos = decode_uvarint(resp, pos + 6)
+        for _ in range(tags):
+            _, pos = decode_uvarint(resp, pos)
+            size, pos = decode_uvarint(resp, pos)
+            pos += size
+    return resp
 
 
 class KafkaFaultProxy:
@@ -240,8 +264,7 @@ def fault2(api_key, corr_id, req, resp):
         forged2[0] += 1
         if forged2[0] == 1 and proc2:
             os.kill(proc2[0].pid, signal.SIGINT)
-            # EndTxn v4 response header v1 + throttle_time_ms=0 + NOT_COORDINATOR(16) + tag_buf=0
-            return struct.pack(">iBihB", corr_id, 0, 0, ERR_NOT_COORDINATOR, 0)
+            return end_txn_error_response(req, corr_id, ERR_NOT_COORDINATOR)
     return None
 
 
@@ -293,7 +316,7 @@ class RejectFirstCommitProxy(KafkaFaultProxy):
                         self.commit_requests += 1
                     if not state3["rejected"]:
                         state3["rejected"] = True
-                        write_frame(client, struct.pack(">iBihB", corr_id, 0, 0, ERR_NOT_COORDINATOR, 0))
+                        write_frame(client, end_txn_error_response(req, corr_id, ERR_NOT_COORDINATOR))
                         continue
                     state3["forwarded_commits"] += 1
                 elif api_key == API_END_TXN:
@@ -394,6 +417,8 @@ dropped5 = [0]
 
 
 def fault5(api_key, corr_id, req, resp):
+    if api_key == API_API_VERSIONS:
+        return cap_produce_version(resp, 11)
     if api_key == API_ADD_PARTITIONS_TO_TXN:
         dropped5[0] += 1
         return "drop"
@@ -520,10 +545,8 @@ assert run_kite("consume", "-B", "-n", "1", "--idle", "3s", "--format", "value",
 print("PASS txn-fault: SIGINT during stalled coordinator rediscovery exits promptly without abort")
 
 
-# Fault 8 (R4 P1): Unsettled Produce triggers KIP-360 epoch bump via InitProducerId
-# instead of plain EndTxn(abort), so a straggling Produce released after CompleteAbort
-# is fenced by epoch and cannot create a hanging transaction.
-API_INIT_PRODUCER_ID = 22
+# Fault 8: EndTxn v5 bumps the epoch so an unsettled Produce released after
+# the abort cannot create a hanging transaction.
 t8 = "kite-txn-fault-epoch-bump"
 txn8 = "kite-e2e-fault-epoch-bump"
 run_kite("topic", "delete", "-y", "--if-exists", t8, check=False)
@@ -532,8 +555,8 @@ run_kite("topic", "create", "-p", "1", "-r", "1", t8)
 state8 = {
     "held_produce": None,
     "produce_captured": threading.Event(),
-    "init_count": 0,
-    "end_txn_aborts": 0,
+    "init_versions": [],
+    "abort_versions": [],
 }
 
 
@@ -545,13 +568,13 @@ class UnsettledProduceProxy(KafkaFaultProxy):
                 req = read_frame(client)
                 if req is None:
                     break
-                api_key, _api_ver, _corr_id = struct.unpack(">hhi", req[:8])
+                api_key, api_ver, _corr_id = struct.unpack(">hhi", req[:8])
                 if api_key == API_INIT_PRODUCER_ID:
                     with self.lock:
-                        state8["init_count"] += 1
+                        state8["init_versions"].append(api_ver)
                 elif api_key == API_END_TXN and not parse_end_txn_committed(req):
                     with self.lock:
-                        state8["end_txn_aborts"] += 1
+                        state8["abort_versions"].append(api_ver)
                 elif api_key == API_PRODUCE and state8["held_produce"] is None:
                     # Capture the Produce frame without forwarding it yet and drop
                     # the client connection so kite cannot confirm the write.
@@ -589,9 +612,9 @@ try:
         assert state8["produce_captured"].wait(10), "expected linger to dispatch Produce"
         _, err = p.communicate("invalid-json\n", timeout=30)
         assert p.returncode == 1, (p.returncode, err)
-        assert state8["init_count"] == 1, f"cleanup must not send InitProducerId, got init_count={state8['init_count']} err={err!r}"
-        assert state8["end_txn_aborts"] == 1, f"expected epoch-checked EndTxn(abort), got {state8['end_txn_aborts']}"
-        assert "kafka-transactions.sh --bootstrap-server" in err and "find-hanging" in err and "--max-transaction-timeout 0" in err and "PRODUCER_FENCED" not in err, f"expected unsettled-produce find-hanging warning without PRODUCER_FENCED: {err!r}"
+        assert state8["init_versions"] == [5], f"expected one InitProducerId v5, got {state8['init_versions']}, {err!r}"
+        assert state8["abort_versions"] == [5], f"expected one EndTxn v5 abort, got {state8['abort_versions']}, {err!r}"
+        assert "find-hanging" not in err, f"TV2 abort should fence without a find-hanging warning: {err!r}"
 finally:
     proxy8.close()
 
@@ -608,7 +631,7 @@ finally:
 run_kite("produce", "--txn", "kite-e2e-fault8-sentinel", t8, data="k1\tsentinel-after-epoch-bump\n")
 assert run_kite("consume", "-B", "-n", "1", "--idle", "3s", "--format", "value", t8).stdout == "sentinel-after-epoch-bump\n"
 assert run_kite("consume", "-B", "--read-uncommitted", "-n", "1", "--idle", "3s", "--format", "value", t8).stdout == "sentinel-after-epoch-bump\n"
-print("PASS txn-fault: unsettled Produce warns on abort and broker partition verification fences late straggler")
+print("PASS txn-fault: EndTxn v5 abort fences an unsettled Produce without a separate epoch bump")
 
 
 # Fault 9 (R4 P2): SIGINT during withheld ApiVersions on coordinator reconnect exits promptly.
