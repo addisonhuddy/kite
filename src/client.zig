@@ -164,7 +164,7 @@ pub const Client = struct {
     /// Active cancellation flag during EndTxn(commit) discovery/reconnect.
     txn_stop: ?*const std.atomic.Value(bool) = null,
     /// Set once any transactional RPC reports PRODUCER_FENCED or INVALID_PRODUCER_EPOCH,
-    /// so cleanup never sends KIP-360 InitProducerId after a replacement producer took over.
+    /// so cleanup does not send EndTxn after a replacement producer took over.
     txn_fenced: bool = false,
     /// Specific fencing error code reported by the broker, if known.
     txn_fence_code: ?protocol.ErrorCode = null,
@@ -1869,7 +1869,7 @@ pub const Client = struct {
             try c.requireVersion(protocol.api_key.end_txn, protocol.version.end_txn, "EndTxn");
         }
         c.txn_id = txn_id;
-        try c.initProducerIdTxn(txn_id, -1, -1);
+        try c.initProducerIdTxn(txn_id);
     }
 
     fn isFencedError(code: protocol.ErrorCode) bool {
@@ -1882,22 +1882,20 @@ pub const Client = struct {
         if (c.txn_fence_code == null) c.txn_fence_code = code;
     }
 
-    fn initProducerIdTxn(c: *Client, txn_id: []const u8, req_pid: i64, req_epoch: i16) !void {
-        const InitArgs = struct { id: []const u8, timeout_ms: i32, pid: i64, epoch: i16 };
+    fn initProducerIdTxn(c: *Client, txn_id: []const u8) !void {
+        const InitArgs = struct { id: []const u8, timeout_ms: i32 };
         const body = struct {
             fn f(e: *Encoder, args: InitArgs) protocol.ProtoError!void {
                 try e.compactString(args.id);
                 try e.i32v(args.timeout_ms); // transaction_timeout_ms
-                try e.i64v(args.pid); // producer_id (-1 for fresh, current for KIP-360 epoch bump)
-                try e.i16v(args.epoch); // producer_epoch
+                try e.i64v(-1); // producer_id
+                try e.i16v(-1); // producer_epoch
                 try e.tagBuffer();
             }
         }.f;
         const init_args: InitArgs = .{
             .id = txn_id,
             .timeout_ms = c.cfg.transaction_timeout_ms,
-            .pid = req_pid,
-            .epoch = req_epoch,
         };
         var retry: Retry = .{};
         while (true) {
@@ -2036,14 +2034,6 @@ pub const Client = struct {
         );
     }
 
-    fn fenceUnsettledAbort(c: *Client, txn_id: []const u8) void {
-        const saved_err = c.err_ctx;
-        defer c.err_ctx = saved_err;
-        c.initProducerIdTxn(txn_id, c.producer_id, c.producer_epoch) catch {
-            std.debug.print("kite: warning: could not fence unconfirmed in-flight produce after abort; check for hanging transactions with: kafka-transactions.sh --bootstrap-server <host:port> find-hanging --topic <topic> --partition <p> --max-transaction-timeout 0 (then abort --topic <topic> --partition <p> --start-offset <n>)\n", .{});
-        };
-    }
-
     /// Commit (`commit=true`) or abort (`commit=false`) the active transaction.
     /// No-op when no partition registration (TV1) or produce (TV2) was attempted.
     /// When `commit` is true and `stop` becomes set before the first commit
@@ -2168,8 +2158,8 @@ pub const Client = struct {
                     c.producer_id = producer.id;
                     c.producer_epoch = producer.epoch;
                     c.seqs.clearRetainingCapacity();
-                } else if (!commit and unsettled and !c.txn_fenced) {
-                    c.fenceUnsettledAbort(txn_id);
+                } else if (!commit and unsettled) {
+                    std.debug.print("kite: warning: in-flight produce was unconfirmed before abort; if broker partition verification is disabled, check for hanging transactions with: kafka-transactions.sh --bootstrap-server <host:port> find-hanging --topic <topic> --partition <p> --max-transaction-timeout 0 (then abort --topic <topic> --partition <p> --start-offset <n>)\n", .{});
                 }
                 c.vlog("transaction '{s}' {s}", .{ txn_id, if (commit) "committed" else "aborted" });
                 return;
@@ -2193,7 +2183,6 @@ pub const Client = struct {
             const opened = if (c.txn_v2) c.txn_produce_state == .acknowledged else c.txn_added_parts.count() > 0;
             if (!commit and !opened and code == .invalid_txn_state) {
                 c.clearTxnState();
-                if (!c.txn_v2 and unsettled and !c.txn_fenced) c.fenceUnsettledAbort(txn_id);
                 return;
             }
             if (isCoordinatorError(code)) c.invalidateTxnCoordinator();
@@ -2253,7 +2242,7 @@ pub const Client = struct {
 
     /// Await responses for every already-dispatched Produce request using one
     /// absolute deadline per response. Returns true if any Produce outcome
-    /// could not be confirmed (TV1 needs a separate epoch bump after abort).
+    /// could not be confirmed (TV1 cannot fence it atomically on abort).
     fn settleProduceBeforeAbort(c: *Client) bool {
         var unsettled = c.txn_produce_unsettled_until != null;
         for (c.outstanding.items) |*o| {
@@ -3790,7 +3779,6 @@ test "transaction negotiation and epoch fencing on the wire" {
         new_apis: bool = false,
         feature_level: ?i16 = null,
         end_code: protocol.ErrorCode = .none,
-        bump_code: protocol.ErrorCode = .none,
     };
     const Broker = struct {
         fn reply(peer: std.Io.net.Stream, corr: i32, body: []const u8, header_tags: bool) !void {
@@ -3878,7 +3866,6 @@ test "transaction negotiation and epoch fencing on the wire" {
         .{ .tv2 = false, .commit = true, .new_apis = true },
         .{ .tv2 = false, .commit = true, .new_apis = true, .feature_level = 0 },
         .{ .tv2 = false, .commit = false },
-        .{ .tv2 = false, .commit = false, .bump_code = .transactional_id_authorization_failed },
     };
     var env: std.process.Environ.Map = .init(alloc);
     defer env.deinit();
@@ -3959,26 +3946,14 @@ test "transaction negotiation and epoch fencing on the wire" {
         const new_identity: protocol.ProducerIdentity = .{ .id = 9, .epoch = 3 };
         try Broker.txnResponse(&body, ca.end_code, if (!ca.tv2) null else if (ca.end_code == .none) new_identity else .{ .id = -1, .epoch = -1 });
         try Broker.reply(coord_peer, corr, body.written(), true);
-        if (!ca.tv2 and !ca.commit) {
-            try Broker.txnResponse(&body, ca.bump_code, new_identity);
-            try Broker.reply(coord_peer, corr + 1, body.written(), true);
-        }
         try c.endTransaction(ca.commit, null);
         var end_txn = try Broker.request(&coord_reader.interface, &req, keys.end_txn, if (ca.tv2) 5 else 4, corr);
         try std.testing.expectEqualStrings("txn", (try end_txn.compactString()).?);
         try std.testing.expectEqual(7, try end_txn.i64v());
         try std.testing.expectEqual(2, try end_txn.i16v());
         try std.testing.expectEqual(ca.commit, try end_txn.boolean());
-        if (!ca.tv2 and !ca.commit) {
-            corr += 1;
-            var bump = try Broker.request(&coord_reader.interface, &req, keys.init_producer_id, 4, corr);
-            try std.testing.expectEqualStrings("txn", (try bump.compactString()).?);
-            try std.testing.expectEqual(cfg.transaction_timeout_ms, try bump.i32v());
-            try std.testing.expectEqual(7, try bump.i64v());
-            try std.testing.expectEqual(2, try bump.i16v());
-        }
         try std.testing.expectEqual(corr, protocol.lastCorrelationId());
-        const bumped = if (ca.tv2) ca.end_code == .none else !ca.commit and ca.bump_code == .none;
+        const bumped = ca.tv2 and ca.end_code == .none;
         try std.testing.expectEqual(if (bumped) @as(i64, 9) else 7, c.producer_id);
         try std.testing.expectEqual(if (bumped) @as(i16, 3) else 2, c.producer_epoch);
         try std.testing.expectEqual(if (bumped) @as(u32, 0) else 1, c.seqs.count());
