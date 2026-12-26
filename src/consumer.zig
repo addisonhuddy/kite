@@ -1618,7 +1618,12 @@ const GroupSession = struct {
     }
 
     fn refreshTopicLeaders(s: *GroupSession, topic: []const u8, id: [16]u8) !void {
-        try s.c.refreshMetadata(topic);
+        s.c.refreshMetadata(topic) catch |err| {
+            if (err != error.TopicNotFound or !s.classic or s.opts.topic_regex == null) return err;
+            s.classic_joining = true;
+            s.heartbeat_due = true;
+            return error.GroupDeadlineExceeded;
+        };
         if (!std.mem.eql(u8, &id, &s.c.topic_id)) {
             s.heartbeat_due = true;
             if (s.classic) s.classic_joining = true;
