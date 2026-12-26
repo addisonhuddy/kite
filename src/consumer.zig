@@ -2983,7 +2983,7 @@ fn listOffsetsLeaderAt(
             const code: protocol.ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
             _ = try d.i64v();
             const offset = try d.i64v();
-            _ = try d.i32v();
+            const leader_epoch = try d.i32v();
             try d.tagBuffer();
             if (code != .none) {
                 if (code.retriable()) continue;
@@ -2993,7 +2993,7 @@ fn listOffsetsLeaderAt(
             for (parts) |part| {
                 if (part.pidx == pidx and (offset >= 0 or (timestamp >= 0 and offset == -1))) {
                     part.cursor.offset = if (offset < 0) no_timestamp_offset else offset;
-                    part.cursor.position_epoch = -1;
+                    part.cursor.position_epoch = leader_epoch;
                     part.cursor.validate_position = false;
                     resolved += 1;
                     break;
@@ -3234,7 +3234,7 @@ fn encodeFetchBody(e: *Encoder, ctx: FetchRequestCtx) protocol.ProtoError!void {
             try e.i32v(part.pidx);
             try e.i32v(part.cursor.leader_epoch);
             try e.i64v(part.cursor.offset);
-            try e.i32v(-1);
+            try e.i32v(part.cursor.position_epoch);
             try e.i64v(-1);
             try e.i32v(partition_max_bytes);
             try e.tagBuffer();
@@ -3256,6 +3256,7 @@ const FetchSession = struct {
     const Partition = struct {
         offset: i64,
         leader_epoch: i32,
+        position_epoch: i32 = -1,
         max_bytes: usize,
     };
 
@@ -3290,7 +3291,12 @@ const FetchSession = struct {
         try next.ensureTotalCapacity(scratch, @intCast(request.parts.len));
         var changed: std.ArrayList(FetchPart) = .empty;
         for (request.parts) |part| {
-            const state: Partition = .{ .offset = part.cursor.offset, .leader_epoch = part.cursor.leader_epoch, .max_bytes = request.partition_max_bytes };
+            const state: Partition = .{
+                .offset = part.cursor.offset,
+                .leader_epoch = part.cursor.leader_epoch,
+                .position_epoch = part.cursor.position_epoch,
+                .max_bytes = request.partition_max_bytes,
+            };
             next.putAssumeCapacity(part.pidx, state);
             if (session.id != 0) {
                 const previous = session.sent.get(part.pidx);
@@ -3438,7 +3444,35 @@ fn encodeEpochRequest(e: *Encoder, req: EpochRequest) protocol.ProtoError!void {
     try e.tagBuffer();
 }
 
-fn validateEpochs(c: *client.Client, req: EpochRequest, body: []const u8) !void {
+// KIP-320: the leader's log for the consumer's epoch ends at `end`, short of
+// its position. A negative `epoch` or `end` means the leader cannot tell where.
+// Returns false if the reset has to be tried again.
+fn handleTruncation(c: *client.Client, alloc: std.mem.Allocator, opts: Options, part: FetchPart, epoch: i32, end: i64) !bool {
+    const cursor = part.cursor;
+    const start = cursor.offsetResetStart(opts.start) orelse {
+        c.setErr("partition {d}: log truncation detected at offset {d} from leader epoch {d}, broker returned epoch {d} ending at {d}", .{ part.pidx, cursor.offset, cursor.position_epoch, epoch, end });
+        return error.FetchFailed;
+    };
+    if (epoch < 0 or end < 0) {
+        resetOffset(c, alloc, opts, cursor, start) catch |err| {
+            if (err != error.RetryFetch) return err;
+            return false;
+        };
+        c.vlog("partition {d}: log truncation detected; reset to {d}", .{ part.pidx, cursor.offset });
+    } else {
+        c.vlog("partition {d}: log truncation detected at offset {d}; resuming at {d}", .{ part.pidx, cursor.offset, end });
+        cursor.offset = end;
+        cursor.position_epoch = epoch;
+        cursor.validate_position = false;
+        if (cursor.position_source == .saved) cursor.position_source = .saved_reset;
+        cursor.hidden_records = false;
+    }
+    // Never commit progress from the truncated part of the log.
+    cursor.emitted = -1;
+    return true;
+}
+
+fn validateEpochs(c: *client.Client, alloc: std.mem.Allocator, opts: Options, req: EpochRequest, body: []const u8) !void {
     var d = Decoder.init(body);
     _ = try d.i32v(); // throttle_time_ms
     if (try d.compactArrayLen() != 1) return error.MalformedResponse;
@@ -3451,25 +3485,24 @@ fn validateEpochs(c: *client.Client, req: EpochRequest, body: []const u8) !void 
         const epoch = try d.i32v();
         const end = try d.i64v();
         try d.tagBuffer();
-        const cursor = for (req.parts) |part| {
-            if (part.pidx == pidx) break part.cursor;
+        const part = for (req.parts) |part| {
+            if (part.pidx == pidx) break part;
         } else return error.MalformedResponse;
+        const cursor = part.cursor;
         if (code.retriable()) continue;
         if (code != .none) {
             c.setErr("OffsetForLeaderEpoch partition {d}: {s}", .{ pidx, code.name() });
             return error.FetchFailed;
         }
         if (epoch < 0 or end < cursor.offset) {
-            c.setErr("partition {d}: cannot resume offset {d} from leader epoch {d}, broker returned epoch {d} ending at {d}. Check for log truncation and reset the group offset", .{ pidx, cursor.offset, cursor.position_epoch, epoch, end });
-            return error.FetchFailed;
-        }
-        cursor.validate_position = false;
+            _ = try handleTruncation(c, alloc, opts, part, epoch, end);
+        } else cursor.validate_position = false;
     }
     try d.tagBuffer();
     try d.tagBuffer();
 }
 
-fn validateFetchPositions(c: *client.Client, sessions: *FetchSessions, alloc: std.mem.Allocator, topic: []const u8, parts: []const FetchPart) ![]const FetchPart {
+fn validateFetchPositions(c: *client.Client, sessions: *FetchSessions, alloc: std.mem.Allocator, opts: Options, parts: []const FetchPart) ![]const FetchPart {
     var pending: std.AutoArrayHashMapUnmanaged(i32, std.ArrayList(FetchPart)) = .empty;
     var ready: std.ArrayList(FetchPart) = .empty;
     for (parts) |part| {
@@ -3492,14 +3525,15 @@ fn validateFetchPositions(c: *client.Client, sessions: *FetchSessions, alloc: st
             list.clearRetainingCapacity();
             continue;
         }
-        const req = EpochRequest{ .topic = topic, .parts = list.items };
+        const req = EpochRequest{ .topic = opts.topic, .parts = list.items };
         const reply = c.sendRequestAlloc(alloc, conn, protocol.api_key.offset_for_leader_epoch, protocol.version.offset_for_leader_epoch, req, encodeEpochRequest) catch |err| {
             c.dropConn(key);
             sessions.resetBroker(leader);
             if (err == error.WaitHookAborted or err == error.OutOfMemory) return err;
             continue;
         };
-        try validateEpochs(c, req, reply.body);
+        try validateEpochs(c, alloc, opts, req, reply.body);
+        if (!c.conns.contains(key)) sessions.resetBroker(leader);
     }
     for (parts) |part| {
         if (part.cursor.validate_position and pending.get(part.cursor.leader).?.items.len != 0) continue;
@@ -3547,7 +3581,7 @@ fn fetchBroker(
     if (standalone_idle != null) {
         _ = c.groupRemainingMs() catch return error.FetchIdleExpired;
     }
-    const ready = if (opts.group != null) try validateFetchPositions(c, sessions, alloc, opts.topic, parts) else parts;
+    const ready = if (opts.group != null) try validateFetchPositions(c, sessions, alloc, opts, parts) else parts;
     if (ready.len == 0) return outcomes;
     const key = client.Client.connKey(node, 0);
     if (c.conns.get(key) == null or c.conns.get(key).?.closed) sessions.resetBroker(node);
@@ -3623,6 +3657,207 @@ fn fetchBroker(
     };
 }
 
+test "fetch diverging_epoch truncates under a reset policy and fails without one" {
+    const alloc = std.testing.allocator;
+    var c: client.Client = undefined;
+    const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+    c.cfg = &cfg;
+
+    var e = Encoder.init(alloc);
+    defer e.deinit();
+    try e.i32v(0);
+    try e.i16v(0);
+    try e.i32v(0);
+    try e.compactArrayLen(1);
+    try e.compactString("t");
+    try e.compactArrayLen(1);
+    try e.i32v(0);
+    try e.i16v(0);
+    try e.i64v(5);
+    try e.i64v(5);
+    try e.i64v(0);
+    try e.compactArrayLen(0);
+    try e.i32v(-1);
+    try e.compactBytes(null);
+    // CurrentLeader (tag 1) precedes DivergingEpoch to cover field skipping.
+    try e.uvarint(2);
+    try e.uvarint(1);
+    try e.uvarint(9);
+    try e.i32v(1);
+    try e.i32v(2);
+    try e.tagBuffer();
+    try e.uvarint(0);
+    try e.uvarint(13);
+    try e.i32v(2);
+    try e.i64v(1);
+    try e.tagBuffer();
+    try e.tagBuffer();
+    try e.tagBuffer();
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var scratch: std.Io.Writer.Allocating = .init(alloc);
+    defer scratch.deinit();
+    var count: u64 = 0;
+    var progress = false;
+    for ([_]Options.Start{ .earliest, .latest, .offset }) |start| {
+        var cursor: Cursor = .{ .pidx = 0, .leader = 1, .offset = 3, .emitted = 3, .committed = 2 };
+        const parts = [_]FetchPart{.{ .pidx = 0, .cursor = &cursor }};
+        var outcomes = [_]FetchOutcome{.retry};
+        const result = decodeFetch(&c, alloc, .{ .topic = "t", .start = start }, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress, null);
+        if (start == .offset) {
+            try std.testing.expectError(error.FetchFailed, result);
+            try std.testing.expectEqual(@as(i64, 3), cursor.offset);
+            continue;
+        }
+        _ = try result;
+        try std.testing.expectEqual(FetchOutcome.offset_reset, outcomes[0]);
+        try std.testing.expectEqual(@as(i64, 1), cursor.offset);
+        try std.testing.expectEqual(@as(i32, 2), cursor.position_epoch);
+        try std.testing.expectEqual(@as(?i64, null), pendingCommit(cursor));
+    }
+
+    // An older epoch ending past the position is not truncation.
+    var cursor: Cursor = .{ .pidx = 0, .leader = 1, .offset = 1, .position_epoch = 5 };
+    const parts = [_]FetchPart{.{ .pidx = 0, .cursor = &cursor }};
+    var outcomes = [_]FetchOutcome{.retry};
+    _ = try decodeFetch(&c, alloc, .{ .topic = "t", .start = .offset }, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress, null);
+    try std.testing.expectEqual(FetchOutcome.offset_reset, outcomes[0]);
+    try std.testing.expectEqual(@as(i64, 1), cursor.offset);
+    try std.testing.expectEqual(@as(i32, 2), cursor.position_epoch);
+}
+
+test "epoch validation truncates or resets the position and fetches in the same round" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const MockBroker = struct {
+        fn readRequest(r: *std.Io.Reader, api: i16) !i32 {
+            const len = try r.takeInt(u32, .big);
+            try std.testing.expectEqual(api, try r.takeInt(i16, .big));
+            _ = try r.takeInt(i16, .big);
+            const corr = try r.takeInt(i32, .big);
+            try r.discardAll(len - 8);
+            return corr;
+        }
+
+        fn reply(w: *std.Io.Writer, e: *Encoder) !void {
+            try w.writeInt(u32, @intCast(e.written().len), .big);
+            try w.writeAll(e.written());
+            try w.flush();
+            e.reset();
+        }
+
+        fn begin(e: *Encoder, corr: i32) !void {
+            try e.i32v(corr);
+            try e.tagBuffer();
+            try e.i32v(0);
+        }
+
+        fn serve(peer: *std.Io.net.Stream, epoch: i32, end: i64) !void {
+            var rbuf: [256]u8 = undefined;
+            var wbuf: [256]u8 = undefined;
+            var r = peer.reader(io, &rbuf);
+            var w = peer.writer(io, &wbuf);
+            var e = Encoder.init(alloc);
+            defer e.deinit();
+
+            try begin(&e, try readRequest(&r.interface, protocol.api_key.offset_for_leader_epoch));
+            try e.compactArrayLen(1);
+            try e.compactString("t");
+            try e.compactArrayLen(1);
+            try e.i16v(0);
+            try e.i32v(0);
+            try e.i32v(epoch);
+            try e.i64v(end);
+            try e.tagBuffer();
+            try e.tagBuffer();
+            try e.tagBuffer();
+            try reply(&w.interface, &e);
+
+            if (end < 0) {
+                try begin(&e, try readRequest(&r.interface, protocol.api_key.list_offsets));
+                try e.compactArrayLen(1);
+                try e.compactString("t");
+                try e.compactArrayLen(1);
+                try e.i32v(0);
+                try e.i16v(0);
+                try e.i64v(-1);
+                try e.i64v(0);
+                try e.i32v(4);
+                try e.tagBuffer();
+                try e.tagBuffer();
+                try e.tagBuffer();
+                try reply(&w.interface, &e);
+            }
+
+            try begin(&e, try readRequest(&r.interface, protocol.api_key.fetch));
+            try e.i16v(0);
+            try e.i32v(0);
+            try e.compactArrayLen(1);
+            try e.compactString("t");
+            try e.compactArrayLen(1);
+            try e.i32v(0);
+            try e.i16v(0);
+            try e.i64v(5);
+            try e.i64v(5);
+            try e.i64v(0);
+            try e.compactArrayLen(0);
+            try e.i32v(-1);
+            try e.compactBytes(null);
+            try e.tagBuffer();
+            try e.tagBuffer();
+            try e.tagBuffer();
+            try reply(&w.interface, &e);
+        }
+    };
+
+    const Case = struct { epoch: i32, end: i64, offset: i64, position_epoch: i32 };
+    for ([_]Case{
+        .{ .epoch = 0, .end = 1, .offset = 1, .position_epoch = 0 },
+        .{ .epoch = -1, .end = -1, .offset = 0, .position_epoch = 4 },
+        .{ .epoch = 0, .end = 5, .offset = 3, .position_epoch = 0 },
+    }) |case| {
+        var env: std.process.Environ.Map = .init(alloc);
+        defer env.deinit();
+        const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+        var c = client.Client.init(alloc, io, &env, &cfg);
+        defer c.deinit();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        var server = try addr.listen(io, .{});
+        defer server.deinit(io);
+        try c.conns.ensureUnusedCapacity(alloc, 1);
+        const conn = try transport.connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), null, null);
+        conn.list_offsets_supported = true;
+        conn.epoch_lookup = true;
+        c.conns.putAssumeCapacity(client.Client.connKey(1, 0), conn);
+        var peer = try server.accept(io);
+        defer peer.close(io);
+        var job = try io.concurrent(MockBroker.serve, .{ &peer, case.epoch, case.end });
+        defer job.cancel(io) catch {};
+
+        var cursor: Cursor = .{ .pidx = 0, .leader = 1, .offset = 3, .committed = 3, .leader_epoch = 1, .position_epoch = 0, .validate_position = true, .position_source = .saved };
+        const parts = [_]FetchPart{.{ .pidx = 0, .cursor = &cursor }};
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var scratch: std.Io.Writer.Allocating = .init(alloc);
+        defer scratch.deinit();
+        var count: u64 = 0;
+        var progress = false;
+        var sessions: FetchSessions = .{};
+        defer sessions.deinit(alloc);
+        const outcomes = try fetchBroker(&c, &sessions, arena.allocator(), .{ .topic = "t", .group = "g", .start = .earliest }, .{ .node = 1 }, &parts, &out.writer, &scratch, &count, &progress, null);
+        try job.await(io);
+        try std.testing.expectEqual(FetchOutcome.success, outcomes[0]);
+        try std.testing.expect(!cursor.validate_position);
+        try std.testing.expectEqual(case.offset, cursor.offset);
+        try std.testing.expectEqual(case.position_epoch, cursor.position_epoch);
+        // A rewound position replaces the stale committed one.
+        try std.testing.expectEqual(if (case.offset == 3) @as(?i64, null) else case.offset, if (cursor.emitted == cursor.committed) null else cursor.emitted);
+    }
+}
+
 test "fetch request sends fetch.max.bytes and max.partition.fetch.bytes separately" {
     const alloc = std.testing.allocator;
     var cursors = [_]Cursor{
@@ -3665,6 +3900,51 @@ test "fetch request sends fetch.max.bytes and max.partition.fetch.bytes separate
             try d.tagBuffer();
         }
     }
+}
+
+test "fetch request sends the position epoch as last_fetched_epoch" {
+    const alloc = std.testing.allocator;
+    var cursors = [_]Cursor{
+        .{ .pidx = 0, .leader = 1, .offset = 10, .leader_epoch = 7, .position_epoch = 3 },
+        .{ .pidx = 1, .leader = 1, .offset = 20, .leader_epoch = 7 },
+    };
+    const parts = [_]FetchPart{
+        .{ .pidx = 0, .cursor = &cursors[0] },
+        .{ .pidx = 1, .cursor = &cursors[1] },
+    };
+    var e = Encoder.init(alloc);
+    defer e.deinit();
+    try encodeFetchBody(&e, .{ .topic = "t", .parts = &parts, .max_wait_ms = 0, .max_bytes = 1, .partition_max_bytes = 1, .isolation = .read_uncommitted });
+    var d = Decoder.init(e.written());
+    try d.skip(4 * 4 + 1 + 4 * 2);
+    _ = try d.compactArrayLen();
+    _ = try d.compactString();
+    _ = try d.compactArrayLen();
+    for ([_]i32{ 3, -1 }) |last_fetched_epoch| {
+        try d.skip(4 + 4 + 8);
+        try std.testing.expectEqual(last_fetched_epoch, try d.i32v());
+        try d.skip(8 + 4);
+        try d.tagBuffer();
+    }
+}
+
+const DivergingEpoch = struct { epoch: i32, end_offset: i64 };
+
+// Fetch partition tagged field 0; absent or negative means no divergence.
+fn divergingEpoch(d: *Decoder) !?DivergingEpoch {
+    var result: ?DivergingEpoch = null;
+    var fields = try d.uvarint();
+    while (fields > 0) : (fields -= 1) {
+        const tag = try d.uvarint();
+        const size = std.math.cast(usize, try d.uvarint()) orelse return error.Truncated;
+        const start = d.pos;
+        try d.skip(size);
+        if (tag != 0) continue;
+        var field = Decoder.init(d.data[start..d.pos]);
+        const point: DivergingEpoch = .{ .epoch = try field.i32v(), .end_offset = try field.i64v() };
+        if (point.epoch >= 0 and point.end_offset >= 0) result = point;
+    }
+    return result;
 }
 
 test "incremental fetch tracks changes, forgotten partitions, broker errors and close" {
@@ -3720,6 +4000,11 @@ test "incremental fetch tracks changes, forgotten partitions, broker errors and 
     _ = try decodeFetch(&c, alloc, opts, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress, reply);
     try std.testing.expectEqualSlices(FetchOutcome, &.{ .unchanged, .unchanged }, &outcomes);
 
+    cursors[0].position_epoch = 3;
+    const epoch_delta = try session.prepare(alloc, arena.allocator(), id, request);
+    try std.testing.expectEqual(@as(usize, 1), epoch_delta.parts.len);
+    try std.testing.expectEqual(parts[0].pidx, epoch_delta.parts[0].pidx);
+
     cursors[0].offset += 1;
     request.parts = parts[0..1];
     const delta = try session.prepare(alloc, arena.allocator(), id, request);
@@ -3737,7 +4022,8 @@ test "incremental fetch tracks changes, forgotten partitions, broker errors and 
     try std.testing.expectEqual(@as(i32, 1), try d.i32v());
     try std.testing.expectEqual(@as(i32, 2), try d.i32v());
     try std.testing.expectEqual(@as(i64, 8), try d.i64v());
-    try d.skip(16);
+    try std.testing.expectEqual(@as(i32, 3), try d.i32v());
+    try d.skip(12);
     try d.tagBuffer();
     try d.tagBuffer();
     try std.testing.expectEqual(@as(i64, 1), try d.compactArrayLen());
@@ -4190,7 +4476,7 @@ fn decodeFetch(
             }
             const preferred_read_replica = try d.i32v();
             const records = try d.compactBytes();
-            try d.tagBuffer();
+            const diverging = try divergingEpoch(&d);
             const partition_has_records = if (records) |blob| blob.len > 0 else false;
             has_records = has_records or partition_has_records;
             has_partition_error = has_partition_error or code != .none;
@@ -4214,6 +4500,7 @@ fn decodeFetch(
                     if (err != error.RetryFetch) return err;
                     continue;
                 };
+                c.vlog("partition {d}: offset out of range; reset to {d}", .{ pidx, part.cursor.offset });
                 outcomes[part_idx] = .offset_reset;
                 continue;
             }
@@ -4227,6 +4514,21 @@ fn decodeFetch(
                 }
                 c.setErr("fetch partition {d}: {s}", .{ pidx, code.name() });
                 return error.FetchFailed;
+            }
+            if (diverging) |point| {
+                outcomes[part_idx] = .retry;
+                if (node != part.cursor.leader) {
+                    _ = part.cursor.failPreferredReplica(node, c);
+                    continue;
+                }
+                if (point.end_offset >= part.cursor.offset) {
+                    // The leader lacks the fetched epoch but not the position; ask with one it has.
+                    part.cursor.position_epoch = point.epoch;
+                    outcomes[part_idx] = .offset_reset;
+                } else if (try handleTruncation(c, alloc, opts, part, point.epoch, point.end_offset)) {
+                    outcomes[part_idx] = .offset_reset;
+                }
+                continue;
             }
             if (preferred_read_replica >= 0) {
                 part.cursor.preferred_read_replica = preferred_read_replica;
@@ -4474,7 +4776,6 @@ fn resetOffset(c: *client.Client, alloc: std.mem.Allocator, opts: Options, curso
     try listOffsetsLeader(c, alloc, opts.topic, &part, start, opts.isolation);
     if (cursor.position_source == .saved) cursor.position_source = .saved_reset;
     cursor.hidden_records = false;
-    c.vlog("partition {d}: offset out of range; reset to {d}", .{ cursor.pidx, cursor.offset });
 }
 
 test "offset reset evicts the ListOffsets socket after timeout or EOF and reconnects" {
@@ -4584,6 +4885,7 @@ test "offset reset evicts the ListOffsets socket after timeout or EOF and reconn
         try resetOffset(&c, arena.allocator(), opts, &cursor, opts.start);
         try retry.await(io);
         try std.testing.expectEqual(@as(i64, reset_offset), cursor.offset);
+        try std.testing.expectEqual(@as(i32, 0), cursor.position_epoch);
     }
 }
 
