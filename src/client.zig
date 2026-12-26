@@ -2455,10 +2455,12 @@ pub const Client = struct {
 
     /// produceDrainReady, then retry anything it had to leave behind: with
     /// stdin quiet, nothing else would resend it before its delivery timeout.
+    /// A transaction's lost connections are left to normal delivery or abort.
     pub fn produceIdle(c: *Client, topic: []const u8) !bool {
         const waiting = try c.produceDrainReady(topic);
         for (c.outstanding.items) |o| {
             if (o.corr >= 0) {
+                if (c.txn_id != null) continue;
                 if (c.conns.get(o.ckey)) |conn| if (conn.responseStatus() != .failed) continue;
             }
             try c.produceDrain(topic);
