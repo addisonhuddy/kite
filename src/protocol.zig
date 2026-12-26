@@ -1505,6 +1505,13 @@ pub fn encodeRecordBatch(
     try e.raw(body_bytes);
 }
 
+pub fn resetRecordBatchProducer(batch: []u8, producer_id: i64, producer_epoch: i16, base_sequence: i32) void {
+    std.mem.writeInt(i64, batch[43..51], producer_id, .big);
+    std.mem.writeInt(i16, batch[51..53], producer_epoch, .big);
+    std.mem.writeInt(i32, batch[53..57], base_sequence, .big);
+    std.mem.writeInt(u32, batch[17..21], crc32c(batch[21..]), .big);
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

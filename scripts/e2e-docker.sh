@@ -5,10 +5,17 @@
 # Needs: docker, JDK 17+, a built zig-out/bin/kite (built here if missing).
 # Env: KITE_KAFKA_IMAGE (default apache/kafka:4.0.0),
 #      KITE_KAFKA_IMAGE_PRELOADED=1 to use an image already loaded into Docker,
+#      KITE_E2E_SHARD (core or transactions-groups; default all),
 #      KITE_E2E_TIMEOUT (broker readiness deadline, seconds; default 120),
 #      KITE_E2E_KEEP=1 to keep the container running for debugging.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+SHARD=${KITE_E2E_SHARD:-all}
+case "$SHARD" in
+    all|core|transactions-groups) ;;
+    *) echo "Invalid KITE_E2E_SHARD: $SHARD (expected all, core or transactions-groups)" >&2; exit 2 ;;
+esac
 
 IMAGE=${KITE_KAFKA_IMAGE:-apache/kafka:4.0.0}
 NAME=kite-e2e-kafka
@@ -72,12 +79,14 @@ while [ "$SECONDS" -lt "$deadline" ]; do
 done
 [ "$ready" -eq 1 ] || fail "readiness: broker did not answer kafka-topics --list within ${TIMEOUT}s"
 
+export BOOTSTRAP_SERVERS=127.0.0.1:9092
+[ -x zig-out/bin/kite ] || zig build
+
+if [ "$SHARD" != transactions-groups ]; then
+
 docker exec "$NAME" /opt/kafka/bin/kafka-topics.sh \
     --bootstrap-server localhost:9092 --create --topic "$TOPIC" \
     --partitions 1 --replication-factor 1 >/dev/null
-
-export BOOTSTRAP_SERVERS=127.0.0.1:9092
-[ -x zig-out/bin/kite ] || zig build
 
 zig-out/bin/kite topic create kite-quickstart
 printf 'older record\n' | zig-out/bin/kite produce kite-quickstart
@@ -1052,6 +1061,10 @@ zig-out/bin/kite topic delete -y "$TT" >/dev/null 2>&1 || true
 rm -f "$TERR"
 echo "PASS topic"
 
+fi
+
+if [ "$SHARD" != core ]; then
+
 echo "== transactional produce =="
 TXN_TOPIC=kite-txn-e2e
 zig-out/bin/kite topic delete -y --if-exists "$TXN_TOPIC" >/dev/null 2>&1 || true
@@ -1251,6 +1264,8 @@ GROUP_LOG=${KITE_GROUP_LOG_DIR:-$HOME/kite-group-e2e-$(date +%s)}
 mkdir -p "$GROUP_LOG"
 echo "group logs: $GROUP_LOG"
 python3 scripts/check-groups.py "$PWD/zig-out/bin/kite" "$GROUP_LOG"
+
+fi
 
 status=0
 echo "ok: e2e against $IMAGE"
