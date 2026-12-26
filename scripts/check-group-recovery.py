@@ -527,7 +527,7 @@ class Handler(socketserver.StreamRequestHandler):
                             time.sleep(0.05)
                     records = batch(1 if broker.delivered and broker.mode == "follow-fetch" else 0)
                     if broker.mode.startswith("epoch-"):
-                        records = batch(5)
+                        records = batch(3 if broker.mode == "epoch-divergent" else 5)
                     if split:
                         records = batch(broker.fetch_nodes.count(2) - 1)
                         if broker.mode not in ("healthy", "reset-fair") and broker.delivered and not (broker.mode == "follow-partition" and self.server.node == 1):
@@ -731,8 +731,8 @@ def check(mode):
             expected = [] if mode == "epoch-unknown" else [(b"example", 0, 1, 0)]
             assert broker.epoch_queries == expected, (broker.epoch_queries, result.stderr)
             if mode == "epoch-divergent":
-                assert result.returncode == 1 and "log truncation" in result.stderr, result.stderr
-                assert not rows and not broker.fetches and not broker.commits
+                assert result.returncode == 0 and [r["offset"] for r in rows] == [3], result.stderr
+                assert broker.offset_epochs == [(0, 4, 0)], broker.offset_epochs
             else:
                 assert result.returncode == 0 and [r["offset"] for r in rows] == [5], result.stderr
                 assert broker.offset_epochs == [(0, 6, 0)], broker.offset_epochs

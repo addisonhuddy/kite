@@ -58,7 +58,10 @@ Run again with `-o start` to read the replacement topic from the beginning.
 Group consumers commit the leader epoch of the last consumed batch. On
 resume and after leader changes, Kite checks known epochs when the broker
 supports OffsetForLeaderEpoch v4. If the epoch ends before the saved position,
-Kite stops so you can investigate log truncation before resetting the group.
+the log was truncated and Kite, like the Java consumer, resumes from the offset
+where that epoch ends. Records from there on may differ from, or repeat, ones
+already consumed. If the broker cannot name that offset, Kite resets to the
+beginning with `-o start`, or to the end otherwise. `-v` reports either case.
 If a topic is deleted and recreated while a group consumer is running, Kite
 resets cursors for the new topic ID instead of reusing or committing offsets
 from the replaced topic. Before releasing revoked partitions, Kite retries
