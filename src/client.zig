@@ -42,6 +42,10 @@ fn parsePort(port_text: []const u8) !u16 {
 pub const Partition = struct { index: i32, leader: i32, epoch: i32 = -1 };
 
 const ApiRange = struct { min: i16, max: i16 };
+const ApiVersions = struct {
+    ranges: std.AutoHashMapUnmanaged(i16, ApiRange) = .empty,
+    txn_version_max: i16 = 0,
+};
 
 pub const Retry = struct {
     started: ?std.Io.Timestamp = null,
@@ -130,6 +134,7 @@ pub const Client = struct {
     topic_id: [16]u8 = @splat(0),
     /// api_key -> negotiated range, from the last ApiVersions response
     api_ranges: std.AutoHashMapUnmanaged(i16, ApiRange),
+    txn_version_max: i16 = 0,
     ca: ?std.crypto.Certificate.Bundle,
     /// diagnostic detail for error messages
     err_ctx: [512]u8,
@@ -148,17 +153,19 @@ pub const Client = struct {
     producer_reset_pending: bool = false,
     /// Transactional produce state (null = non-transactional).
     txn_id: ?[]const u8 = null,
+    txn_v2: bool = false,
     txn_coordinator_node: i32 = -1,
     /// Partitions acknowledged by AddPartitionsToTxn in this transaction.
     txn_added_parts: std.AutoHashMapUnmanaged(i32, void) = .empty,
     /// Set once an AddPartitionsToTxn request has been sent on a coordinator
     /// connection, so error cleanup still aborts if the reply is lost.
     txn_add_attempted: bool = false,
+    txn_produce_state: enum { idle, attempted, acknowledged } = .idle,
     txn_produce_unsettled_until: ?std.Io.Timestamp = null,
     /// Active cancellation flag during EndTxn(commit) discovery/reconnect.
     txn_stop: ?*const std.atomic.Value(bool) = null,
     /// Set once any transactional RPC reports PRODUCER_FENCED or INVALID_PRODUCER_EPOCH,
-    /// so cleanup never sends KIP-360 InitProducerId after a replacement producer took over.
+    /// so cleanup does not send EndTxn after a replacement producer took over.
     txn_fenced: bool = false,
     /// Specific fencing error code reported by the broker, if known.
     txn_fence_code: ?protocol.ErrorCode = null,
@@ -421,8 +428,9 @@ pub const Client = struct {
 
     /// Negotiate APIs before SASL on every fresh connection.
     fn postConnect(c: *Client, conn: *Conn, role: ConnectionRole) !void {
-        var ranges = try c.apiVersions(conn);
-        defer ranges.deinit(c.alloc);
+        var versions = try c.apiVersions(conn);
+        defer versions.ranges.deinit(c.alloc);
+        const ranges = &versions.ranges;
         conn.fetch_by_id = preferredVersion(ranges.get(protocol.api_key.fetch), 13, 13) != null;
         conn.epoch_lookup = preferredVersion(ranges.get(protocol.api_key.offset_for_leader_epoch), 4, 4) != null;
         if (c.cfg.needsSasl()) {
@@ -451,15 +459,19 @@ pub const Client = struct {
             }
             return;
         }
-        std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
-        errdefer std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
+        std.mem.swap(@TypeOf(c.api_ranges), ranges, &c.api_ranges);
+        errdefer std.mem.swap(@TypeOf(c.api_ranges), ranges, &c.api_ranges);
         try c.requireVersion(protocol.api_key.metadata, protocol.version.metadata, "Metadata");
         // ListOffsets is optional and must be checked on the actual leader.
         conn.list_offsets_supported = c.checkVersion(protocol.api_key.list_offsets, protocol.version.list_offsets);
         if (role == .control or c.operation == .produce or c.operation == .consume)
             try c.requireCommandApis();
         // A fetch leader's capabilities must never gate coordinator requests.
-        if (role == .broker) std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
+        if (role == .broker) {
+            std.mem.swap(@TypeOf(c.api_ranges), ranges, &c.api_ranges);
+        } else {
+            c.txn_version_max = versions.txn_version_max;
+        }
     }
 
     fn requireCommandApis(c: *Client) !void {
@@ -583,7 +595,7 @@ pub const Client = struct {
 
     // -- ApiVersions ---------------------------------------------------------
 
-    fn apiVersions(c: *Client, conn: *Conn) !std.AutoHashMapUnmanaged(i16, ApiRange) {
+    fn apiVersions(c: *Client, conn: *Conn) !ApiVersions {
         const Ctx = struct {};
         const body = struct {
             fn f(e: *Encoder, _: Ctx) protocol.ProtoError!void {
@@ -594,8 +606,11 @@ pub const Client = struct {
         }.f;
         const resp = try c.sendRequestWire(c.alloc, conn, protocol.api_key.api_versions, protocol.version.api_versions, Ctx{}, body);
         defer c.alloc.free(resp.frame);
+        return c.parseApiVersions(resp.body);
+    }
 
-        var d = Decoder.init(resp.body);
+    fn parseApiVersions(c: *Client, body: []const u8) !ApiVersions {
+        var d = Decoder.init(body);
         const err_code = try d.i16v();
         if (err_code != 0) {
             c.setErr("ApiVersions: {s}", .{protocol.ErrorCode.name(@fromBackingInt(@intCast(err_code)))});
@@ -603,17 +618,44 @@ pub const Client = struct {
         }
         const n = try d.compactArrayLen();
         if (n < 0) return error.MalformedResponse;
-        var ranges: std.AutoHashMapUnmanaged(i16, ApiRange) = .empty;
-        errdefer ranges.deinit(c.alloc);
+        var versions: ApiVersions = .{};
+        errdefer versions.ranges.deinit(c.alloc);
         var i: i64 = 0;
         while (i < n) : (i += 1) {
             const k = try d.i16v();
             const mn = try d.i16v();
             const mx = try d.i16v();
             try d.tagBuffer();
-            try ranges.put(c.alloc, k, .{ .min = mn, .max = mx });
+            try versions.ranges.put(c.alloc, k, .{ .min = mn, .max = mx });
         }
-        return ranges;
+        _ = try d.i32v(); // throttle_time_ms
+        var tags = try d.uvarint();
+        var finalized_epoch: i64 = -1;
+        while (tags > 0) : (tags -= 1) {
+            const tag = try d.uvarint();
+            const size = std.math.cast(usize, try d.uvarint()) orelse return error.Overflow;
+            const start = d.pos;
+            try d.skip(size);
+            var field = Decoder.init(d.data[start..d.pos]);
+            switch (tag) {
+                1 => finalized_epoch = try field.i64v(), // FinalizedFeaturesEpoch
+                2 => { // FinalizedFeatures
+                    var count = try field.compactArrayLen();
+                    if (count < 0) return error.MalformedResponse;
+                    while (count > 0) : (count -= 1) {
+                        const name = (try field.compactString()) orelse return error.MalformedResponse;
+                        const max = try field.i16v();
+                        _ = try field.i16v(); // min_version_level
+                        try field.tagBuffer();
+                        if (std.mem.eql(u8, name, "transaction.version")) versions.txn_version_max = max;
+                    }
+                },
+                else => continue,
+            }
+            if (field.pos != field.data.len) return error.MalformedResponse;
+        }
+        if (finalized_epoch < 0) versions.txn_version_max = 0;
+        return versions;
     }
 
     pub fn checkVersion(c: *Client, key: i16, want: i16) bool {
@@ -1829,14 +1871,21 @@ pub const Client = struct {
     }
 
     /// Initialize a transactional producer: discover the transaction
-    /// coordinator and obtain a producer id + epoch via InitProducerId v4.
+    /// coordinator and obtain a producer id + epoch.
     pub fn initTransaction(c: *Client, txn_id: []const u8) !void {
         try c.requireVersion(protocol.api_key.find_coordinator, protocol.version.find_coordinator, "FindCoordinator");
-        try c.requireVersion(protocol.api_key.init_producer_id, protocol.version.init_producer_id, "InitProducerId");
-        try c.requireVersion(protocol.api_key.add_partitions_to_txn, protocol.version.add_partitions_to_txn, "AddPartitionsToTxn");
-        try c.requireVersion(protocol.api_key.end_txn, protocol.version.end_txn, "EndTxn");
+        c.txn_v2 = c.txn_version_max >= 2 and
+            c.checkVersion(protocol.api_key.init_producer_id, protocol.version.init_producer_id_tv2) and
+            c.checkVersion(protocol.api_key.produce, protocol.version.produce_tv2) and
+            c.checkVersion(protocol.api_key.end_txn, protocol.version.end_txn_tv2);
+        if (!c.txn_v2) {
+            try c.requireVersion(protocol.api_key.init_producer_id, protocol.version.init_producer_id, "InitProducerId");
+            try c.requireVersion(protocol.api_key.add_partitions_to_txn, protocol.version.add_partitions_to_txn, "AddPartitionsToTxn");
+            try c.requireVersion(protocol.api_key.produce, protocol.version.produce, "Produce");
+            try c.requireVersion(protocol.api_key.end_txn, protocol.version.end_txn, "EndTxn");
+        }
         c.txn_id = txn_id;
-        try c.initProducerIdTxn(txn_id, -1, -1);
+        try c.initProducerIdTxn(txn_id);
     }
 
     fn isFencedError(code: protocol.ErrorCode) bool {
@@ -1849,22 +1898,20 @@ pub const Client = struct {
         if (c.txn_fence_code == null) c.txn_fence_code = code;
     }
 
-    fn initProducerIdTxn(c: *Client, txn_id: []const u8, req_pid: i64, req_epoch: i16) !void {
-        const InitArgs = struct { id: []const u8, timeout_ms: i32, pid: i64, epoch: i16 };
+    fn initProducerIdTxn(c: *Client, txn_id: []const u8) !void {
+        const InitArgs = struct { id: []const u8, timeout_ms: i32 };
         const body = struct {
             fn f(e: *Encoder, args: InitArgs) protocol.ProtoError!void {
                 try e.compactString(args.id);
                 try e.i32v(args.timeout_ms); // transaction_timeout_ms
-                try e.i64v(args.pid); // producer_id (-1 for fresh, current for KIP-360 epoch bump)
-                try e.i16v(args.epoch); // producer_epoch
+                try e.i64v(-1); // producer_id
+                try e.i16v(-1); // producer_epoch
                 try e.tagBuffer();
             }
         }.f;
         const init_args: InitArgs = .{
             .id = txn_id,
             .timeout_ms = c.cfg.transaction_timeout_ms,
-            .pid = req_pid,
-            .epoch = req_epoch,
         };
         var retry: Retry = .{};
         while (true) {
@@ -1875,7 +1922,8 @@ pub const Client = struct {
                 c.setErr("InitProducerId (txn '{s}'): coordinator unreachable", .{txn_id});
                 return error.ProduceFailed;
             };
-            const resp = c.sendRequest(conn, protocol.api_key.init_producer_id, protocol.version.init_producer_id, init_args, body) catch {
+            const ver = if (c.txn_v2) protocol.version.init_producer_id_tv2 else protocol.version.init_producer_id;
+            const resp = c.sendRequest(conn, protocol.api_key.init_producer_id, ver, init_args, body) catch {
                 c.invalidateTxnCoordinator();
                 if (retry.pause(c)) continue;
                 c.setErr("InitProducerId (txn '{s}'): request failed", .{txn_id});
@@ -1892,6 +1940,7 @@ pub const Client = struct {
                 c.producer_id = pid;
                 c.producer_epoch = epoch;
                 c.producer_inited = true;
+                c.seqs.clearRetainingCapacity();
                 c.vlog("transactional producer '{s}': id={d} epoch={d}", .{ txn_id, pid, epoch });
                 return;
             }
@@ -1981,12 +2030,14 @@ pub const Client = struct {
     }
 
     pub fn hasActiveTxn(c: *const Client) bool {
-        return c.txn_id != null and c.producer_inited and (c.txn_added_parts.count() > 0 or c.txn_add_attempted);
+        return c.txn_id != null and c.producer_inited and
+            (c.txn_added_parts.count() > 0 or c.txn_add_attempted or c.txn_produce_state != .idle);
     }
 
     fn clearTxnState(c: *Client) void {
         c.txn_added_parts.clearRetainingCapacity();
         c.txn_add_attempted = false;
+        c.txn_produce_state = .idle;
         c.txn_produce_unsettled_until = null;
         c.txn_commit_dispatched = false;
     }
@@ -2000,7 +2051,7 @@ pub const Client = struct {
     }
 
     /// Commit (`commit=true`) or abort (`commit=false`) the active transaction.
-    /// No-op when no partitions were registered (or attempted) in the transaction.
+    /// No-op when no partition registration (TV1) or produce (TV2) was attempted.
     /// When `commit` is true and `stop` becomes set before the first commit
     /// request is dispatched, returns `error.Interrupted` so the caller can
     /// safely abort. Once a commit request has been dispatched, any lost or
@@ -2013,6 +2064,7 @@ pub const Client = struct {
     pub fn endTransaction(c: *Client, commit: bool, stop: ?*const std.atomic.Value(bool)) !void {
         if (!c.hasActiveTxn()) return;
         const txn_id = c.txn_id.?;
+        const ver = if (c.txn_v2) protocol.version.end_txn_tv2 else protocol.version.end_txn;
         const verb = if (commit) "commit" else "abort";
         const previous_deadline = c.group_deadline;
         defer c.group_deadline = previous_deadline;
@@ -2081,7 +2133,7 @@ pub const Client = struct {
             const resp = c.sendRequest(
                 conn,
                 protocol.api_key.end_txn,
-                protocol.version.end_txn,
+                ver,
                 protocol.EndTxn{
                     .txn_id = txn_id,
                     .producer_id = c.producer_id,
@@ -2103,7 +2155,7 @@ pub const Client = struct {
             };
             defer c.alloc.free(resp.frame);
             var d = Decoder.init(resp.body);
-            const code = protocol.endTxnResponse(&d) catch {
+            const result = protocol.endTxnResponse(&d, ver) catch {
                 c.invalidateTxnCoordinator();
                 if (commit) commit_ambiguous = true;
                 if (commit) if (stop) |s| if (s.load(.acquire)) return error.CommitOutcomeUnknown;
@@ -2115,9 +2167,14 @@ pub const Client = struct {
                     c.setErr("EndTxn ({s} '{s}'): malformed response", .{ verb, txn_id });
                 return error.ProduceFailed;
             };
+            const code = result.code;
             if (code == .none) {
                 c.clearTxnState();
-                if (!commit and unsettled) {
+                if (result.producer) |producer| {
+                    c.producer_id = producer.id;
+                    c.producer_epoch = producer.epoch;
+                    c.seqs.clearRetainingCapacity();
+                } else if (!commit and unsettled) {
                     std.debug.print("kite: warning: in-flight produce was unconfirmed before abort; if broker partition verification is disabled, check for hanging transactions with: kafka-transactions.sh --bootstrap-server <host:port> find-hanging --topic <topic> --partition <p> --max-transaction-timeout 0 (then abort --topic <topic> --partition <p> --start-offset <n>)\n", .{});
                 }
                 c.vlog("transaction '{s}' {s}", .{ txn_id, if (commit) "committed" else "aborted" });
@@ -2139,9 +2196,9 @@ pub const Client = struct {
                     return error.ProduceFailed;
                 }
             }
-            if (!commit and c.txn_added_parts.count() == 0 and code == .invalid_txn_state) {
-                // AddPartitionsToTxn was attempted but never opened a transaction on the broker.
-                c.txn_add_attempted = false;
+            const opened = if (c.txn_v2) c.txn_produce_state == .acknowledged else c.txn_added_parts.count() > 0;
+            if (!commit and !opened and code == .invalid_txn_state) {
+                c.clearTxnState();
                 return;
             }
             if (isCoordinatorError(code)) c.invalidateTxnCoordinator();
@@ -2201,7 +2258,7 @@ pub const Client = struct {
 
     /// Await responses for every already-dispatched Produce request using one
     /// absolute deadline per response. Returns true if any Produce outcome
-    /// could not be confirmed (caller must abort via KIP-360 epoch bump).
+    /// could not be confirmed (TV1 cannot fence it atomically on abort).
     fn settleProduceBeforeAbort(c: *Client) bool {
         var unsettled = c.txn_produce_unsettled_until != null;
         for (c.outstanding.items) |*o| {
@@ -2317,7 +2374,7 @@ pub const Client = struct {
         sets: []const []const protocol.Record,
     ) !void {
         try c.ensureProducerId();
-        if (c.txn_id != null) {
+        if (c.txn_id != null and !c.txn_v2) {
             var new_parts: std.ArrayListUnmanaged(i32) = .empty;
             defer new_parts.deinit(c.alloc);
             for (parts) |pi| {
@@ -2896,7 +2953,8 @@ pub const Client = struct {
         }
 
         var head = Encoder.init(c.alloc);
-        try protocol.encodeRequestHeader(&head, protocol.api_key.produce, protocol.version.produce, true, "kite");
+        const ver = if (c.txn_v2) protocol.version.produce_tv2 else protocol.version.produce;
+        try protocol.encodeRequestHeader(&head, protocol.api_key.produce, ver, true, "kite");
         try head.compactString(c.txn_id); // transactional_id
         try head.i16v(-1); // acks=all
         try head.i32v(produce_timeout_ms);
@@ -2922,6 +2980,7 @@ pub const Client = struct {
         try keep.append(c.alloc, tail);
         try parts.append(c.alloc, keep.items[keep.items.len - 1].written());
 
+        if (c.txn_v2 and c.txn_produce_state == .idle) c.txn_produce_state = .attempted;
         try transport.sendv(conn, parts.items);
         return protocol.lastCorrelationId();
     }
@@ -2997,6 +3056,8 @@ pub const Client = struct {
                 const message = try d.compactString();
                 try d.tagBuffer(); // partition tags
                 try results.put(c.alloc, pidx, .{ .code = code, .message = message, .base_offset = base_offset });
+                if (c.txn_v2 and (code == .none or code == .duplicate_sequence_number))
+                    c.txn_produce_state = .acknowledged;
                 if (c.txn_id != null) c.recordFenced(code);
             }
             try d.tagBuffer(); // topic tags
@@ -3952,6 +4013,199 @@ test "group APIs check versions lazily and coordinator cache is group scoped" {
     try std.testing.expect(Client.isCoordinatorError(.not_coordinator));
     try std.testing.expect(Client.isCoordinatorError(.coordinator_not_available));
     try std.testing.expect(!Client.isCoordinatorError(.group_authorization_failed));
+}
+
+test "transaction negotiation and epoch fencing on the wire" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const keys = protocol.api_key;
+    const Case = struct {
+        tv2: bool,
+        commit: bool,
+        new_apis: bool = false,
+        feature_level: ?i16 = null,
+        end_code: protocol.ErrorCode = .none,
+    };
+    const Broker = struct {
+        fn reply(peer: std.Io.net.Stream, corr: i32, body: []const u8, header_tags: bool) !void {
+            var buf: [256]u8 = undefined;
+            var writer = peer.writer(io, &buf);
+            try writer.interface.writeInt(u32, @intCast(body.len + 4 + @as(usize, @intFromBool(header_tags))), .big);
+            try writer.interface.writeInt(i32, corr, .big);
+            if (header_tags) try writer.interface.writeByte(0);
+            try writer.interface.writeAll(body);
+            try writer.interface.flush();
+        }
+
+        fn request(reader: *std.Io.Reader, buf: []u8, key: i16, ver: i16, corr: i32) !Decoder {
+            const n = try reader.takeInt(u32, .big);
+            const frame = buf[0..n];
+            try reader.readSliceAll(frame);
+            var d = Decoder.init(frame);
+            try std.testing.expectEqual(key, try d.i16v());
+            try std.testing.expectEqual(ver, try d.i16v());
+            try std.testing.expectEqual(corr, try d.i32v());
+            try d.skip(@intCast(try d.i16v())); // client ID
+            try d.tagBuffer();
+            return d;
+        }
+
+        fn txnResponse(e: *Encoder, code: protocol.ErrorCode, producer: ?protocol.ProducerIdentity) !void {
+            e.reset();
+            try e.i32v(0);
+            try e.i16v(@backingInt(code));
+            if (producer) |p| {
+                try e.i64v(p.id);
+                try e.i16v(p.epoch);
+            }
+            try e.tagBuffer();
+        }
+
+        fn apiVersions(e: *Encoder, ca: Case) !void {
+            e.reset();
+            const new_apis = ca.tv2 or ca.new_apis;
+            const apis = [_][2]i16{
+                .{ keys.metadata, 12 },
+                .{ keys.find_coordinator, 6 },
+                .{ keys.init_producer_id, if (new_apis) 5 else 4 },
+                .{ keys.produce, if (new_apis) 12 else 11 },
+                .{ keys.end_txn, if (new_apis) 5 else 4 },
+                .{ keys.add_partitions_to_txn, 3 },
+            };
+            try e.i16v(0);
+            const advertised = apis[0 .. apis.len - @as(usize, @intFromBool(ca.tv2))];
+            try e.compactArrayLen(advertised.len);
+            for (advertised) |api| {
+                try e.i16v(api[0]);
+                try e.i16v(0);
+                try e.i16v(api[1]);
+                try e.tagBuffer();
+            }
+            try e.i32v(0);
+            const level = ca.feature_level orelse return e.tagBuffer();
+            var features = Encoder.init(alloc);
+            defer features.deinit();
+            try features.compactArrayLen(1);
+            try features.compactString("transaction.version");
+            try features.i16v(level);
+            try features.i16v(0);
+            try features.tagBuffer();
+            try e.uvarint(3); // tagged fields
+            try e.uvarint(1); // FinalizedFeaturesEpoch
+            try e.uvarint(8);
+            try e.i64v(1);
+            try e.uvarint(2); // FinalizedFeatures
+            try e.uvarint(features.written().len);
+            try e.raw(features.written());
+            try e.uvarint(3); // ZkMigrationReady
+            try e.uvarint(1);
+            try e.boolean(true);
+        }
+    };
+
+    const cases: []const Case = &.{
+        .{ .tv2 = true, .commit = true, .feature_level = 2 },
+        .{ .tv2 = true, .commit = false, .feature_level = 3 },
+        .{ .tv2 = true, .commit = false, .end_code = .invalid_txn_state, .feature_level = 2 },
+        .{ .tv2 = false, .commit = true },
+        .{ .tv2 = false, .commit = true, .feature_level = 2 },
+        .{ .tv2 = false, .commit = true, .new_apis = true },
+        .{ .tv2 = false, .commit = true, .new_apis = true, .feature_level = 0 },
+        .{ .tv2 = false, .commit = false },
+    };
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+    var body = Encoder.init(alloc);
+    defer body.deinit();
+
+    for (cases) |ca| {
+        var c = Client.init(alloc, io, &env, &cfg);
+        defer c.deinit();
+        const coord_conn = try transport.connect(io, alloc, &env, "127.0.0.1", port, null, null);
+        try c.conns.put(alloc, Client.connKey(1, Client.txn_coord_slot), coord_conn);
+        c.txn_coordinator_node = 1;
+        const coord_peer = try server.accept(io);
+        defer coord_peer.close(io);
+        var coord_buf: [512]u8 = undefined;
+        var coord_reader = coord_peer.reader(io, &coord_buf);
+        var req: [512]u8 = undefined;
+
+        const produce_key = Client.connKey(1, 0);
+        const produce_conn = try transport.connect(io, alloc, &env, "127.0.0.1", port, null, null);
+        try c.conns.put(alloc, produce_key, produce_conn);
+        const produce_peer = try server.accept(io);
+        defer produce_peer.close(io);
+        try c.partitions.append(alloc, .{ .index = 0, .leader = 1 });
+
+        var corr = protocol.lastCorrelationId() + 1;
+        try Broker.apiVersions(&body, ca);
+        const response = body.written();
+        try std.testing.expectError(error.Truncated, c.parseApiVersions(response[0 .. response.len - 1]));
+        try Broker.reply(coord_peer, corr, body.written(), false);
+        try c.postConnect(coord_conn, .control);
+        _ = try Broker.request(&coord_reader.interface, &req, keys.api_versions, 3, corr);
+        try std.testing.expectEqual(ca.feature_level orelse 0, c.txn_version_max);
+
+        corr += 1;
+        try Broker.txnResponse(&body, .none, .{ .id = 7, .epoch = 2 });
+        try Broker.reply(coord_peer, corr, body.written(), true);
+        try c.initTransaction("txn");
+        _ = try Broker.request(&coord_reader.interface, &req, keys.init_producer_id, if (ca.tv2) 5 else 4, corr);
+        try std.testing.expect(!c.hasActiveTxn());
+        try c.endTransaction(false, null);
+        try std.testing.expectEqual(corr, protocol.lastCorrelationId());
+
+        corr += 1;
+        if (!ca.tv2) {
+            const add_ok = "\x00\x00\x00\x00\x02\x06topic\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+            try Broker.reply(coord_peer, corr, add_ok, true);
+            corr += 1;
+        }
+        const records: []const []const protocol.Record = &.{&.{.{ .value = "value" }}};
+        try c.produceEnqueue("topic", &.{0}, records);
+        if (!ca.tv2) _ = try Broker.request(&coord_reader.interface, &req, keys.add_partitions_to_txn, 3, corr - 1);
+        var produce_buf: [512]u8 = undefined;
+        var produce_reader = produce_peer.reader(io, &produce_buf);
+        var produce = try Broker.request(&produce_reader.interface, &req, keys.produce, if (ca.tv2) 12 else 11, corr);
+        try std.testing.expectEqualStrings("txn", (try produce.compactString()).?);
+        try std.testing.expect(c.hasActiveTxn());
+        try std.testing.expectEqual(if (ca.tv2) @as(u32, 0) else 1, c.txn_added_parts.count());
+        try std.testing.expectEqual(1, c.seqs.get(0).?.next);
+
+        if (ca.commit) {
+            body.reset();
+            try encodeProduceResponse(&body, 0, .none, 0);
+            try Broker.reply(produce_peer, corr, body.written(), true);
+            try c.produceDrain("topic");
+            try std.testing.expectEqual(1, c.acked_records);
+        } else {
+            c.dropConn(produce_key);
+            try std.testing.expect(c.txn_produce_unsettled_until != null);
+        }
+
+        corr += 1;
+        const new_identity: protocol.ProducerIdentity = .{ .id = 9, .epoch = 3 };
+        try Broker.txnResponse(&body, ca.end_code, if (!ca.tv2) null else if (ca.end_code == .none) new_identity else .{ .id = -1, .epoch = -1 });
+        try Broker.reply(coord_peer, corr, body.written(), true);
+        try c.endTransaction(ca.commit, null);
+        var end_txn = try Broker.request(&coord_reader.interface, &req, keys.end_txn, if (ca.tv2) 5 else 4, corr);
+        try std.testing.expectEqualStrings("txn", (try end_txn.compactString()).?);
+        try std.testing.expectEqual(7, try end_txn.i64v());
+        try std.testing.expectEqual(2, try end_txn.i16v());
+        try std.testing.expectEqual(ca.commit, try end_txn.boolean());
+        try std.testing.expectEqual(corr, protocol.lastCorrelationId());
+        const bumped = ca.tv2 and ca.end_code == .none;
+        try std.testing.expectEqual(if (bumped) @as(i64, 9) else 7, c.producer_id);
+        try std.testing.expectEqual(if (bumped) @as(i16, 3) else 2, c.producer_epoch);
+        try std.testing.expectEqual(if (bumped) @as(u32, 0) else 1, c.seqs.count());
+        try std.testing.expect(!c.hasActiveTxn());
+        try std.testing.expectEqual(null, c.txn_produce_unsettled_until);
+    }
 }
 
 test "abort treats fenced producer as already aborted by broker while commit still fails" {
