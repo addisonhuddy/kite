@@ -5,6 +5,7 @@ const yaml = @import("yaml.zig");
 
 pub const SecurityProtocol = enum { plaintext, ssl, sasl_ssl, sasl_plaintext };
 pub const SaslMechanism = enum { plain, scram_sha_256, scram_sha_512, oauthbearer };
+pub const GroupProtocol = enum { consumer, classic };
 
 pub const max_fetch_bytes: usize = transport.max_response_len - (1 << 20);
 
@@ -23,6 +24,8 @@ pub const Config = struct {
     fetch_max_bytes: usize = 8 << 20,
     fetch_max_wait_ms: u64 = 500,
     client_rack: []const u8 = "",
+    group_protocol: GroupProtocol = .consumer,
+    group_instance_id: ?[]const u8 = null,
     /// Idempotent produce: InitProducerId handshake + per-partition sequence
     /// numbers so broker-side retries/dedup can never duplicate records.
     enable_idempotence: bool = true,
@@ -108,6 +111,8 @@ pub const Key = enum {
     fetch_max_bytes,
     fetch_max_wait_ms,
     client_rack,
+    group_protocol,
+    group_instance_id,
     enable_idempotence,
     allow_auto_create_topics,
     transaction_timeout_ms,
@@ -141,6 +146,8 @@ pub const key_names = std.EnumArray(Key, []const u8).init(.{
     .fetch_max_bytes = "fetch.max.bytes",
     .fetch_max_wait_ms = "fetch.max.wait.ms",
     .client_rack = "client.rack",
+    .group_protocol = "group.protocol",
+    .group_instance_id = "group.instance.id",
     .enable_idempotence = "enable.idempotence",
     .allow_auto_create_topics = "allow.auto.create.topics",
     .transaction_timeout_ms = "transaction.timeout.ms",
@@ -176,6 +183,8 @@ pub fn valueString(cfg: *const Config, alloc: std.mem.Allocator, key: Key) ![]co
         .fetch_max_bytes => return fmtInt(alloc, cfg.fetch_max_bytes),
         .fetch_max_wait_ms => return fmtInt(alloc, cfg.fetch_max_wait_ms),
         .client_rack => return cfg.client_rack,
+        .group_protocol => return @tagName(cfg.group_protocol),
+        .group_instance_id => return cfg.group_instance_id orelse "",
         .enable_idempotence => return if (cfg.enable_idempotence) "true" else "false",
         .allow_auto_create_topics => return if (cfg.allow_auto_create_topics) "true" else "false",
         .transaction_timeout_ms => return fmtInt(alloc, @intCast(cfg.transaction_timeout_ms)),
@@ -334,6 +343,8 @@ const env_keys = [_][2][]const u8{
     .{ "SSL_TRUSTSTORE_LOCATION", "ssl.truststore.location" },
     .{ "SSL_KEYSTORE_LOCATION", "ssl.keystore.location" },
     .{ "SSL_KEYSTORE_KEY", "ssl.keystore.key" },
+    .{ "GROUP_PROTOCOL", "group.protocol" },
+    .{ "GROUP_INSTANCE_ID", "group.instance.id" },
 };
 
 fn overriddenByEnv(env: *std.process.Environ.Map, key: []const u8) bool {
@@ -486,7 +497,7 @@ fn sortedClusterNames(alloc: std.mem.Allocator, doc: Doc) error{OutOfMemory}![][
     var names: std.ArrayListUnmanaged([]const u8) = .empty;
     var it = doc.clusters.iterator();
     while (it.next()) |e| try names.append(alloc, e.key_ptr.*);
-    std.mem.sort([]const u8, names.items, {}, struct {
+    std.sort.heap([]const u8, names.items, {}, struct {
         fn lt(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.order(u8, a, b) == .lt;
         }
@@ -720,6 +731,17 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
                 warn("fetch.max.wait.ms '{f}' is too close to socket timeout; using default", .{term.escaped(val)});
                 cfg.fetch_max_wait_ms = 500;
             }
+        },
+        .group_protocol => cfg.group_protocol = std.meta.stringToEnum(GroupProtocol, val) orelse {
+            warn("invalid group.protocol '{f}' ignored (want consumer or classic)", .{term.escaped(val)});
+            return;
+        },
+        .group_instance_id => {
+            if (val.len == 0) {
+                warn("empty group.instance.id ignored", .{});
+                return;
+            }
+            cfg.group_instance_id = try alloc.dupe(u8, val);
         },
         .enable_idempotence => if (std.ascii.eqlIgnoreCase(val, "true")) {
             cfg.enable_idempotence = true;
@@ -1055,6 +1077,23 @@ test "origins track the highest-precedence writer" {
     try std.testing.expectEqualStrings("from-env", cfg.sasl_username.?);
     try applyKey(&cfg, arena.allocator(), &src, .flag, "bootstrap.servers", "h:1");
     try std.testing.expectEqual(Origin.flag, src.origins.get(.bootstrap_servers));
+}
+
+test "group config defaults to consumer and accepts static classic membership" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg: Config = .{ .bootstrap_servers = &.{} };
+    var source: Source = .{};
+    try std.testing.expectEqual(GroupProtocol.consumer, cfg.group_protocol);
+    try std.testing.expectEqual(@as(?[]const u8, null), cfg.group_instance_id);
+    try applyKey(&cfg, a, &source, .file, "group.protocol", "classic");
+    try applyKey(&cfg, a, &source, .file, "group.instance.id", "worker-1");
+    try applyKey(&cfg, a, &source, .env, "group.protocol", "invalid");
+    try applyKey(&cfg, a, &source, .env, "group.instance.id", "");
+    try std.testing.expectEqualStrings("classic", try valueString(&cfg, a, .group_protocol));
+    try std.testing.expectEqualStrings("worker-1", try valueString(&cfg, a, .group_instance_id));
+    try std.testing.expectEqual(Origin.file, source.origins.get(.group_protocol));
 }
 
 test "allow.auto.create.topics defaults to true and tracks valid overrides" {

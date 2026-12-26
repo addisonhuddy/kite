@@ -80,6 +80,9 @@ _kite() {
             _arguments -s $shared $broker \
                 '--format=[record shape]:format:(value tsv json)' \
                 '(-g --group)'{-g,--group}'[join consumer group]:group:' \
+                '--group-protocol=[consumer group protocol]:mode:(consumer classic)' \
+                '--group-instance-id=[static group member ID]:id:' \
+                '--regex=[subscribe to matching topic names]:pattern:' \
                 '(-o --offset)-o+[start, end, N, -N, or a lookback like 5m]:offset:(start end)' \
                 '(-o --offset)--offset=[start, end, N, -N, or a lookback like 5m]:offset:(start end)' \
                 '--partition[read one partition]:partition:' \

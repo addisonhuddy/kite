@@ -80,6 +80,27 @@ wait and the RPC timeout are independent of `--idle`. When the idle window
 expires, Kite stops fetching, flushes output, commits progress, and leaves the
 group. It does not make a final Fetch after the idle window.
 
+## Group subscriptions and membership
+
+Use comma-separated topic names or a full-topic-name regex with `--group`:
+
+```sh
+kite consume --group audit --offset start login,logout
+kite consume --group audit --regex '^audit-(login|logout)$'
+kite consume --group audit --group-protocol classic --group-instance-id worker-1 login
+```
+
+Kite defaults to the `consumer` protocol and falls back to `classic` if the
+broker does not support the consumer heartbeat. Select either mode with
+`--group-protocol` or the `group.protocol` config key. Classic groups use
+Kafka's range assignor and match regex subscriptions against non-internal
+topic names locally; use `--format json` to include the topic on each record.
+
+Use `--group-instance-id` or `group.instance.id` to give each member a stable,
+unique ID. On clean shutdown, a classic static member does not leave the
+group; restart it with the same ID before its session expires. A static
+`consumer` member sends Kafka's static-member leave heartbeat instead.
+
 ## Group offsets
 
 When a transaction is updating a group's offsets, `kite consume -g GROUP` waits
