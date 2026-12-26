@@ -154,16 +154,20 @@ printf 'enable.idempotence=false\n' >"$TMP/stream.properties"
 stream_fixture | (ulimit -v 131072; exec timeout 60s zig-out/bin/kite produce \
     --config "$TMP/stream.properties" --format value "$WIDE_TOPIC") \
     || fail "stream-produce: in-flight batches exceeded the memory limit"
-timeout 60s zig-out/bin/kite consume -B --idle 2s --format value "$WIDE_TOPIC" | python3 -c '
+timeout 60s zig-out/bin/kite consume -B --idle 2s --json "$WIDE_TOPIC" | python3 -c '
+import json
 import sys
-tail = b"x" * (32768 - 5) + b"\n"
-next_record = list(range(16))
+tail = "x" * (32768 - 5)
+last_record = {}
+seen = set()
 for line in sys.stdin.buffer:
-    i = int(line[:5])
-    partition = i % 16
-    assert i == next_record[partition] and line[5:] == tail, i
-    next_record[partition] += 16
-assert sorted(next_record) == list(range(5000, 5016)), next_record
+    row = json.loads(line)
+    partition, value = row["partition"], row["value"]
+    i = int(value[:5])
+    assert i > last_record.get(partition, -1) and i not in seen and value[5:] == tail, i
+    last_record[partition] = i
+    seen.add(i)
+assert seen == set(range(5000)) and set(last_record) == set(range(16))
 ' || fail "stream-produce: missing, corrupt, or out-of-order records across 16 partitions"
 echo "PASS stream-produce: 16 partitions with idempotence disabled under a 128 MiB limit"
 
@@ -753,8 +757,9 @@ until grep -q '"value":"before-1"' "$TMP/follow.json"; do
     sleep 0.1
 done
 zig-out/bin/kite topic update --partitions 4 "$FOLLOW_TOPIC" >/dev/null
-# Unkeyed records round-robin, so all four partitions receive one record.
-printf '%s\n' after-0 after-1 after-2 after-3 | zig-out/bin/kite produce --format value "$FOLLOW_TOPIC"
+# Force one record per batch so sticky routing visits every partition.
+printf 'batch.size=1\n' >"$TMP/follow-produce.properties"
+printf '%s\n' after-0 after-1 after-2 after-3 | zig-out/bin/kite produce --config "$TMP/follow-produce.properties" --format value "$FOLLOW_TOPIC"
 wait "$FOLLOW_PID" || fail "follow: did not read all records after expansion: $(<"$TMP/follow.err")"
 unset FOLLOW_PID
 for p in 0 1 2 3; do
