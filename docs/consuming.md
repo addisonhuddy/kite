@@ -69,12 +69,16 @@ not stall. If fencing, a failed revoke commit, or an exit-time drain leaves
 uncommitted offsets unrecovered, Kite reports a commit failure instead of
 exiting 0.
 
-With `--group` and `--idle`, Kite snapshots end offsets before the first
-assignment starts the idle clock. If assignment setup uses up the window before
-any Fetch is sent, Kite makes a bounded zero-wait check for queued records below
-those offsets. Records at or beyond the snapshot are left for a later read.
-If a partition has no usable snapshot, Kite skips its fallback check and warns
-on stderr that queued records were deferred.
+With `--group` and `--idle`, startup has a separate budget of up to 45 seconds
+to join, reconcile the assignment, resolve offsets, and complete the first
+normal Fetch for each assigned partition. An explicitly empty assignment starts
+the idle clock immediately. Terminal startup errors, including running out of
+the startup budget, exit nonzero.
+
+After startup, only emitted records reset the idle clock. The broker's Fetch
+wait and the RPC timeout are independent of `--idle`. When the idle window
+expires, Kite stops fetching, flushes output, commits progress, and leaves the
+group. It does not make a final Fetch after the idle window.
 
 ## Group offsets
 
