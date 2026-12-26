@@ -42,14 +42,17 @@ pub const version = struct {
     pub const api_versions: i16 = 3;
     pub const metadata: i16 = 12;
     pub const produce: i16 = 11;
+    pub const produce_tv2: i16 = 12;
     pub const fetch: i16 = 12;
     pub const list_offsets: i16 = 8;
     pub const sasl_handshake: i16 = 1;
     pub const sasl_authenticate: i16 = 2;
     pub const init_producer_id: i16 = 4;
+    pub const init_producer_id_tv2: i16 = 5;
     pub const offset_for_leader_epoch: i16 = 4;
     pub const add_partitions_to_txn: i16 = 3;
     pub const end_txn: i16 = 4;
+    pub const end_txn_tv2: i16 = 5;
     pub const create_topics: i16 = 7;
     pub const delete_topics: i16 = 6;
     pub const create_partitions: i16 = 3;
@@ -718,11 +721,20 @@ pub fn endTxnRequest(e: *Encoder, req: EndTxn) ProtoError!void {
     try e.tagBuffer();
 }
 
-pub fn endTxnResponse(d: *Decoder) ProtoError!ErrorCode {
+pub const ProducerIdentity = struct {
+    id: i64,
+    epoch: i16,
+};
+
+pub fn endTxnResponse(d: *Decoder, ver: i16) ProtoError!struct { code: ErrorCode, producer: ?ProducerIdentity } {
     _ = try d.i32v(); // throttle_time_ms
     const code: ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
+    const producer: ?ProducerIdentity = if (ver >= version.end_txn_tv2)
+        .{ .id = try d.i64v(), .epoch = try d.i16v() }
+    else
+        null;
     try d.tagBuffer();
-    return code;
+    return .{ .code = code, .producer = producer };
 }
 
 pub const Coordinator = struct {
@@ -1960,6 +1972,26 @@ test "transactional wire requests and responses" {
     try etr.i16v(@backingInt(ErrorCode.producer_fenced));
     try etr.tagBuffer();
     var etrd = Decoder.init(etr.written());
-    try std.testing.expectEqual(ErrorCode.producer_fenced, try endTxnResponse(&etrd));
+    const v4 = try endTxnResponse(&etrd, version.end_txn);
+    try std.testing.expectEqual(ErrorCode.producer_fenced, v4.code);
+    try std.testing.expectEqual(null, v4.producer);
     try std.testing.expectEqual(etrd.data.len, etrd.pos);
+}
+
+test "EndTxn v5 response decodes the new producer identity before tagged fields" {
+    const bytes = [_]u8{
+        0, 0, 0, 5, // throttle time
+        0, 0, // error code
+        0, 0, 0, 0, 0, 0, 1, 2, // producer ID
+        0, 3, // producer epoch
+        1, 0, 1, 42, // one unknown tag
+    };
+    var d = Decoder.init(&bytes);
+    const result = try endTxnResponse(&d, version.end_txn_tv2);
+    try std.testing.expectEqual(ErrorCode.none, result.code);
+    try std.testing.expectEqual(ProducerIdentity{ .id = 258, .epoch = 3 }, result.producer.?);
+    try std.testing.expectEqual(bytes.len, d.pos);
+
+    d = Decoder.init(bytes[0..15]);
+    try std.testing.expectError(error.Truncated, endTxnResponse(&d, version.end_txn_tv2));
 }

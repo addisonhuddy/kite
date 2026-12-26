@@ -82,7 +82,7 @@ Diagnostics and summaries go to stderr. `-o start` reads existing records;
 | `kite update [VERSION]` | Update the installed binary. |
 
 Run `kite --help` for commands and `kite --version` for the installed version.
-Kite supports PLAINTEXT, TLS, and SASL (PLAIN and SCRAM-SHA-256/512); use [wing](https://github.com/addisonhuddy/wing) for Confluent Schema Registry with JSON Schema.
+Kite supports PLAINTEXT, TLS (including mutual TLS), and SASL (PLAIN, SCRAM-SHA-256/512, and OAUTHBEARER); use [wing](https://github.com/addisonhuddy/wing) for Confluent Schema Registry with JSON Schema.
 
 ## Documentation
 
