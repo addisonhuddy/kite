@@ -8,7 +8,7 @@ const Node = union(enum) {
     end,
     concat: [2]usize,
     either: [2]usize,
-    repeat: struct { child: usize, kind: u8 },
+    repeat: struct { child: usize, min: usize, max: ?usize },
 };
 
 const Parser = struct {
@@ -48,13 +48,48 @@ const Parser = struct {
         while (p.peek()) |b| {
             if (b == ')' or b == '|') break;
             var right = try p.atom(depth);
-            if (p.peek()) |kind| if (kind == '*' or kind == '+' or kind == '?') {
-                p.at += 1;
-                right = try p.add(.{ .repeat = .{ .child = right, .kind = kind } });
-            };
+            right = try p.quantify(right);
             left = if (left) |prev| try p.add(.{ .concat = .{ prev, right } }) else right;
         }
         return left orelse p.add(.empty);
+    }
+
+    fn count(p: *Parser) error{InvalidRegex}!usize {
+        const start = p.at;
+        var n: usize = 0;
+        while (p.peek()) |ch| {
+            if (!std.ascii.isDigit(ch)) break;
+            n = n * 10 + (ch - '0');
+            if (n > 4096) return error.InvalidRegex;
+            p.at += 1;
+        }
+        if (p.at == start) return error.InvalidRegex;
+        return n;
+    }
+
+    fn quantify(p: *Parser, child: usize) error{ InvalidRegex, OutOfMemory }!usize {
+        const kind = p.peek() orelse return child;
+        switch (kind) {
+            '*', '+', '?' => {
+                p.at += 1;
+                return p.add(.{ .repeat = .{
+                    .child = child,
+                    .min = @intFromBool(kind == '+'),
+                    .max = if (kind == '?') 1 else null,
+                } });
+            },
+            '{' => {
+                p.at += 1;
+                const min = try p.count();
+                const max = if (p.peek() == ',') blk: {
+                    p.at += 1;
+                    break :blk if (p.peek() == '}') null else try p.count();
+                } else min;
+                if (try p.take() != '}' or (max orelse min) < min) return error.InvalidRegex;
+                return p.add(.{ .repeat = .{ .child = child, .min = min, .max = max } });
+            },
+            else => return child,
+        }
     }
 
     const ClassItem = union(enum) { byte: u8, class: Class };
@@ -102,7 +137,7 @@ const Parser = struct {
             },
             '^' => return p.add(.start),
             '$' => return p.add(.end),
-            '*', '+', '?' => return error.InvalidRegex,
+            '*', '+', '?', '{' => return error.InvalidRegex,
             else => {},
         }
         var bytes: Class = .empty;
@@ -163,7 +198,8 @@ pub const Regex = struct {
         var regex: Regex = .{};
         errdefer regex.deinit(alloc);
         try regex.states.append(alloc, .accept);
-        regex.first = try regex.emit(alloc, p.nodes.items, root, 0);
+        var budget: usize = 16384;
+        regex.first = try regex.emit(alloc, p.nodes.items, root, 0, &budget);
         return regex;
     }
 
@@ -177,21 +213,33 @@ pub const Regex = struct {
         return i;
     }
 
-    fn emit(regex: *Regex, alloc: std.mem.Allocator, ast: []const Node, node: usize, next: usize) error{OutOfMemory}!usize {
+    fn emit(regex: *Regex, alloc: std.mem.Allocator, ast: []const Node, node: usize, next: usize, budget: *usize) error{ InvalidRegex, OutOfMemory }!usize {
+        if (budget.* == 0) return error.InvalidRegex;
+        budget.* -= 1;
         return switch (ast[node]) {
             .empty => next,
             .bytes => |class| regex.add(alloc, .{ .bytes = .{ .class = class, .next = next } }),
             .start => regex.add(alloc, .{ .start = next }),
             .end => regex.add(alloc, .{ .end = next }),
-            .concat => |pair| regex.emit(alloc, ast, pair[0], try regex.emit(alloc, ast, pair[1], next)),
-            .either => |pair| regex.add(alloc, .{ .split = .{ try regex.emit(alloc, ast, pair[0], next), try regex.emit(alloc, ast, pair[1], next) } }),
-            .repeat => |r| if (r.kind == '?')
-                regex.add(alloc, .{ .split = .{ try regex.emit(alloc, ast, r.child, next), next } })
-            else blk: {
-                const split = try regex.add(alloc, .accept);
-                const child = try regex.emit(alloc, ast, r.child, split);
-                regex.states.items[split] = .{ .split = .{ child, next } };
-                break :blk if (r.kind == '+') child else split;
+            .concat => |pair| regex.emit(alloc, ast, pair[0], try regex.emit(alloc, ast, pair[1], next, budget), budget),
+            .either => |pair| regex.add(alloc, .{ .split = .{ try regex.emit(alloc, ast, pair[0], next, budget), try regex.emit(alloc, ast, pair[1], next, budget) } }),
+            .repeat => |r| blk: {
+                var tail = next;
+                var min = r.min;
+                if (r.max) |max| {
+                    for (min..max) |_| {
+                        const child = try regex.emit(alloc, ast, r.child, tail, budget);
+                        tail = try regex.add(alloc, .{ .split = .{ child, next } });
+                    }
+                } else {
+                    const split = try regex.add(alloc, .accept);
+                    const child = try regex.emit(alloc, ast, r.child, split, budget);
+                    regex.states.items[split] = .{ .split = .{ child, next } };
+                    tail = if (min > 0) child else split;
+                    min -|= 1;
+                }
+                for (0..min) |_| tail = try regex.emit(alloc, ast, r.child, tail, budget);
+                break :blk tail;
             },
         };
     }
@@ -252,4 +300,18 @@ test "topic regex matches entire names, with groups, classes, anchors and repeti
     try std.testing.expect(try escaped.matches(a, "events-42."));
     try std.testing.expect(!try escaped.matches(a, "events-foo"));
     for ([_][]const u8{ "(", "[z-a]", "a**", "\\" }) |bad| try std.testing.expectError(error.InvalidRegex, Regex.compile(a, bad));
+}
+
+test "topic regex supports exact, open and bounded repetition" {
+    const a = std.testing.allocator;
+    var re = try Regex.compile(a, "(ab){2}[0-9]{2,3}x{1,}y{0}");
+    defer re.deinit(a);
+    for ([_][]const u8{ "abab12x", "abab123xxx" }) |name| try std.testing.expect(try re.matches(a, name));
+    for ([_][]const u8{ "", "ab12x", "abab1234x", "abab12", "abab12xy" }) |name| try std.testing.expect(!try re.matches(a, name));
+    var empty = try Regex.compile(a, "a{0,0}");
+    defer empty.deinit(a);
+    try std.testing.expect(try empty.matches(a, ""));
+    try std.testing.expect(!try empty.matches(a, "a"));
+    for ([_][]const u8{ "x{}", "x{,2}", "x{3,2}", "x{2", "x{2}+", "(x{4096}){4096}" }) |bad|
+        try std.testing.expectError(error.InvalidRegex, Regex.compile(a, bad));
 }
