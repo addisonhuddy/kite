@@ -62,6 +62,8 @@ the log was truncated and Kite, like the Java consumer, resumes from the offset
 where that epoch ends. Records from there on may differ from, or repeat, ones
 already consumed. If the broker cannot name that offset, Kite resets to the
 beginning with `-o start`, or to the end otherwise. `-v` reports either case.
+Each Fetch also carries the last consumed epoch, so standalone consumers detect
+truncation too; with a numeric `-o` offset they stop with an error instead.
 If a topic is deleted and recreated while a group consumer is running, Kite
 resets cursors for the new topic ID instead of reusing or committing offsets
 from the replaced topic. Before releasing revoked partitions, Kite retries

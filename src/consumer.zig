@@ -2559,7 +2559,7 @@ fn encodeFetchBody(e: *Encoder, ctx: FetchRequestCtx) protocol.ProtoError!void {
         try e.i32v(part.pidx);
         try e.i32v(part.cursor.leader_epoch);
         try e.i64v(part.cursor.offset);
-        try e.i32v(-1);
+        try e.i32v(part.cursor.position_epoch); // last_fetched_epoch
         try e.i64v(-1);
         try e.i32v(max_bytes);
         try e.tagBuffer();
@@ -2808,6 +2808,15 @@ test "fetch diverging_epoch truncates under a reset policy and fails without one
         try std.testing.expectEqual(@as(i32, 2), cursor.position_epoch);
         try std.testing.expectEqual(@as(?i64, null), pendingCommit(cursor));
     }
+
+    // An older epoch ending past the position is not truncation.
+    var cursor: Cursor = .{ .pidx = 0, .leader = 1, .offset = 1, .position_epoch = 5 };
+    const parts = [_]FetchPart{.{ .pidx = 0, .cursor = &cursor }};
+    var outcomes = [_]FetchOutcome{.retry};
+    _ = try decodeFetch(&c, alloc, .{ .topic = "t", .start = .offset }, &parts, e.written(), &outcomes, &out.writer, &scratch, &count, &progress);
+    try std.testing.expectEqual(FetchOutcome.offset_reset, outcomes[0]);
+    try std.testing.expectEqual(@as(i64, 1), cursor.offset);
+    try std.testing.expectEqual(@as(i32, 2), cursor.position_epoch);
 }
 
 test "epoch validation truncates or resets the position and fetches in the same round" {
@@ -2982,6 +2991,32 @@ test "fetch request honors fetch.max.bytes for partition_max_bytes" {
     }
 }
 
+test "fetch request sends the position epoch as last_fetched_epoch" {
+    const alloc = std.testing.allocator;
+    var cursors = [_]Cursor{
+        .{ .pidx = 0, .leader = 1, .offset = 10, .leader_epoch = 7, .position_epoch = 3 },
+        .{ .pidx = 1, .leader = 1, .offset = 20, .leader_epoch = 7 },
+    };
+    const parts = [_]FetchPart{
+        .{ .pidx = 0, .cursor = &cursors[0] },
+        .{ .pidx = 1, .cursor = &cursors[1] },
+    };
+    var e = Encoder.init(alloc);
+    defer e.deinit();
+    try encodeFetchBody(&e, .{ .topic = "t", .parts = &parts, .max_wait_ms = 0, .max_bytes = 1, .isolation = .read_uncommitted });
+    var d = Decoder.init(e.written());
+    try d.skip(4 * 4 + 1 + 4 * 2);
+    _ = try d.compactArrayLen();
+    _ = try d.compactString();
+    _ = try d.compactArrayLen();
+    for ([_]i32{ 3, -1 }) |last_fetched_epoch| {
+        try d.skip(4 + 4 + 8);
+        try std.testing.expectEqual(last_fetched_epoch, try d.i32v());
+        try d.skip(8 + 4);
+        try d.tagBuffer();
+    }
+}
+
 const DivergingEpoch = struct { epoch: i32, end_offset: i64 };
 
 // Fetch partition tagged field 0; absent or negative means no divergence.
@@ -3089,11 +3124,16 @@ fn decodeFetch(
                 c.setErr("fetch partition {d}: {s}", .{ pidx, code.name() });
                 return error.FetchFailed;
             }
-            if (diverging) |point| if (point.end_offset < part.cursor.offset) {
-                if (try handleTruncation(c, alloc, opts, part, point.epoch, point.end_offset))
+            if (diverging) |point| {
+                if (point.end_offset >= part.cursor.offset) {
+                    // The leader lacks the fetched epoch but not the position; ask with one it has.
+                    part.cursor.position_epoch = point.epoch;
                     outcomes[part_idx] = .offset_reset;
+                } else if (try handleTruncation(c, alloc, opts, part, point.epoch, point.end_offset)) {
+                    outcomes[part_idx] = .offset_reset;
+                }
                 continue;
-            };
+            }
             if (opts.isolation == .read_committed and last_stable_offset < 0 and partition_has_records) {
                 c.setErr("fetch partition {d}: read-committed response with records has invalid last stable offset {d}", .{ pidx, last_stable_offset });
                 return error.FetchFailed;
