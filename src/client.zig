@@ -2889,7 +2889,7 @@ pub const Client = struct {
                     const previous = c.boundBy(deadline);
                     defer c.group_deadline = previous;
                     c.initProducerId(&budget) catch |err| {
-                        if (std.Io.Timestamp.now(c.io, .awake).nanoseconds >= deadline.nanoseconds) break;
+                        _ = c.groupRemainingMs() catch break;
                         return err;
                     };
                 }
