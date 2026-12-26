@@ -23,7 +23,7 @@ Use one isolation mode per group. Mixing the default with --read-uncommitted can
 ## Install
 
 curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/main/install.sh | sh
-Options: --bin-dir DIR (or KITE_BIN_DIR), --version v0.6.0 to pin v0.6.0 (or KITE_VERSION). Release checksums (SHA256SUMS) are verified.
+Options: --bin-dir DIR (or KITE_BIN_DIR), --version v0.6.1 to pin v0.6.1 (or KITE_VERSION). Release checksums (SHA256SUMS) are verified.
 From source: zig build (Zig 0.17.1).
 
 Help: `kite --help` shows the overview. `kite help COMMAND`, `kite --help COMMAND`, and `kite COMMAND --help` show Core and Advanced/Protocol command options. `kite topic create --help` and `kite group describe --help` show action-specific help. Leading -h/--help never runs the command. `kite --version` / `kite -V` takes no extra arguments.

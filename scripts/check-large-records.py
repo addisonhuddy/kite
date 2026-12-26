@@ -394,6 +394,8 @@ def pause_between_leaders(kite):
 
 def foreground_enables_controls(kite):
     with LargeBroker("foreground") as broker:
+        first_fetch = threading.Event()
+        broker.before_fetch = lambda _: first_fetch.set()
         threading.Thread(target=broker.serve_forever, daemon=True).start()
         master, slave = pty.openpty()
         proc = subprocess.Popen(
@@ -409,7 +411,7 @@ def foreground_enables_controls(kite):
         try:
             wait_for_status(master, b"test$ ")
             os.write(master, (shlex.quote(kite) + " tail large &\n").encode())
-            wait_for_status(master, b"waiting for records")
+            assert first_fetch.wait(timeout=8), "background tail did not fetch"
             assert os.tcgetpgrp(master) == proc.pid
             assert termios.tcgetattr(slave)[3] & termios.ICANON
             os.write(master, b"fg %1\n")
