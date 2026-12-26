@@ -355,6 +355,15 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
             error.EndOfStream => return error.TlsConnectionTruncated,
             error.ReadFailed => |e| return e,
         };
+        if (pending_cipher_state == .handshake) {
+            // In TLS 1.3, a compatibility CCS neither activates nor consumes a cipher.
+            if (record_ct == .change_cipher_spec) {
+                if (!mem.eql(u8, record_buffer, &.{@backingInt(tls.ChangeCipherSpecType.change_cipher_spec)}))
+                    return error.TlsIllegalParameter;
+                continue :fragment;
+            }
+            if (record_ct == .application_data) cipher_state = .handshake;
+        }
         var record_decoder: tls.Decoder = .fromTheirSlice(record_buffer);
         var ctd, const ct = content: switch (cipher_state) {
             .cleartext => .{ record_decoder, record_ct },
@@ -1788,6 +1797,42 @@ fn testReadError(input_buf: []const u8, tls_version: tls.ProtocolVersion, cipher
     std.testing.expectError(error.ReadFailed, c.reader.stream(&w, .unlimited)) catch
         @panic("expected ReadFailed");
     return c.read_err.?;
+}
+
+test "TLS 1.3 reads encrypted handshake records with or without compatibility CCS" {
+    const entropy: [Options.entropy_len]u8 = @splat(1);
+    const server_key: [32]u8 = .{9} ++ @as([31]u8, @splat(0));
+    const extensions = tls.extension(.supported_versions, int(u16, @backingInt(tls.ProtocolVersion.tls_1_3))) ++
+        tls.extension(.key_share, int(u16, @backingInt(tls.NamedGroup.x25519)) ++ array(u16, u8, server_key));
+    const hello = int(u16, @backingInt(tls.ProtocolVersion.tls_1_2)) ++ @as([32]u8, @splat(2)) ++
+        array(u8, u8, entropy[32..64].*) ++ int(u16, @backingInt(tls.CipherSuite.AES_128_GCM_SHA256)) ++
+        .{0} ++ array(u16, u8, extensions);
+    const version = int(u16, @backingInt(tls.ProtocolVersion.tls_1_2));
+    const handshake = .{@backingInt(tls.ContentType.handshake)} ++ version ++
+        array(u16, u8, .{@backingInt(tls.HandshakeType.server_hello)} ++ array(u24, u8, hello));
+    const ccs = .{@backingInt(tls.ContentType.change_cipher_spec)} ++ version ++ [_]u8{ 0, 1, 1 };
+    // A short ciphertext triggers a record overflow only if the handshake cipher is active.
+    const short_record = .{@backingInt(tls.ContentType.application_data)} ++ version ++ [_]u8{ 0, 1, 0 };
+    for ([_][]const u8{ "", &ccs }) |compatibility_record| {
+        var input_buf: [min_buffer_len]u8 = undefined;
+        const records = [_][]const u8{ &handshake, compatibility_record, &short_record };
+        var input = Reader.fixed(&input_buf);
+        input.end = 0;
+        for (records) |record| {
+            @memcpy(input_buf[input.end..][0..record.len], record);
+            input.end += record.len;
+        }
+        var output_buf: [min_buffer_len]u8 = undefined;
+        var output = Writer.fixed(&output_buf);
+        try std.testing.expectError(error.TlsRecordOverflow, init(&input, &output, .{
+            .host = .no_verification,
+            .ca = .no_verification,
+            .read_buffer = &.{},
+            .write_buffer = &.{},
+            .entropy = &entropy,
+            .realtime_now = .{ .nanoseconds = 0 },
+        }));
+    }
 }
 
 test "TLS verifies an Ed25519 CertificateVerify signature" {
