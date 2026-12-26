@@ -908,9 +908,11 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
             .{term.escaped(source.file.?)},
         ),
         error.InvalidSecurityProtocol => fatal("invalid security.protocol (want PLAINTEXT, SSL, SASL_SSL, or SASL_PLAINTEXT)", .{}),
-        error.InvalidSaslMechanism => fatal("invalid sasl.mechanism (want PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512)", .{}),
+        error.InvalidSaslMechanism => fatal("invalid sasl.mechanism (want PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, or OAUTHBEARER)", .{}),
         error.MissingSaslMechanism => fatal("security.protocol=SASL_* requires sasl.mechanism", .{}),
         error.MissingSaslCredentials => fatal("sasl.mechanism set but sasl.username/sasl.password missing", .{}),
+        error.MissingSaslOauthBearerToken => fatal("sasl.mechanism=OAUTHBEARER requires sasl.oauthbearer.token", .{}),
+        error.MissingSslKeystoreLocation => fatal("ssl.keystore.key requires ssl.keystore.location", .{}),
         error.TargetWithoutFile => {
             const target = source.target.?;
             if (!config.validTargetName(target))
@@ -1310,7 +1312,6 @@ fn runConsume(init: std.process.Init, command: cli_args.Command, args: []const [
         .partition = consume.partition,
         .max_records = consume.max_records,
         .idle_ms = idle_ms,
-        .idle_fence = consume.idle_ms != null,
         .format = consume.common.format,
         .controls = if (input != null) &controls else null,
         .stats = &stats,

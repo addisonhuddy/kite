@@ -4,8 +4,11 @@ const std = @import("std");
 
 const b64 = std.base64.standard;
 
+pub const min_iterations: u32 = 4096;
+
 pub const ScramError = error{
     MalformedServerMessage,
+    IterationsTooLow,
     NonceMismatch,
     ServerSignatureMismatch,
     OutOfMemory,
@@ -79,6 +82,7 @@ pub fn Scram(comptime s: Sha) type {
             const full_nonce = nonce orelse return error.MalformedServerMessage;
             const salt_enc = salt_b64 orelse return error.MalformedServerMessage;
             const iters = iterations orelse return error.MalformedServerMessage;
+            if (iters < min_iterations) return error.IterationsTooLow;
             // Server nonce must extend our client nonce.
             const ridx = std.mem.indexOf(u8, self.client_first_bare, ",r=") orelse
                 return error.MalformedServerMessage;
@@ -177,4 +181,18 @@ test "SCRAM-SHA-256 known vector (RFC 7677)" {
         error.ServerSignatureMismatch,
         st.serverFinal("v=AAAATRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="),
     );
+}
+
+test "SCRAM enforces the minimum iteration count" {
+    const alloc = std.testing.allocator;
+    inline for (.{ Sha.sha256, Sha.sha512 }) |sha| {
+        const bare = try alloc.dupe(u8, "n=user,r=nonce");
+        defer alloc.free(bare);
+        var state: Scram(sha) = .{ .client_first_bare = bare, .server_signature = undefined };
+        inline for (.{ "4095", "1", "0" }) |iterations| {
+            try std.testing.expectError(error.IterationsTooLow, state.serverFirst(alloc, "r=nonce-extra,s=c2FsdA==,i=" ++ iterations, "pencil"));
+        }
+        const final = try state.serverFirst(alloc, "r=nonce-extra,s=c2FsdA==,i=4096", "pencil");
+        alloc.free(final);
+    }
 }
