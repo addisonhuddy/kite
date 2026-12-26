@@ -125,7 +125,7 @@ fn parseKey(pem: []const u8) !Key {
     var input: []const u8 = der[0..size];
     var sequence = try takeDer(0x30, &input);
     const version = try takeDer(0x02, &sequence);
-    if (version.len != 1 or version[0] != 0 or input.len != 0) return error.InvalidPrivateKey;
+    if (version.len != 1 or version[0] > 1 or input.len != 0) return error.InvalidPrivateKey;
     var algorithm = try takeDer(0x30, &sequence);
     const oid = try takeDer(0x06, &algorithm);
     var key_bytes = try takeDer(0x04, &sequence);
@@ -182,4 +182,20 @@ test "TLS client identity encodes the chain and signs with Ed25519" {
     try std.testing.expectError(error.MissingPrivateKey, Identity.fromPem(alloc, cert, ""));
     try std.testing.expectError(error.InvalidPem, Identity.fromPem(alloc, "-----BEGIN CERTIFICATE-----\n", key));
     try std.testing.expectError(error.InvalidDer, Identity.fromPem(alloc, cert, "-----BEGIN PRIVATE KEY-----\nMA==\n-----END PRIVATE KEY-----\n"));
+}
+
+test "TLS client identity accepts an Ed25519 PKCS#8 v2 key with a public key" {
+    const pem =
+        "-----BEGIN PRIVATE KEY-----\n" ++
+        "MFECAQEwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n" ++
+        "gSEAO2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik=\n" ++
+        "-----END PRIVATE KEY-----\n";
+    var key = try parseKey(pem);
+    defer key.clear();
+    try std.testing.expectEqual(tls.SignatureScheme.ed25519, key.scheme());
+    const expected = [_]u8{
+        0x3b, 0x6a, 0x27, 0xbc, 0xce, 0xb6, 0xa4, 0x2d, 0x62, 0xa3, 0xa8, 0xd0, 0x2a, 0x6f, 0x0d, 0x73,
+        0x65, 0x32, 0x15, 0x77, 0x1d, 0xe2, 0x43, 0xa6, 0x3a, 0xc0, 0x48, 0xa1, 0x8b, 0x59, 0xda, 0x29,
+    };
+    try std.testing.expectEqual(expected, key.ed25519.public_key.toBytes());
 }
