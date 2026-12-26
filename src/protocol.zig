@@ -1335,7 +1335,7 @@ pub fn rangeAssignment(alloc: std.mem.Allocator, members: []const RangeMember, t
     defer arena.deinit();
     const tmp = arena.allocator();
     const ordered = try tmp.dupe(RangeMember, members);
-    std.mem.sort(RangeMember, ordered, {}, struct {
+    std.sort.heap(RangeMember, ordered, {}, struct {
         fn less(_: void, a: RangeMember, b: RangeMember) bool {
             if (a.instance_id) |id| {
                 if (b.instance_id) |other| return std.mem.lessThan(u8, id, other);
@@ -1346,7 +1346,7 @@ pub fn rangeAssignment(alloc: std.mem.Allocator, members: []const RangeMember, t
         }
     }.less);
     const ordered_topics = try tmp.dupe(GroupTopic, topics);
-    std.mem.sort(GroupTopic, ordered_topics, {}, struct {
+    std.sort.heap(GroupTopic, ordered_topics, {}, struct {
         fn less(_: void, a: GroupTopic, b: GroupTopic) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
@@ -1365,7 +1365,7 @@ pub fn rangeAssignment(alloc: std.mem.Allocator, members: []const RangeMember, t
         }
         if (len == 0) continue;
         const parts = try tmp.dupe(i32, topic.partitions);
-        std.mem.sort(i32, parts, {}, std.sort.asc(i32));
+        std.sort.heap(i32, parts, {}, std.sort.asc(i32));
         const base = parts.len / len;
         const extra = parts.len % len;
         var start: usize = 0;
