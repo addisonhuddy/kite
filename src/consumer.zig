@@ -879,6 +879,15 @@ const GroupSession = struct {
         if (!force) if (s.last_commit) |last| {
             if (last.durationTo(now).toMilliseconds() < group_commit_floor_ms) return;
         };
+        if (s.classic and s.classic_joining) {
+            const metadata = try s.c.listTopics();
+            defer freeTopicInfo(s.c, metadata);
+            s.discardStaleClassicOffsets(metadata);
+            if (!s.hasPendingCommits()) {
+                s.commit_recovery_deadline = null;
+                return;
+            }
+        }
         var by_topic: std.StringArrayHashMapUnmanaged(std.ArrayList(protocol.CommitPartition)) = .empty;
         defer {
             for (by_topic.values()) |*parts| parts.deinit(alloc);
@@ -1059,6 +1068,15 @@ const GroupSession = struct {
         return false;
     }
 
+    fn discardStaleClassicOffsets(s: *GroupSession, metadata: []const client.Client.TopicInfo) void {
+        for (s.owned.items) |*cursor| {
+            const current = classicTopicInfo(metadata, s.cursorTopic(cursor.*));
+            if (current.partitions != 0 and std.mem.eql(u8, &current.id, &cursor.topic_id)) continue;
+            cursor.emitted = -1;
+            s.clearCaughtUpLoss(cursor.pidx, std.math.maxInt(i64), cursor.topic_id);
+        }
+    }
+
     fn classicBeat(s: *GroupSession, alloc: std.mem.Allocator) !void {
         const sent = std.Io.Timestamp.now(s.c.io, .awake);
         s.c.group_deadline = sent.addDuration(.fromMilliseconds(classic_heartbeat_interval_ms));
@@ -1078,6 +1096,7 @@ const GroupSession = struct {
 
     fn classicJoin(s: *GroupSession, arena: *std.heap.ArenaAllocator) !void {
         const alloc = arena.allocator();
+        s.classic_joining = true;
         s.abortInFlightHeartbeat();
         const saved_hook = s.c.wait_hook;
         s.c.wait_hook = null;
@@ -1720,6 +1739,31 @@ test "classic subscriptions detect growth and deletion regardless of metadata or
     try std.testing.expect(GroupSession.classicTopicsChanged(&initial, &.{ "a", "b" }, metadata[1..]));
     try std.testing.expect(GroupSession.classicTopicsChanged(&initial, &.{"a"}, metadata[1..]));
     try std.testing.expect(!GroupSession.classicTopicsChanged(&.{}, &.{}, &metadata));
+}
+
+test "classic pre-join commits discard offsets for replaced and deleted topics" {
+    var cursors = [_]Cursor{
+        .{ .topic = "unchanged", .topic_id = @splat(1), .pidx = 0, .leader = 1, .offset = 8, .emitted = 8 },
+        .{ .topic = "replaced", .topic_id = @splat(2), .pidx = 0, .leader = 1, .offset = 8, .emitted = 8 },
+        .{ .topic = "deleted", .topic_id = @splat(3), .pidx = 0, .leader = 1, .offset = 8, .emitted = 8 },
+    };
+    var session: GroupSession = .{
+        .c = undefined,
+        .opts = .{ .topic = "unchanged" },
+        .member = @splat('m'),
+        .last_heartbeat = .zero,
+        .last_record = .zero,
+        .owned = std.ArrayList(Cursor).fromOwnedSlice(&cursors),
+    };
+    session.discardStaleClassicOffsets(&.{
+        .{ .name = "unchanged", .id = @splat(1), .partitions = 2, .replication_factor = 1, .internal = false },
+        .{ .name = "replaced", .id = @splat(4), .partitions = 1, .replication_factor = 1, .internal = false },
+    });
+    try std.testing.expectEqual(@as(?i64, 8), pendingCommit(cursors[0]));
+    try std.testing.expectEqual(@as(?i64, null), pendingCommit(cursors[1]));
+    try std.testing.expectEqual(@as(?i64, null), pendingCommit(cursors[2]));
+    session.discardStaleClassicOffsets(&.{});
+    try std.testing.expect(!session.hasPendingCommits());
 }
 
 fn pendingCommit(cursor: Cursor) ?i64 {
