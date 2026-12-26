@@ -1081,6 +1081,13 @@ const GroupSession = struct {
         const saved_hook = s.c.wait_hook;
         s.c.wait_hook = null;
         defer s.c.wait_hook = saved_hook;
+        if (s.epoch > 0 and s.hasPendingCommits()) {
+            s.beginRound();
+            s.commit(alloc, true) catch |err| {
+                if (err == error.FencedInstanceId or err == error.OutOfMemory) return err;
+                s.c.vlog("group '{s}': classic pre-join commit failed ({s}); progress may replay", .{ s.opts.group.?, @errorName(err) });
+            };
+        }
         s.attempt_started = std.Io.Timestamp.now(s.c.io, .awake);
         s.c.group_deadline = s.attempt_started.addDuration(.fromMilliseconds(group_rebalance_timeout_ms + group_rpc_min_timeout_ms));
         var metadata: ?[]client.Client.TopicInfo = null;
@@ -1179,7 +1186,6 @@ const GroupSession = struct {
         defer freeTopicInfo(s.c, metadata);
         const names = try s.classicTopics(alloc, metadata);
         if (!classicTopicsChanged(s.classic_topics, names, metadata)) return;
-        try s.commit(alloc, true);
         s.classic_joining = true;
         s.heartbeat_due = true;
     }
