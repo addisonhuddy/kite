@@ -1,10 +1,12 @@
 const std = @import("std");
+const zstd = @import("zstd.zig");
 
 pub const Error = error{
     UnsupportedCompression,
     InvalidCompression,
     InvalidSnappy,
     InvalidLz4,
+    InvalidZstd,
     DecompressedTooLarge,
 };
 
@@ -22,7 +24,7 @@ fn decompressWithLimit(alloc: std.mem.Allocator, codec: u3, input: []const u8, l
         1 => streamFlate(alloc, input, limit),
         2 => streamSnappy(alloc, input, limit),
         3 => streamLz4(alloc, input, limit),
-        // zstd (4) is deliberately unsupported: its decoder costs ~50 KiB of binary.
+        4 => zstd.decompress(alloc, input, limit),
         else => error.UnsupportedCompression,
     };
 }
@@ -217,6 +219,11 @@ fn copyLz4Match(
     for (0..len) |_| try out.append(alloc, out.items[out.items.len - offset]);
 }
 
+/// The HC byte of an LZ4 frame, over its descriptor (FLG up to HC).
+pub fn lz4HeaderChecksum(descriptor: []const u8) u8 {
+    return @truncate(std.hash.XxHash32.hash(0, descriptor) >> 8);
+}
+
 fn streamLz4(alloc: std.mem.Allocator, input: []const u8, limit: usize) ![]u8 {
     if (input.len < 7 or std.mem.readInt(u32, input[0..4], .little) != 0x184d2204)
         return error.InvalidLz4;
@@ -232,7 +239,8 @@ fn streamLz4(alloc: std.mem.Allocator, input: []const u8, limit: usize) ![]u8 {
         pos += 4;
     }
     if (pos >= input.len) return error.InvalidLz4;
-    pos += 1; // header checksum; intentionally not verified
+    if (input[pos] != lz4HeaderChecksum(input[4..pos])) return error.InvalidLz4;
+    pos += 1;
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -242,22 +250,20 @@ fn streamLz4(alloc: std.mem.Allocator, input: []const u8, limit: usize) ![]u8 {
         const uncompressed = block_size & 0x80000000 != 0;
         const len = block_size & 0x7fffffff;
         if (input.len -| pos < len) return error.InvalidLz4;
+        const block = input[pos .. pos + len];
+        pos += len;
+        // The block checksum covers the block as stored, before decoding.
+        if (flg & 0x10 != 0 and try readLe32(input, &pos) != std.hash.XxHash32.hash(0, block))
+            return error.InvalidLz4;
         if (uncompressed) {
             try reserve(&out, len, limit);
-            try out.appendSlice(alloc, input[pos .. pos + len]);
+            try out.appendSlice(alloc, block);
         } else {
-            try decodeRawLz4(alloc, input[pos .. pos + len], &out, limit);
-        }
-        pos += len;
-        if (flg & 0x10 != 0) {
-            if (input.len -| pos < 4) return error.InvalidLz4;
-            pos += 4;
+            try decodeRawLz4(alloc, block, &out, limit);
         }
     }
-    if (flg & 4 != 0) {
-        if (input.len -| pos < 4) return error.InvalidLz4;
-        pos += 4;
-    }
+    if (flg & 4 != 0 and try readLe32(input, &pos) != std.hash.XxHash32.hash(0, out.items))
+        return error.InvalidLz4;
     return out.toOwnedSlice(alloc);
 }
 
@@ -343,7 +349,7 @@ test "decompresses snappy literals with extended lengths" {
 
 test "decompresses lz4 frame" {
     const compressed = [_]u8{
-        0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x00,
+        0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82,
         0x06, 0x00, 0x00, 0x00, 0x3b, 'a',  'b',
         'c',  3,    0,    0x00, 0x00, 0x00, 0x00,
     };
@@ -378,7 +384,7 @@ test "decompression limit is enforced per codec" {
     );
     // lz4: same existing frame expands to 18 bytes.
     const lz4 = [_]u8{
-        0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x00,
+        0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82,
         0x06, 0x00, 0x00, 0x00, 0x3b, 'a',  'b',
         'c',  3,    0,    0x00, 0x00, 0x00, 0x00,
     };
@@ -390,4 +396,128 @@ test "decompression limit is enforced per codec" {
     const ok = try decompressWithLimit(a, 3, &lz4, 64);
     defer a.free(ok);
     try std.testing.expectEqualStrings("abcabcabcabcabcabc", ok);
+}
+
+/// `abcabcabcabcabcabc` with header, block and content checksums.
+const lz4_checksummed = [_]u8{
+    0x04, 0x22, 0x4d, 0x18, 0x74, 0x40, 0xbd,
+    0x0c, 0x00, 0x00, 0x00, 0x36, 'a',  'b',
+    'c',  3,    0,    0x50, 'b',  'c',  'a',
+    'b',  'c',  0xe0, 0x45, 0x2b, 0x14, 0x00,
+    0x00, 0x00, 0x00, 0x9b, 0x7c, 0xfb, 0x30,
+};
+
+test "verifies lz4 header, block and content checksums" {
+    const a = std.testing.allocator;
+    const result = try decompress(a, 3, &lz4_checksummed);
+    defer a.free(result);
+    try std.testing.expectEqualStrings("abcabcabcabcabcabc", result);
+
+    // The HC byte, a literal (caught by the block checksum), the block
+    // checksum and the content checksum.
+    for ([_]usize{ 6, 12, 23, 31 }) |at| {
+        var bad = lz4_checksummed;
+        bad[at] ^= 1;
+        try std.testing.expectError(error.InvalidLz4, decompress(a, 3, &bad));
+    }
+    try std.testing.expectError(error.InvalidCompression, decompress(a, 3, lz4_checksummed[0 .. lz4_checksummed.len - 1]));
+}
+
+test "verifies the lz4 content checksum without block checksums" {
+    const a = std.testing.allocator;
+    var frame: [lz4_checksummed.len - 4]u8 = undefined;
+    @memcpy(frame[0..23], lz4_checksummed[0..23]);
+    @memcpy(frame[23..], lz4_checksummed[27..]);
+    frame[4] = 0x64;
+    frame[6] = lz4HeaderChecksum(frame[4..6]);
+    const result = try decompress(a, 3, &frame);
+    defer a.free(result);
+    try std.testing.expectEqualStrings("abcabcabcabcabcabc", result);
+
+    frame[12] ^= 1;
+    try std.testing.expectError(error.InvalidLz4, decompress(a, 3, &frame));
+}
+
+/// `zstd -19 --check` output: Huffman literals in 4 streams and FSE tables.
+const zstd_hex =
+    "28b52ffd04687d0c00b693321a90a56903d8fe42e8f0b7f8db7fe56e5f12d9dddd3b05fd" ++
+    "cb01153700270026003e220c04014339677c290cc7813006c7bca570200185488e82504e" ++
+    "d90a42401c000ef925410e490152284791204639b7218c818328c7047572ae21ebaddea9" ++
+    "79dbe15d74f7addd8a7597d16de8b73137f7756d78d46b883128ca49631d0ca565bcc472" ++
+    "fdca6756de2a1b95e95ea635e5aa25672a9928c92691bc3ff2d3c84645364ae40c4edbf3" ++
+    "4b2fcf87776757f433a6396bae9954cd9a665c3c73decc2f7392f9f0e65363c62d9b77a8" ++
+    "01921194aca0506b38304c2033e60e30c41857378b31c5e96bf847299841579e50005f00" ++
+    "51b2440849614c7bee0542871596a5322292168a61810813a327f5c08c01720a5210a531" ++
+    "42b36e56435259cf1fccd0695686d234d7b7a9319f678950d949d65842247c2591391486" ++
+    "cac6a02083bcfc2e389d228cef2ae317152c80d43c5500b18a4c10083c99d1a8a141746a" ++
+    "80459d2d1ffbca83822a312e4dd242385ccb2cab8308089b914e84944accf959887319de" ++
+    "c2a9e8947f1d5b054c8d08698c79e2e8";
+
+fn zstdPlaintext(out: []u8) []const u8 {
+    const words = [_][]const u8{ "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india" };
+    var w: std.Io.Writer = .fixed(out);
+    for (0..60) |i| w.print("{d}: {s} {s} {d}\n", .{ i, words[i * 7 % 9], words[(i * 5 + i / 9) % 9], i * i % 101 }) catch unreachable;
+    return w.buffered();
+}
+
+test "decompresses zstd from the reference compressor" {
+    const a = std.testing.allocator;
+    var frame_buf: [zstd_hex.len / 2]u8 = undefined;
+    const frame = try std.fmt.hexToBytes(&frame_buf, zstd_hex);
+    var plain_buf: [2048]u8 = undefined;
+    const plain = zstdPlaintext(&plain_buf);
+    const result = try decompress(a, 4, frame);
+    defer a.free(result);
+    try std.testing.expectEqualStrings(plain, result);
+
+    try std.testing.expectError(error.DecompressedTooLarge, decompressWithLimit(a, 4, frame, plain.len - 1));
+    // Bad content checksum, truncation and bad magic.
+    var bad = frame_buf;
+    bad[bad.len - 1] ^= 1;
+    try std.testing.expectError(error.InvalidZstd, decompress(a, 4, &bad));
+    for (0..frame.len) |n|
+        try std.testing.expectError(error.InvalidZstd, decompress(a, 4, frame[0..n]));
+    bad = frame_buf;
+    bad[0] ^= 1;
+    try std.testing.expectError(error.InvalidZstd, decompress(a, 4, &bad));
+}
+
+test "decompresses concatenated, skippable, raw and rle zstd frames" {
+    const a = std.testing.allocator;
+    const input = [_]u8{
+        0x50, 0x2a, 0x4d, 0x18, 2, 0, 0, 0, 'x', 'x', // skippable
+        0x28, 0xb5, 0x2f, 0xfd, 0x20, 3, // single segment, 3 bytes
+        0x19, 0,    0,    'a',  'b',  'c', // last raw block
+        0x28, 0xb5, 0x2f, 0xfd, 0x20, 4,
+        0x23, 0, 0, 'z', // last RLE block
+    };
+    const result = try decompress(a, 4, &input);
+    defer a.free(result);
+    try std.testing.expectEqualStrings("abczzzz", result);
+}
+
+test "zstd decoder scratch does not stay on the caller's allocator" {
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = counting.allocator();
+    const input = [_]u8{ 0x28, 0xb5, 0x2f, 0xfd, 0x20, 3, 0x19, 0, 0, 'a', 'b', 'c' };
+    const result = try decompress(a, 4, &input);
+    defer a.free(result);
+    try std.testing.expect(counting.allocated_bytes < 1024);
+}
+
+test "corrupted zstd never crashes the decoder" {
+    const a = std.testing.allocator;
+    var frame: [zstd_hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&frame, zstd_hex);
+    // Without the checksum flag, damage reaches the block decoder's checks.
+    frame[4] &= ~@as(u8, 4);
+    var prng = std.Random.DefaultPrng.init(1);
+    const random = prng.random();
+    for (0..4000) |_| {
+        var bad = frame;
+        for (0..random.intRangeAtMost(usize, 1, 4)) |_|
+            bad[random.intRangeLessThan(usize, 5, bad.len)] ^= random.intRangeAtMost(u8, 1, 255);
+        const result = decompressWithLimit(a, 4, bad[0 .. bad.len - 4], 1 << 20) catch continue;
+        a.free(result);
+    }
 }

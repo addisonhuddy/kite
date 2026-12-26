@@ -65,6 +65,7 @@ Produce reads stdin and does not write to stdout. Use `--format value` for raw t
 
 - For read-only inspection, omit `-g`. `kite consume -g my-group -o start events` joins a Kafka 4.0 consumer group, resumes valid committed offsets, and commits progress after flushing stdout, not after downstream processing. `-o start` sets the initial position when there is no committed offset and resets to the earliest retained offset if a saved offset is out of range. Crashes can replay records; don't use an application's group just to preview data.
 - Reads are **read committed** by default. Open transactions can keep later records invisible and cause an idle exit with no output. Use `--read-uncommitted` only when you intend to see open and aborted records too.
+- Produce sends uncompressed batches unless the config file sets `compression.type` to `gzip`, `snappy`, `lz4`, or `zstd`.
 - Produce is idempotent by default, but rerunning a command can still duplicate records. `--txn ID` commits records atomically at EOF for read-committed consumers; `--read-uncommitted` can see records while the transaction is open. Without `--require-existing`, topic auto-creation happens outside the transaction. Use distinct IDs for concurrent producers. If an interrupt leaves a commit outcome unknown, verify it before retrying.
 
 ## References

@@ -2,6 +2,7 @@ const std = @import("std");
 const term = @import("term.zig");
 const transport = @import("transport.zig");
 const yaml = @import("yaml.zig");
+const compress = @import("compress.zig");
 
 pub const SecurityProtocol = enum { plaintext, ssl, sasl_ssl, sasl_plaintext };
 pub const SaslMechanism = enum { plain, scram_sha_256, scram_sha_512, oauthbearer };
@@ -27,6 +28,7 @@ pub const Config = struct {
     /// Higher than Java's 5 ms and 16 KiB: CLI input arrives in bulk.
     linger_ms: u64 = 50,
     batch_size: usize = 1 << 20,
+    compression_type: compress.Codec = .none,
     /// Only configurable with enable.idempotence=false.
     acks: Acks = .all,
     request_timeout_ms: u64 = 30_000,
@@ -122,6 +124,7 @@ pub const Key = enum {
     ssl_keystore_key,
     linger_ms,
     batch_size,
+    compression_type,
     fetch_max_bytes,
     fetch_max_wait_ms,
     client_rack,
@@ -165,6 +168,7 @@ pub const key_names = std.EnumArray(Key, []const u8).init(.{
     .ssl_keystore_key = "ssl.keystore.key",
     .linger_ms = "linger.ms",
     .batch_size = "batch.size",
+    .compression_type = "compression.type",
     .fetch_max_bytes = "fetch.max.bytes",
     .fetch_max_wait_ms = "fetch.max.wait.ms",
     .client_rack = "client.rack",
@@ -210,6 +214,7 @@ pub fn valueString(cfg: *const Config, alloc: std.mem.Allocator, key: Key) ![]co
         .ssl_keystore_key => return cfg.ssl_keystore_key orelse "",
         .linger_ms => return fmtInt(alloc, cfg.linger_ms),
         .batch_size => return fmtInt(alloc, cfg.batch_size),
+        .compression_type => return @tagName(cfg.compression_type),
         .fetch_max_bytes => return fmtInt(alloc, cfg.fetch_max_bytes),
         .fetch_max_wait_ms => return fmtInt(alloc, cfg.fetch_max_wait_ms),
         .client_rack => return cfg.client_rack,
@@ -760,6 +765,13 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
             warn("invalid batch.size '{f}' ignored", .{term.escaped(val)});
             return;
         },
+        .compression_type => {
+            const v = try lower(alloc, val);
+            cfg.compression_type = std.meta.stringToEnum(compress.Codec, v) orelse {
+                warn("invalid compression.type '{f}' ignored", .{term.escaped(val)});
+                return;
+            };
+        },
         .fetch_max_bytes => {
             const parsed = std.fmt.parseInt(usize, val, 10) catch {
                 warn("invalid fetch.max.bytes '{f}' ignored", .{term.escaped(val)});
@@ -1217,6 +1229,24 @@ test "transaction.timeout.ms parses positive ints and ignores invalid values" {
     try std.testing.expectEqual(@as(i32, 15_000), cfg.transaction_timeout_ms);
     try applyKey(&cfg, arena.allocator(), &src, .file, "transaction.timeout.ms", "-5");
     try std.testing.expectEqual(@as(i32, 15_000), cfg.transaction_timeout_ms);
+}
+
+test "compression.type parses every codec and ignores invalid values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg: Config = .{ .bootstrap_servers = &.{} };
+    var src: Source = .{};
+    try applyKey(&cfg, a, &src, .file, "compression.type", "brotli");
+    try std.testing.expectEqual(compress.Codec.none, cfg.compression_type);
+    try std.testing.expectEqual(Origin.default, src.origins.get(.compression_type));
+    for (std.enums.values(compress.Codec)) |codec| {
+        try applyKey(&cfg, a, &src, .file, "compression.type", @tagName(codec));
+        try std.testing.expectEqual(codec, cfg.compression_type);
+        try std.testing.expectEqualStrings(@tagName(codec), try valueString(&cfg, a, .compression_type));
+    }
+    try applyKey(&cfg, a, &src, .file, "compression.type", "LZ4");
+    try std.testing.expectEqual(compress.Codec.lz4, cfg.compression_type);
 }
 
 test "client.rack is an optional string config key" {
