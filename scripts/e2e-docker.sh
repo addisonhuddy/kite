@@ -5,7 +5,7 @@
 # Needs: docker, JDK 17+, a built zig-out/bin/kite (built here if missing).
 # Env: KITE_KAFKA_IMAGE (default apache/kafka:4.0.0),
 #      KITE_KAFKA_IMAGE_PRELOADED=1 to use an image already loaded into Docker,
-#      KITE_E2E_SHARD (core or transactions-groups; default all),
+#      KITE_E2E_SHARD (produce, consume-admin, transactions or groups; default all),
 #      KITE_E2E_TIMEOUT (broker readiness deadline, seconds; default 120),
 #      KITE_E2E_KEEP=1 to keep the container running for debugging.
 set -euo pipefail
@@ -13,22 +13,17 @@ cd "$(dirname "$0")/.."
 
 SHARD=${KITE_E2E_SHARD:-all}
 case "$SHARD" in
-    all|core|transactions-groups) ;;
-    *) echo "Invalid KITE_E2E_SHARD: $SHARD (expected all, core or transactions-groups)" >&2; exit 2 ;;
+    all|produce|consume-admin|transactions|groups) ;;
+    *) echo "Invalid KITE_E2E_SHARD: $SHARD (expected all, produce, consume-admin, transactions or groups)" >&2; exit 2 ;;
 esac
 
 IMAGE=${KITE_KAFKA_IMAGE:-apache/kafka:4.0.0}
 NAME=kite-e2e-kafka
-TOPIC=kite-e2e
 TIMEOUT=${KITE_E2E_TIMEOUT:-120}
 TMP=$(mktemp -d)
 status=1
 
 cleanup() {
-    if [ -n "${FOLLOW_PID:-}" ]; then
-        kill "$FOLLOW_PID" 2>/dev/null || true
-        wait "$FOLLOW_PID" 2>/dev/null || true
-    fi
     rm -rf "$TMP"
     if [ "${KITE_E2E_KEEP:-0}" = 1 ]; then
         echo "keeping container $NAME (KITE_E2E_KEEP=1)"
@@ -43,6 +38,35 @@ cleanup() {
 trap cleanup EXIT
 
 fail() { echo "FAIL $1"; exit 1; }
+
+tasks=()
+pids=()
+start_task() {
+    local name=$1
+    shift
+    "$@" </dev/null >"$TMP/$name.log" 2>&1 &
+    tasks+=("$name")
+    pids+=("$!")
+}
+
+wait_tasks() {
+    local i rc failed=0 results=()
+    for i in "${!pids[@]}"; do
+        rc=0
+        wait "${pids[i]}" || rc=$?
+        results+=("$rc")
+    done
+    for i in "${!tasks[@]}"; do
+        echo "== ${tasks[i]} (exit ${results[i]}) =="
+        cat "$TMP/${tasks[i]}.log"
+        if [ "${results[i]}" -ne 0 ]; then
+            failed=1
+        fi
+    done
+    tasks=()
+    pids=()
+    [ "$failed" -eq 0 ] || fail "one or more $shard tasks failed"
+}
 
 if [ "${KITE_KAFKA_IMAGE_PRELOADED:-0}" != 1 ]; then
     echo "== pull $IMAGE =="
@@ -82,10 +106,11 @@ done
 export BOOTSTRAP_SERVERS=127.0.0.1:9092
 [ -x zig-out/bin/kite ] || zig build
 
-if [ "$SHARD" != transactions-groups ]; then
+check_quickstart_smoke() {
 
+local topic=kite-e2e
 docker exec "$NAME" /opt/kafka/bin/kafka-topics.sh \
-    --bootstrap-server localhost:9092 --create --topic "$TOPIC" \
+    --bootstrap-server localhost:9092 --create --topic "$topic" \
     --partitions 1 --replication-factor 1 >/dev/null
 
 zig-out/bin/kite topic create kite-quickstart
@@ -125,7 +150,11 @@ awk '/^send [0-9]+B: 00110001/ { handshake++ }
 echo "PASS SASL follow reauthenticates without reconnecting"
 
 echo "== smoke.sh =="
-scripts/smoke.sh "$TOPIC"
+scripts/smoke.sh "$topic"
+
+}
+
+check_stream_produce() {
 
 # Stream more input than the producer's address space limit and check the
 # entire single-partition roundtrip (bytes, count, and order).
@@ -170,6 +199,10 @@ for line in sys.stdin.buffer:
 assert seen == set(range(5000)) and set(last_record) == set(range(16))
 ' || fail "stream-produce: missing, corrupt, or out-of-order records across 16 partitions"
 echo "PASS stream-produce: 16 partitions with idempotence disabled under a 128 MiB limit"
+
+}
+
+check_produce_formats() {
 
 # README Quickstart, verbatim apart from the topic name: a fresh topic is
 # auto-created by produce, and `-B -n 1 --idle 3s --json | jq -r .value` must print
@@ -500,6 +533,10 @@ assert latency and float(latency[1]) < 1000, stderr
 print(f"PASS ack latency: {latency[1]}ms with stdin open for 3s after delivery")
 PY
 
+}
+
+check_consume() {
+
 # Stopping bounds: `-n 1` on an empty topic bounds records, not time, so it
 # must outlast the default 5s piped idle timeout; explicit idle still stops it.
 EMPTY_TOPIC="kite-empty-$(date +%s)-$RANDOM"
@@ -765,6 +802,10 @@ PY
 
 FOLLOW_TOPIC="kite-follow-$(date +%s)-$RANDOM"
 zig-out/bin/kite topic create -p 1 -r 1 "$FOLLOW_TOPIC" >/dev/null
+trap 'if [ -n "${FOLLOW_PID:-}" ]; then
+    kill "$FOLLOW_PID" 2>/dev/null || true
+    wait "$FOLLOW_PID" 2>/dev/null || true
+fi' EXIT
 KITE_FOLLOW_METADATA_MS=250 timeout -k 2s 20s zig-out/bin/kite consume \
     -B --follow -n 6 --format json "$FOLLOW_TOPIC" >"$TMP/follow.json" 2>"$TMP/follow.err" &
 FOLLOW_PID=$!
@@ -826,6 +867,19 @@ with subprocess.Popen([kite, "consume", "-B", "--follow", topic], stdout=subproc
 print("PASS idle caps Fetch and follow stops on replacement topic")
 PY
 
+# The group consume above creates __consumer_offsets. It must be hidden without -a.
+if zig-out/bin/kite topic list -a | grep -qx '__consumer_offsets'; then
+    if zig-out/bin/kite topic list | grep -qx '__consumer_offsets'; then
+        fail "topic: __consumer_offsets visible without -a"
+    fi
+else
+    echo "SKIP topic: __consumer_offsets assertion (broker has not created it)"
+fi
+
+}
+
+check_csv_pipe() {
+
 # CSV over a pipe must yield the same records as file redirection (a pipe's
 # first read is not seekable and used to be mistaken for EOF), including
 # --key column selection; a slow, chunked writer must not truncate or hang.
@@ -883,11 +937,19 @@ csv_output=$(csv_dump "$csv_header_topic")
     || fail "csv: unexpected BOM or rejected-row output $csv_output"
 echo "PASS csv-pipe"
 
+}
+
+check_pipes_and_topics() {
+
+local topic=kite-e2e-pipe
+zig-out/bin/kite topic create -p 1 "$topic"
+printf '%01024d\n' {1..256} | zig-out/bin/kite produce --format value "$topic"
+
 # Early pipe closure: once `head` exits, kite sees the closed sink and must
 # exit 0 without SIGPIPE noise on stderr (README: status 0).
-err=$(mktemp)
+err="$TMP/early-pipe.err"
 set +e
-zig-out/bin/kite consume -B -t 5s "$TOPIC" 2>"$err" | head -n 1 >/dev/null
+zig-out/bin/kite consume -B -t 5s "$topic" 2>"$err" | head -n 1 >/dev/null
 rc=${PIPESTATUS[0]}
 set -e
 [ "$rc" -eq 0 ] || fail "early-pipe: kite consume exited $rc after head closed the pipe"
@@ -900,9 +962,9 @@ echo "PASS early-pipe"
 
 # /dev/full: a write error must surface as a nonzero exit with a kite: line.
 if [ -w /dev/full ] && ! echo probe >/dev/full 2>/dev/null; then
-    err=$(mktemp)
+    err="$TMP/dev-full.err"
     set +e
-    zig-out/bin/kite consume -B -t 5s "$TOPIC" >/dev/full 2>"$err"
+    zig-out/bin/kite consume -B -t 5s "$topic" >/dev/full 2>"$err"
     rc=$?
     set -e
     [ "$rc" -ne 0 ] || fail "dev-full: kite consume exited 0 despite full sink"
@@ -919,7 +981,7 @@ fi
 # ---------------------------------------------------------------- topics
 echo "== topic management =="
 TT=kite-topic-e2e
-TERR=$(mktemp)
+TERR="$TMP/topic.err"
 zig-out/bin/kite topic delete -y --if-exists "$TT" >/dev/null 2>&1 || true
 
 zig-out/bin/kite topic create -p 3 -r 1 --set retention.ms=3600000 "$TT" 2>"$TERR" || {
@@ -1066,16 +1128,6 @@ grep -Eq 'UNKNOWN_TOPIC_(OR_PARTITION|ID); try: kite topic list' <<<"$err" \
 zig-out/bin/kite topic delete -y --if-exists "$TT" 2>/dev/null \
     || fail "topic: delete --if-exists did not exit 0"
 
-# Internal topics are hidden by default and shown with -a (the earlier
-# consume tests created __consumer_offsets on this broker).
-if zig-out/bin/kite topic list -a | grep -qx '__consumer_offsets'; then
-    if zig-out/bin/kite topic list | grep -qx '__consumer_offsets'; then
-        fail "topic: __consumer_offsets visible without -a"
-    fi
-else
-    echo "SKIP topic: __consumer_offsets assertion (broker has not created it)"
-fi
-
 # A freshly created topic is consumable immediately (waitForTopic poll).
 zig-out/bin/kite topic create "$TT" 2>/dev/null || fail "topic: recreate failed"
 timeout 15s zig-out/bin/kite consume -n 0 --idle 500ms "$TT" >/dev/null 2>&1 \
@@ -1084,9 +1136,9 @@ zig-out/bin/kite topic delete -y "$TT" >/dev/null 2>&1 || true
 rm -f "$TERR"
 echo "PASS topic"
 
-fi
+}
 
-if [ "$SHARD" != core ]; then
+check_txn() {
 
 echo "== transactional produce =="
 TXN_TOPIC=kite-txn-e2e
@@ -1276,19 +1328,49 @@ ru_out=$(zig-out/bin/kite consume -B --read-uncommitted -n 9 --idle 3s --format 
 ru_want=$(printf 'before-int-1\nbefore-int-2\nsentinel-int-1\nsentinel-int-2')
 [ "$ru_out" = "$ru_want" ] || fail "txn: read_uncommitted did not see SIGINT-aborted + sentinel records: [$ru_out]"
 
-python3 scripts/check-txn-faults.py "$PWD/zig-out/bin/kite" "$NAME"
-timeout 180s python3 scripts/check-txn-streaming.py "$PWD/zig-out/bin/kite"
-
 zig-out/bin/kite topic delete -y "$TXN_TOPIC" "$TXN_ABORT" "$TXN_INT" >/dev/null 2>&1 || true
 echo "PASS txn"
 
-echo "== consumer groups =="
-GROUP_LOG=${KITE_GROUP_LOG_DIR:-$HOME/kite-group-e2e-$(date +%s)}
-mkdir -p "$GROUP_LOG"
-echo "group logs: $GROUP_LOG"
-python3 scripts/check-groups.py "$PWD/zig-out/bin/kite" "$GROUP_LOG"
+}
 
+check_groups() {
+    local suite=$1
+    local group_log=${KITE_GROUP_LOG_DIR:-$HOME/kite-group-e2e-$(date +%s)}
+    mkdir -p "$group_log"
+    echo "group logs: $group_log"
+    python3 scripts/check-groups.py "$PWD/zig-out/bin/kite" "$group_log" "$suite"
+}
+
+shards=("$SHARD")
+if [ "$SHARD" = all ]; then
+    shards=(produce consume-admin transactions groups)
 fi
+for shard in "${shards[@]}"; do
+    echo "== shard: $shard =="
+    case "$shard" in
+        produce)
+            start_task quickstart-smoke check_quickstart_smoke
+            start_task stream-produce check_stream_produce
+            start_task produce-formats check_produce_formats
+            ;;
+        consume-admin)
+            start_task consume check_consume
+            start_task csv-pipe check_csv_pipe
+            start_task pipes-and-topics check_pipes_and_topics
+            ;;
+        transactions)
+            start_task transactional-produce check_txn
+            start_task txn-faults python3 scripts/check-txn-faults.py "$PWD/zig-out/bin/kite" "$NAME"
+            start_task txn-streaming timeout 180s python3 scripts/check-txn-streaming.py "$PWD/zig-out/bin/kite"
+            start_task txn-group-offsets check_groups transactions
+            ;;
+        groups)
+            # The ACL checks must run without other tasks sharing the broker.
+            check_groups membership
+            ;;
+    esac
+    wait_tasks
+done
 
 status=0
 echo "ok: e2e against $IMAGE"
