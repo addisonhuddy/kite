@@ -71,7 +71,7 @@ jobs:
           path: zig-out/bin/kite
           if-no-files-found: error
 
-  e2e:
+  e2e-shard:
     runs-on: ubuntu-latest
     needs: build
     timeout-minutes: 15
@@ -109,6 +109,32 @@ jobs:
         run: |
           if docker image inspect "$KITE_KAFKA_IMAGE" >/dev/null 2>&1; then
             docker save -o "$RUNNER_TEMP/kafka-image.tar" "$KITE_KAFKA_IMAGE"
+          fi
+
+  e2e:
+    if: always() && !cancelled()
+    needs: [changes, build, e2e-shard]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          INTEGRATION: ${{ needs.changes.outputs.integration }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          SHARDS_RESULT: ${{ needs.e2e-shard.result }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            if [ "$CHANGES_RESULT" != success ]; then
+              echo "Changed-path check did not succeed: $CHANGES_RESULT" >&2
+              exit 1
+            fi
+            if [ "$INTEGRATION" = false ]; then
+              echo "Docs-only PR; integration tests not required."
+              exit 0
+            fi
+          fi
+          if [ "$BUILD_RESULT" != success ] || [ "$SHARDS_RESULT" != success ]; then
+            echo "Integration did not succeed: build=$BUILD_RESULT, shards=$SHARDS_RESULT" >&2
+            exit 1
           fi
 
   e2e-multibroker:
