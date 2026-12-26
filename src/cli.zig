@@ -336,8 +336,9 @@ const config_help =
     "  Searches for kite.yaml or kite.properties in ./, $XDG_CONFIG_HOME/kite/,\n" ++
     "  ~/.config/kite/ (kite.yaml wins in each directory).\n" ++
     "  Environment: BOOTSTRAP_SERVERS, SECURITY_PROTOCOL,\n" ++
-    "  SASL_MECHANISM, SASL_USERNAME, SASL_PASSWORD,\n" ++
-    "  SSL_TRUSTSTORE_LOCATION, KAFKA_PROPERTIES (path to a config file),\n" ++
+    "  SASL_MECHANISM, SASL_USERNAME, SASL_PASSWORD, SASL_OAUTHBEARER_TOKEN,\n" ++
+    "  SSL_TRUSTSTORE_LOCATION, SSL_KEYSTORE_LOCATION, SSL_KEYSTORE_KEY,\n" ++
+    "  KAFKA_PROPERTIES (path to a config file),\n" ++
     "  KITE_TARGET (named cluster).\n" ++
     "  kite.yaml's `clusters:` maps names to settings. Cluster selection:\n" ++
     "  @NAME, then KITE_TARGET, saved current cluster, then YAML `default:`.\n" ++

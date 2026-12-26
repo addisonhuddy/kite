@@ -136,6 +136,7 @@ pub const Client = struct {
     api_ranges: std.AutoHashMapUnmanaged(i16, ApiRange),
     txn_version_max: i16 = 0,
     ca: ?std.crypto.Certificate.Bundle,
+    tls_identity: ?transport.TlsIdentity = null,
     /// diagnostic detail for error messages
     err_ctx: [512]u8,
     /// Queue of sent-but-unacknowledged ProduceRequests; drained by
@@ -235,6 +236,7 @@ pub const Client = struct {
         c.txn_added_parts.deinit(c.alloc);
         c.last_offsets.deinit(c.alloc);
         if (c.ca) |*b| b.deinit(c.alloc);
+        if (c.tls_identity) |*identity| identity.deinit(c.alloc);
     }
 
     pub fn setErr(c: *Client, comptime fmt: []const u8, args: anytype) void {
@@ -340,21 +342,34 @@ pub const Client = struct {
         return &c.ca.?;
     }
 
+    fn loadTlsOptions(c: *Client) !transport.TlsOptions {
+        const ca = try c.loadCa();
+        if (c.cfg.ssl_keystore_location) |path| {
+            if (c.tls_identity == null)
+                c.tls_identity = transport.TlsIdentity.load(c.io, c.alloc, path, c.cfg.ssl_keystore_key) catch |err| {
+                    c.setErr("cannot load TLS client credentials (check ssl.keystore.location and ssl.keystore.key): {s}", .{@errorName(err)});
+                    return error.TlsClientIdentityLoadFailed;
+                };
+        }
+        return .{ .ca = ca, .identity = if (c.tls_identity) |*identity| identity else null };
+    }
+
     const ConnectionRole = enum { control, broker, group_coordinator };
 
     fn connectOne(c: *Client, host: []const u8, port: u16, role: ConnectionRole) !*Conn {
         const remaining = try c.groupRemainingMs();
-        const ca: ?*std.crypto.Certificate.Bundle = if (c.cfg.needsTls())
-            try c.loadCa()
+        const tls_options: ?transport.TlsOptions = if (c.cfg.needsTls())
+            try c.loadTlsOptions()
         else
             null;
-        const conn = transport.connect(c.io, c.alloc, c.env, host, port, ca, if (c.group_deadline != null) remaining else null) catch |err| {
+        const conn = transport.connect(c.io, c.alloc, c.env, host, port, tls_options, if (c.group_deadline != null) remaining else null) catch |err| {
             switch (err) {
                 error.TlsHandshakeAuthFailed => c.setErr(
                     "TLS certificate verification failed for {s}:{d} (check ssl.truststore.location)",
                     .{ host, port },
                 ),
                 error.TlsFailed => c.setErr("TLS handshake failed for {s}:{d}", .{ host, port }),
+                error.TlsClientAuthFailed => c.setErr("TLS client authentication failed for {s}:{d} (requires TLS 1.3 and a supported client key)", .{ host, port }),
                 error.ConnectionRefused => c.setErr(
                     "connection refused by {s}:{d} (is a broker listening there?)",
                     .{ host, port },
@@ -726,6 +741,7 @@ pub const Client = struct {
             .plain => try c.saslPlain(conn, auth_version),
             .scram_sha_256 => try c.saslScram(conn, auth_version, .sha256),
             .scram_sha_512 => try c.saslScram(conn, auth_version, .sha512),
+            .oauthbearer => try c.saslOauthBearer(conn, auth_version),
         };
         conn.sasl_renewal = saslRenewalSchedule(handshake_received, lifetime_ms, conn.sasl_auth_version != null);
         conn.sasl_auth_version = auth_version;
@@ -797,6 +813,34 @@ pub const Client = struct {
         return r.lifetime_ms;
     }
 
+    fn saslOauthBearer(c: *Client, conn: *Conn, auth_version: ?i16) !i64 {
+        const bearer = c.cfg.sasl_oauthbearer_token.?;
+        const token = try std.fmt.allocPrint(c.alloc, "n,,\x01auth=Bearer {s}\x01\x01", .{bearer});
+        defer {
+            std.crypto.secureZero(u8, token);
+            c.alloc.free(token);
+        }
+        const r = try c.saslToken(conn, auth_version, token);
+        defer c.alloc.free(r.frame);
+        if (r.err_code != 0) {
+            return c.oauthBearerFailure(bearer, r.err_msg orelse protocol.ErrorCode.name(@fromBackingInt(@intCast(r.err_code))));
+        }
+        if (r.auth_bytes.len != 0) {
+            const ack = c.saslToken(conn, auth_version, "\x01") catch null;
+            if (ack) |reply| c.alloc.free(reply.frame);
+            return c.oauthBearerFailure(bearer, r.auth_bytes);
+        }
+        return r.lifetime_ms;
+    }
+
+    fn oauthBearerFailure(c: *Client, bearer: []const u8, detail: []const u8) error{SaslAuthFailed} {
+        const safe_detail = if (std.mem.indexOf(u8, detail, bearer) == null) detail else "<redacted>";
+        var out = std.Io.Writer.fixed(c.err_ctx[0 .. c.err_ctx.len - 1]);
+        out.print("SASL OAUTHBEARER auth failed: {f}", .{term.escaped(safe_detail)}) catch {};
+        c.err_ctx[out.end] = 0;
+        return error.SaslAuthFailed;
+    }
+
     fn saslScram(c: *Client, conn: *Conn, auth_version: ?i16, comptime sha: scram.Sha) !i64 {
         const S = scram.Scram(sha);
         const first = try S.clientFirst(c.io, c.alloc, c.cfg.sasl_username.?);
@@ -811,8 +855,11 @@ pub const Client = struct {
             return error.SaslAuthFailed;
         }
 
-        const final_msg = st.serverFirst(c.alloc, r.auth_bytes, c.cfg.sasl_password.?) catch {
-            c.setErr("SCRAM server-first parse failed", .{});
+        const final_msg = st.serverFirst(c.alloc, r.auth_bytes, c.cfg.sasl_password.?) catch |err| {
+            switch (err) {
+                error.IterationsTooLow => c.setErr("SCRAM server iteration count is below the minimum of {d}", .{scram.min_iterations}),
+                else => c.setErr("SCRAM server-first parse failed", .{}),
+            }
             return error.ScramFailed;
         };
         defer c.alloc.free(final_msg);
@@ -3424,6 +3471,70 @@ test "idle produce drain defers retries without waiting for other broker replies
     try std.testing.expectEqual(2, c.produce_acked);
     try std.testing.expect(c.drainStopActive(.ready, 0));
     try std.testing.expect(!c.settleProduceBeforeAbort());
+}
+
+test "OAUTHBEARER sends RFC 7628 initial response and acknowledges a challenge" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    const cfg: config.Config = .{ .bootstrap_servers = &.{}, .sasl_oauthbearer_token = "test.token" };
+    var c = Client.init(alloc, io, &env, &cfg);
+    defer c.deinit();
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    for ([_][]const u8{ "", "{\"status\":\"invalid_token\"}", "token test.token failed" }) |challenge| {
+        const conn = try transport.connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), null, null);
+        defer alloc.destroy(conn);
+        defer conn.close();
+        const peer = try server.accept(io);
+        defer peer.close(io);
+        var writer_buf: [128]u8 = undefined;
+        var writer = peer.writer(io, &writer_buf);
+        try writer.interface.writeInt(u32, @intCast(challenge.len), .big);
+        try writer.interface.writeAll(challenge);
+        if (challenge.len != 0) try writer.interface.writeInt(u32, 0, .big);
+        try writer.interface.flush();
+
+        if (challenge.len == 0) {
+            try std.testing.expectEqual(@as(i64, 0), try c.saslOauthBearer(conn, null));
+        } else {
+            try std.testing.expectError(error.SaslAuthFailed, c.saslOauthBearer(conn, null));
+            const expected_detail = if (std.mem.indexOf(u8, challenge, "test.token") == null) challenge else "<redacted>";
+            try std.testing.expect(std.mem.endsWith(u8, c.errDetail(), expected_detail));
+        }
+        var reader_buf: [128]u8 = undefined;
+        var reader = peer.reader(io, &reader_buf);
+        const n = try reader.interface.takeInt(u32, .big);
+        const expected = "n,,\x01auth=Bearer test.token\x01\x01";
+        try std.testing.expectEqual(@as(u32, expected.len), n);
+        try std.testing.expectEqualStrings(expected, try reader.interface.take(n));
+        if (challenge.len != 0) {
+            try std.testing.expectEqual(@as(u32, 1), try reader.interface.takeInt(u32, .big));
+            try std.testing.expectEqual(@as(u8, 1), try reader.interface.takeByte());
+        }
+    }
+
+    const conn = try transport.connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), null, null);
+    defer alloc.destroy(conn);
+    defer conn.close();
+    const peer = try server.accept(io);
+    defer peer.close(io);
+    var encoder = Encoder.init(alloc);
+    defer encoder.deinit();
+    try encoder.i32v(protocol.lastCorrelationId() +% 1);
+    try encoder.i16v(58); // SASL_AUTHENTICATION_FAILED
+    try encoder.nullableString("broker denied token");
+    try encoder.i32v(0);
+    try encoder.i64v(0);
+    var writer_buf: [128]u8 = undefined;
+    var writer = peer.writer(io, &writer_buf);
+    try writer.interface.writeInt(u32, @intCast(encoder.written().len), .big);
+    try writer.interface.writeAll(encoder.written());
+    try writer.interface.flush();
+    try std.testing.expectError(error.SaslAuthFailed, c.saslOauthBearer(conn, 1));
+    try std.testing.expectEqualStrings("SASL OAUTHBEARER auth failed: broker denied token", c.errDetail());
 }
 
 test "SASL renewal respects the broker minimum even when sessions are short" {

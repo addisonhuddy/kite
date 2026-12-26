@@ -1,8 +1,15 @@
 //! Framed request/response transport over TCP, optionally wrapped in TLS
-//! via std.crypto.tls.
+//! via the Zig TLS client.
 
 const std = @import("std");
 const protocol = @import("protocol.zig");
+const TlsClient = @import("tls_client.zig");
+pub const TlsIdentity = @import("tls_identity.zig").Identity;
+
+pub const TlsOptions = struct {
+    ca: *std.crypto.Certificate.Bundle,
+    identity: ?*const TlsIdentity = null,
+};
 
 pub const TransportError = error{
     ConnectFailed,
@@ -11,6 +18,7 @@ pub const TransportError = error{
     HostNotFound,
     TlsFailed,
     TlsHandshakeAuthFailed,
+    TlsClientAuthFailed,
     IoFailed,
     IoTimedOut,
     WaitHookAborted,
@@ -20,7 +28,7 @@ pub const TransportError = error{
     OutOfMemory,
 };
 
-const rbuf_len = std.crypto.tls.Client.min_buffer_len + 4096;
+const rbuf_len = TlsClient.min_buffer_len + 4096;
 // Net send buffer: large enough to hold many TLS records so socket writes
 // are amortized — ciphertext only reaches the wire on explicit flush.
 const wbuf_len = 512 * 1024;
@@ -227,7 +235,7 @@ pub const Conn = struct {
     fetch_by_id: bool = false,
     epoch_lookup: bool = false,
     ca_lock: std.Io.RwLock,
-    tls_client: ?std.crypto.tls.Client,
+    tls_client: ?TlsClient,
     /// Set when the last send carried a SASL token; the matching response
     /// dump is redacted too.
     redact_next_recv: bool,
@@ -466,7 +474,7 @@ test "connect enforces shared deadline across TCP and TLS handshake" {
     var ca: std.crypto.Certificate.Bundle = .empty;
     defer ca.deinit(alloc);
     const started = std.Io.Timestamp.now(io, .awake);
-    try std.testing.expectError(error.ConnectTimedOut, connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), &ca, 50));
+    try std.testing.expectError(error.ConnectTimedOut, connect(io, alloc, &env, "127.0.0.1", server.socket.address.getPort(), .{ .ca = &ca }, 50));
     try std.testing.expect(started.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds() < 300);
 }
 
@@ -509,14 +517,14 @@ test "setReadDeadline enforces absolute deadline across fragmented reads" {
     try std.testing.expect(started.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds() < 200);
 }
 
-/// Establish a connection: TCP, then TLS if `ca` is set (SNI + verification on).
+/// Establish a connection: TCP, then TLS if configured (SNI + verification on).
 pub fn connect(
     io: std.Io,
     alloc: std.mem.Allocator,
     env: *std.process.Environ.Map,
     host: []const u8,
     port: u16,
-    ca: ?*std.crypto.Certificate.Bundle,
+    tls_options: ?TlsOptions,
     timeout_ms: ?u64,
 ) TransportError!*Conn {
     const deadline: ?std.Io.Timestamp = if (timeout_ms) |ms|
@@ -559,16 +567,17 @@ pub fn connect(
         setTimeout(c, @intCast(rem));
     }
 
-    if (ca) |bundle| {
+    if (tls_options) |options| {
         if (deadline) |dl| {
             c.net_reader.cancellation = .{ .io = io, .deadline = dl, .stop = null };
         }
         defer c.net_reader.cancellation = null;
-        var entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
+        var entropy: [TlsClient.Options.entropy_len]u8 = undefined;
         io.randomSecure(&entropy) catch io.random(&entropy);
-        const client = std.crypto.tls.Client.init(c.input, c.output, .{
+        const client = TlsClient.init(c.input, c.output, .{
             .host = .{ .explicit = host },
-            .ca = .{ .bundle = .{ .gpa = alloc, .io = io, .lock = &c.ca_lock, .bundle = bundle } },
+            .ca = .{ .bundle = .{ .gpa = alloc, .io = io, .lock = &c.ca_lock, .bundle = options.ca } },
+            .identity = options.identity,
             .read_buffer = &c.tls_rbuf,
             .write_buffer = &c.tls_wbuf,
             .entropy = &entropy,
@@ -581,6 +590,7 @@ pub fn connect(
             if (c.debug)
                 std.debug.print("tls init: {s}\n", .{@errorName(err)});
             const failed: TransportError = switch (err) {
+                error.TlsClientAuthFailed => error.TlsClientAuthFailed,
                 error.TlsCertificateNotVerified, error.CertificateHostMismatch, error.CertificateIssuerMismatch, error.CertificateExpired, error.CertificateNotYetValid, error.CertificatePublicKeyInvalid, error.CertificateSignatureInvalid, error.UnsupportedCertificateVersion => error.TlsHandshakeAuthFailed,
                 else => error.TlsFailed,
             };

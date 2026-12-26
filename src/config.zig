@@ -4,7 +4,7 @@ const transport = @import("transport.zig");
 const yaml = @import("yaml.zig");
 
 pub const SecurityProtocol = enum { plaintext, ssl, sasl_ssl, sasl_plaintext };
-pub const SaslMechanism = enum { plain, scram_sha_256, scram_sha_512 };
+pub const SaslMechanism = enum { plain, scram_sha_256, scram_sha_512, oauthbearer };
 
 pub const max_fetch_bytes: usize = transport.max_response_len - (1 << 20);
 
@@ -14,7 +14,10 @@ pub const Config = struct {
     sasl_mechanism: ?SaslMechanism = null,
     sasl_username: ?[]const u8 = null,
     sasl_password: ?[]const u8 = null,
+    sasl_oauthbearer_token: ?[]const u8 = null,
     ssl_truststore_location: ?[]const u8 = null,
+    ssl_keystore_location: ?[]const u8 = null,
+    ssl_keystore_key: ?[]const u8 = null,
     linger_ms: u64 = 50,
     batch_size: usize = 1 << 20,
     fetch_max_bytes: usize = 8 << 20,
@@ -45,6 +48,8 @@ pub const LoadError = error{
     InvalidSaslMechanism,
     MissingSaslMechanism,
     MissingSaslCredentials,
+    MissingSaslOauthBearerToken,
+    MissingSslKeystoreLocation,
     /// A target was selected but the file defines no such cluster.
     UnknownTarget,
     /// @NAME/KITE_TARGET was given but no config file was found.
@@ -92,7 +97,10 @@ pub const Key = enum {
     sasl_mechanism,
     sasl_username,
     sasl_password,
+    sasl_oauthbearer_token,
     ssl_truststore_location,
+    ssl_keystore_location,
+    ssl_keystore_key,
     linger_ms,
     batch_size,
     fetch_max_bytes,
@@ -120,7 +128,10 @@ pub const key_names = std.EnumArray(Key, []const u8).init(.{
     .sasl_mechanism = "sasl.mechanism",
     .sasl_username = "sasl.username",
     .sasl_password = "sasl.password",
+    .sasl_oauthbearer_token = "sasl.oauthbearer.token",
     .ssl_truststore_location = "ssl.truststore.location",
+    .ssl_keystore_location = "ssl.keystore.location",
+    .ssl_keystore_key = "ssl.keystore.key",
     .linger_ms = "linger.ms",
     .batch_size = "batch.size",
     .fetch_max_bytes = "fetch.max.bytes",
@@ -150,7 +161,10 @@ pub fn valueString(cfg: *const Config, alloc: std.mem.Allocator, key: Key) ![]co
         .sasl_mechanism => return if (cfg.sasl_mechanism) |m| mechName(m) else "",
         .sasl_username => return cfg.sasl_username orelse "",
         .sasl_password => return if (cfg.sasl_password != null) "********" else "",
+        .sasl_oauthbearer_token => return if (cfg.sasl_oauthbearer_token != null) "********" else "",
         .ssl_truststore_location => return cfg.ssl_truststore_location orelse "",
+        .ssl_keystore_location => return cfg.ssl_keystore_location orelse "",
+        .ssl_keystore_key => return cfg.ssl_keystore_key orelse "",
         .linger_ms => return fmtInt(alloc, cfg.linger_ms),
         .batch_size => return fmtInt(alloc, cfg.batch_size),
         .fetch_max_bytes => return fmtInt(alloc, cfg.fetch_max_bytes),
@@ -165,7 +179,7 @@ fn fmtInt(alloc: std.mem.Allocator, v: u64) ![]const u8 {
 }
 
 pub fn isSecret(key: Key) bool {
-    return key == .sasl_password;
+    return key == .sasl_password or key == .sasl_oauthbearer_token;
 }
 
 fn protoName(p: SecurityProtocol) []const u8 {
@@ -308,7 +322,10 @@ const env_keys = [_][2][]const u8{
     .{ "SASL_MECHANISM", "sasl.mechanism" },
     .{ "SASL_USERNAME", "sasl.username" },
     .{ "SASL_PASSWORD", "sasl.password" },
+    .{ "SASL_OAUTHBEARER_TOKEN", "sasl.oauthbearer.token" },
     .{ "SSL_TRUSTSTORE_LOCATION", "ssl.truststore.location" },
+    .{ "SSL_KEYSTORE_LOCATION", "ssl.keystore.location" },
+    .{ "SSL_KEYSTORE_KEY", "ssl.keystore.key" },
 };
 
 fn overriddenByEnv(env: *std.process.Environ.Map, key: []const u8) bool {
@@ -335,9 +352,13 @@ pub fn load(
     var ov = overrides;
     ov.current = validatedCurrent(io, alloc, env, doc, source);
     const cfg = try applyProps(alloc, env, doc, ov, source);
-    const password_origin = source.origins.get(.sasl_password);
-    if (password_origin == .file or password_origin == .target)
+    for (std.enums.values(Key)) |key| {
+        if (!isSecret(key)) continue;
+        const origin = source.origins.get(key);
+        if (origin != .file and origin != .target) continue;
         warnIfLoosePerms(io, source.file.?);
+        break;
+    }
     return cfg;
 }
 
@@ -606,14 +627,20 @@ pub fn applyProps(
         },
         else => {},
     }
-    if (cfg.sasl_mechanism != null) {
-        if (cfg.sasl_username == null or cfg.sasl_password == null)
-            return error.MissingSaslCredentials;
-    }
+    if (cfg.sasl_mechanism) |mechanism| switch (mechanism) {
+        .plain, .scram_sha_256, .scram_sha_512 => if (cfg.sasl_username == null or cfg.sasl_password == null)
+            return error.MissingSaslCredentials,
+        .oauthbearer => {
+            const token = cfg.sasl_oauthbearer_token orelse return error.MissingSaslOauthBearerToken;
+            if (token.len == 0) return error.MissingSaslOauthBearerToken;
+        },
+    };
+    if (cfg.ssl_keystore_key != null and cfg.ssl_keystore_location == null)
+        return error.MissingSslKeystoreLocation;
     return cfg;
 }
 
-/// Warn when a properties file that supplied sasl.password is readable by
+/// Warn when a config file that supplied a secret is readable by
 /// group/other users.
 fn warnIfLoosePerms(io: std.Io, path: []const u8) void {
     const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return;
@@ -648,7 +675,10 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
             return error.InvalidSaslMechanism,
         .sasl_username => cfg.sasl_username = val,
         .sasl_password => cfg.sasl_password = val,
+        .sasl_oauthbearer_token => cfg.sasl_oauthbearer_token = val,
         .ssl_truststore_location => cfg.ssl_truststore_location = val,
+        .ssl_keystore_location => cfg.ssl_keystore_location = val,
+        .ssl_keystore_key => cfg.ssl_keystore_key = val,
         .linger_ms => cfg.linger_ms = std.fmt.parseInt(u64, val, 10) catch {
             warn("invalid linger.ms '{f}' ignored", .{term.escaped(val)});
             return;
@@ -714,6 +744,7 @@ fn mechFromString(s: []const u8) ?SaslMechanism {
     if (std.ascii.eqlIgnoreCase(s, "PLAIN")) return .plain;
     if (std.ascii.eqlIgnoreCase(s, "SCRAM-SHA-256")) return .scram_sha_256;
     if (std.ascii.eqlIgnoreCase(s, "SCRAM-SHA-512")) return .scram_sha_512;
+    if (std.ascii.eqlIgnoreCase(s, "OAUTHBEARER")) return .oauthbearer;
     return null;
 }
 
@@ -722,6 +753,7 @@ pub fn mechName(m: SaslMechanism) []const u8 {
         .plain => "PLAIN",
         .scram_sha_256 => "SCRAM-SHA-256",
         .scram_sha_512 => "SCRAM-SHA-512",
+        .oauthbearer => "OAUTHBEARER",
     };
 }
 
@@ -838,6 +870,52 @@ test "applyProps: override.target beats file default and env, env fills gaps" {
     try std.testing.expectEqual(@as(usize, 4096), cfg.fetch_max_bytes);
     try std.testing.expectEqual(Origin.file, src.origins.get(.fetch_max_bytes));
     try std.testing.expectError(error.InvalidSaslMechanism, applyProps(gpa, &env, doc, .{ .target = "dev" }, &src));
+}
+
+test "applyProps: OAUTHBEARER accepts a token without username and password" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const base = "bootstrap.servers=broker:9093\nsecurity.protocol=SASL_SSL\nsasl.mechanism=oauthbearer\n";
+    var env = try testEnv(alloc, &.{});
+    defer env.deinit();
+    var src: Source = .{};
+    try std.testing.expectError(error.MissingSaslOauthBearerToken, applyProps(alloc, &env, .{ .base = try parse(alloc, base) }, .{}, &src));
+    const doc: Doc = .{ .base = try parse(alloc, base ++ "sasl.oauthbearer.token=file-token\n") };
+    const file_cfg = try applyProps(alloc, &env, doc, .{}, &src);
+    try std.testing.expectEqual(SaslMechanism.oauthbearer, file_cfg.sasl_mechanism.?);
+    try std.testing.expectEqualStrings("OAUTHBEARER", mechName(file_cfg.sasl_mechanism.?));
+    try std.testing.expectEqualStrings("file-token", file_cfg.sasl_oauthbearer_token.?);
+    try std.testing.expectEqual(Origin.file, src.origins.get(.sasl_oauthbearer_token));
+
+    try env.put("SASL_OAUTHBEARER_TOKEN", "env-token");
+    const env_cfg = try applyProps(alloc, &env, doc, .{}, &src);
+    try std.testing.expectEqualStrings("env-token", env_cfg.sasl_oauthbearer_token.?);
+    try std.testing.expectEqual(Origin.env, src.origins.get(.sasl_oauthbearer_token));
+    try std.testing.expect(isSecret(.sasl_oauthbearer_token));
+    try std.testing.expectEqualStrings("********", try valueString(&env_cfg, alloc, .sasl_oauthbearer_token));
+    try std.testing.expectEqualStrings("", try valueString(&.{ .bootstrap_servers = &.{} }, alloc, .sasl_oauthbearer_token));
+}
+
+test "applyProps: mTLS paths are optional and may come from config and environment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const base = "bootstrap.servers=broker:9093\nsecurity.protocol=SSL\n";
+    var env = try testEnv(alloc, &.{});
+    defer env.deinit();
+    var src: Source = .{};
+    const doc: Doc = .{ .base = try parse(alloc, base ++ "ssl.keystore.location=chain.pem\n") };
+    var cfg = try applyProps(alloc, &env, doc, .{}, &src);
+    try std.testing.expectEqualStrings("chain.pem", cfg.ssl_keystore_location.?);
+    try std.testing.expectEqual(null, cfg.ssl_keystore_key);
+    try env.put("SSL_KEYSTORE_KEY", "key.pem");
+    try std.testing.expectError(error.MissingSslKeystoreLocation, applyProps(alloc, &env, .{ .base = try parse(alloc, base) }, .{}, &src));
+    try env.put("SSL_KEYSTORE_LOCATION", "env-chain.pem");
+    cfg = try applyProps(alloc, &env, doc, .{}, &src);
+    try std.testing.expectEqualStrings("env-chain.pem", cfg.ssl_keystore_location.?);
+    try std.testing.expectEqualStrings("key.pem", try valueString(&cfg, alloc, .ssl_keystore_key));
+    try std.testing.expect(!isSecret(.ssl_keystore_key));
 }
 
 test "applyProps: unknown and missing targets" {
