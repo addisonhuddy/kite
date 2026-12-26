@@ -1639,6 +1639,7 @@ const CertificatePublicKey = struct {
             .rsa_pss_pss_sha384,
             .rsa_pss_pss_sha512,
             => .rsassa_pss,
+            .ed25519 => .curveEd25519,
             else => return error.TlsBadSignatureScheme,
         })) return error.TlsBadSignatureScheme;
 
@@ -1787,6 +1788,20 @@ fn testReadError(input_buf: []const u8, tls_version: tls.ProtocolVersion, cipher
     std.testing.expectError(error.ReadFailed, c.reader.stream(&w, .unlimited)) catch
         @panic("expected ReadFailed");
     return c.read_err.?;
+}
+
+test "TLS verifies an Ed25519 CertificateVerify signature" {
+    const Ed25519 = SchemeEddsa(.ed25519);
+    const key = try Ed25519.KeyPair.generateDeterministic(@splat(0));
+    const message = "TLS CertificateVerify input";
+    const signature = try key.sign(message, null);
+    var encoded = int(u16, @backingInt(tls.SignatureScheme.ed25519)) ++ array(u16, u8, signature.toBytes());
+    var cert: CertificatePublicKey = undefined;
+    try cert.init(.curveEd25519, &key.public_key.toBytes());
+    var d: tls.Decoder = .fromTheirSlice(&encoded);
+    try cert.verifySignature(&d, &.{message});
+    d = .fromTheirSlice(&encoded);
+    try std.testing.expectError(error.SignatureVerificationFailed, cert.verifySignature(&d, &.{"different input"}));
 }
 
 test "empty inner plaintext" {
