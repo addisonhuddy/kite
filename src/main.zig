@@ -202,7 +202,28 @@ test "sticky partition initialization samples the available partitions" {
     try std.testing.expectEqual(@as([3]bool, @splat(true)), seen);
 }
 
-pub fn main(init: std.process.Init) !void {
+/// std's default `std.process.Init` links a leak-checking allocator into the
+/// binary, too large for the size limit, so build the fields kite uses here.
+pub fn main(minimal: std.process.Init.Minimal) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{
+        .argv0 = .init(minimal.args),
+        .environ = minimal.environ,
+    });
+    defer threaded.deinit();
+    var environ_map = try minimal.environ.createMap(arena.allocator());
+    return run(.{
+        .minimal = minimal,
+        .arena = &arena,
+        .gpa = std.heap.page_allocator,
+        .io = threaded.io(),
+        .environ_map = &environ_map,
+        .preopens = try .init(arena.allocator()),
+    });
+}
+
+fn run(init: std.process.Init) !void {
     const io = init.io;
     const alloc = init.arena.allocator();
     term.color = .{ .enabled = term.detect(io, std.Io.File.stderr(), init.environ_map) };
@@ -2902,7 +2923,7 @@ const ProduceStdin = struct {
         while (true) {
             if (c.produce_stop) |stop| if (stop.load(.acquire)) return error.ReadFailed;
             const waiting = if (c.outstanding_bytes != 0)
-                c.produceDrainReady(self.topic) catch |err| produceFatal(c, err)
+                c.produceIdle(self.topic) catch |err| produceFatal(c, err)
             else
                 false;
             var timeout: i32 = if (deadline) |end| blk: {

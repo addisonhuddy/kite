@@ -8,6 +8,10 @@ pub const SaslMechanism = enum { plain, scram_sha_256, scram_sha_512, oauthbeare
 pub const GroupProtocol = enum { consumer, classic };
 
 pub const max_fetch_bytes: usize = transport.max_response_len - (1 << 20);
+const max_ms: u64 = std.math.maxInt(i32);
+
+/// Values are the ProduceRequest `acks` field.
+pub const Acks = enum(i16) { all = -1, none = 0, leader = 1 };
 
 pub const Config = struct {
     bootstrap_servers: [][]const u8,
@@ -19,10 +23,20 @@ pub const Config = struct {
     ssl_truststore_location: ?[]const u8 = null,
     ssl_keystore_location: ?[]const u8 = null,
     ssl_keystore_key: ?[]const u8 = null,
+    client_id: []const u8 = "kite",
+    /// Higher than Java's 5 ms and 16 KiB: CLI input arrives in bulk.
     linger_ms: u64 = 50,
     batch_size: usize = 1 << 20,
-    fetch_max_bytes: usize = 8 << 20,
+    /// Only configurable with enable.idempotence=false.
+    acks: Acks = .all,
+    request_timeout_ms: u64 = 30_000,
+    delivery_timeout_ms: u64 = 120_000,
+    retry_backoff_ms: u64 = 100,
+    retry_backoff_max_ms: u64 = 1000,
+    fetch_max_bytes: usize = 50 << 20,
+    max_partition_fetch_bytes: usize = 1 << 20,
     fetch_max_wait_ms: u64 = 500,
+    auto_commit_interval_ms: u64 = 5000,
     client_rack: []const u8 = "",
     group_protocol: GroupProtocol = .consumer,
     group_instance_id: ?[]const u8 = null,
@@ -116,6 +130,14 @@ pub const Key = enum {
     enable_idempotence,
     allow_auto_create_topics,
     transaction_timeout_ms,
+    client_id,
+    acks,
+    max_partition_fetch_bytes,
+    auto_commit_interval_ms,
+    request_timeout_ms,
+    delivery_timeout_ms,
+    retry_backoff_ms,
+    retry_backoff_max_ms,
 };
 
 pub const Origin = enum { default, file, env, flag, target };
@@ -151,6 +173,14 @@ pub const key_names = std.EnumArray(Key, []const u8).init(.{
     .enable_idempotence = "enable.idempotence",
     .allow_auto_create_topics = "allow.auto.create.topics",
     .transaction_timeout_ms = "transaction.timeout.ms",
+    .client_id = "client.id",
+    .acks = "acks",
+    .max_partition_fetch_bytes = "max.partition.fetch.bytes",
+    .auto_commit_interval_ms = "auto.commit.interval.ms",
+    .request_timeout_ms = "request.timeout.ms",
+    .delivery_timeout_ms = "delivery.timeout.ms",
+    .retry_backoff_ms = "retry.backoff.ms",
+    .retry_backoff_max_ms = "retry.backoff.max.ms",
 });
 
 fn keyFromName(name: []const u8) ?Key {
@@ -188,6 +218,18 @@ pub fn valueString(cfg: *const Config, alloc: std.mem.Allocator, key: Key) ![]co
         .enable_idempotence => return if (cfg.enable_idempotence) "true" else "false",
         .allow_auto_create_topics => return if (cfg.allow_auto_create_topics) "true" else "false",
         .transaction_timeout_ms => return fmtInt(alloc, @intCast(cfg.transaction_timeout_ms)),
+        .client_id => return cfg.client_id,
+        .acks => return switch (cfg.acks) {
+            .all => "all",
+            .none => "0",
+            .leader => "1",
+        },
+        .max_partition_fetch_bytes => return fmtInt(alloc, cfg.max_partition_fetch_bytes),
+        .auto_commit_interval_ms => return fmtInt(alloc, cfg.auto_commit_interval_ms),
+        .request_timeout_ms => return fmtInt(alloc, cfg.request_timeout_ms),
+        .delivery_timeout_ms => return fmtInt(alloc, cfg.delivery_timeout_ms),
+        .retry_backoff_ms => return fmtInt(alloc, cfg.retry_backoff_ms),
+        .retry_backoff_max_ms => return fmtInt(alloc, cfg.retry_backoff_max_ms),
     }
 }
 
@@ -656,6 +698,17 @@ pub fn applyProps(
     };
     if (cfg.ssl_keystore_key != null and cfg.ssl_keystore_location == null)
         return error.MissingSslKeystoreLocation;
+    if (cfg.enable_idempotence and cfg.acks != .all) {
+        warn("acks requires enable.idempotence=false; using acks=all", .{});
+        cfg.acks = .all;
+        source.origins.set(.acks, .default);
+    }
+    const min_delivery = @min(cfg.linger_ms +| cfg.request_timeout_ms, max_ms);
+    if (cfg.delivery_timeout_ms < min_delivery) {
+        if (source.origins.get(.delivery_timeout_ms) != .default)
+            warn("delivery.timeout.ms is below linger.ms + request.timeout.ms; using {d}", .{min_delivery});
+        cfg.delivery_timeout_ms = min_delivery;
+    }
     return cfg;
 }
 
@@ -770,8 +823,38 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
             }
             cfg.transaction_timeout_ms = parsed;
         },
+        .client_id => {
+            if (val.len > std.math.maxInt(i16)) {
+                warn("invalid client.id (too long) ignored", .{});
+                return;
+            }
+            cfg.client_id = val;
+        },
+        .acks => cfg.acks = if (std.ascii.eqlIgnoreCase(val, "all") or std.mem.eql(u8, val, "-1"))
+            .all
+        else if (std.mem.eql(u8, val, "0"))
+            .none
+        else if (std.mem.eql(u8, val, "1"))
+            .leader
+        else {
+            warn("invalid acks '{f}' ignored", .{term.escaped(val)});
+            return;
+        },
+        .max_partition_fetch_bytes => cfg.max_partition_fetch_bytes = parseBounded(key, val, 1, std.math.maxInt(i32)) orelse return,
+        .auto_commit_interval_ms => cfg.auto_commit_interval_ms = parseBounded(key, val, 0, max_ms) orelse return,
+        .request_timeout_ms => cfg.request_timeout_ms = parseBounded(key, val, 1, max_ms) orelse return,
+        .delivery_timeout_ms => cfg.delivery_timeout_ms = parseBounded(key, val, 0, max_ms) orelse return,
+        .retry_backoff_ms => cfg.retry_backoff_ms = parseBounded(key, val, 0, max_ms) orelse return,
+        .retry_backoff_max_ms => cfg.retry_backoff_max_ms = parseBounded(key, val, 0, max_ms) orelse return,
     }
     source.origins.set(k, origin);
+}
+
+fn parseBounded(key: []const u8, val: []const u8, min: u64, max: u64) ?u64 {
+    const parsed = std.fmt.parseInt(u64, val, 10) catch null;
+    if (parsed) |v| if (v >= min and v <= max) return v;
+    warn("invalid {f} '{f}' ignored", .{ term.escaped(key), term.escaped(val) });
+    return null;
 }
 
 fn lower(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
@@ -1153,7 +1236,7 @@ test "fetch.max.bytes honors transport limit and rejects zero" {
     defer arena.deinit();
     var cfg: Config = .{ .bootstrap_servers = &.{} };
     var src: Source = .{};
-    try std.testing.expectEqual(@as(usize, 8 << 20), cfg.fetch_max_bytes);
+    try std.testing.expectEqual(@as(usize, 50 << 20), cfg.fetch_max_bytes);
     try applyKey(&cfg, arena.allocator(), &src, .file, "fetch.max.bytes", "33554432");
     try std.testing.expectEqual(@as(usize, 32 << 20), cfg.fetch_max_bytes);
     try std.testing.expectEqual(Origin.file, src.origins.get(.fetch_max_bytes));
@@ -1168,4 +1251,53 @@ test "fetch.max.bytes honors transport limit and rejects zero" {
     try applyKey(&cfg, arena.allocator(), &src, .env, "fetch.max.bytes", at_limit);
     try std.testing.expectEqual(max_fetch_bytes, cfg.fetch_max_bytes);
     try std.testing.expectEqual(Origin.env, src.origins.get(.fetch_max_bytes));
+}
+
+test "client defaults and their keys" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = try testEnv(a, &.{});
+    var src: Source = .{};
+    var cfg = try applyProps(a, &env, try testDoc(a, "bootstrap.servers=h:1\n", null, &.{}), .{}, &src);
+    const defaults = [_]struct { Key, []const u8 }{
+        .{ .client_id, "kite" },
+        .{ .acks, "all" },
+        .{ .max_partition_fetch_bytes, "1048576" },
+        .{ .fetch_max_bytes, "52428800" },
+        .{ .auto_commit_interval_ms, "5000" },
+        .{ .request_timeout_ms, "30000" },
+        .{ .delivery_timeout_ms, "120000" },
+        .{ .retry_backoff_ms, "100" },
+        .{ .retry_backoff_max_ms, "1000" },
+    };
+    for (defaults) |d| try std.testing.expectEqualStrings(d[1], try valueString(&cfg, a, d[0]));
+    for (defaults) |d| {
+        const name = key_names.get(d[0]);
+        const value = if (d[0] == .client_id) "app" else if (d[0] == .acks) "1" else "7";
+        try applyKey(&cfg, a, &src, .file, name, value);
+        try std.testing.expectEqualStrings(value, try valueString(&cfg, a, d[0]));
+        if (d[0] == .client_id) continue;
+        try applyKey(&cfg, a, &src, .env, name, "-2");
+        try applyKey(&cfg, a, &src, .env, name, "2147483648");
+        try std.testing.expectEqualStrings(value, try valueString(&cfg, a, d[0]));
+        try std.testing.expectEqual(Origin.file, src.origins.get(d[0]));
+    }
+    try applyKey(&cfg, a, &src, .file, "acks", "-1");
+    try std.testing.expectEqual(Acks.all, cfg.acks);
+}
+
+test "applyProps: acks needs idempotence off and delivery timeout covers a request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = try testEnv(a, &.{});
+    var src: Source = .{};
+    const idempotent = try applyProps(a, &env, try testDoc(a, "bootstrap.servers=h:1\nacks=1\n", null, &.{}), .{}, &src);
+    try std.testing.expectEqual(Acks.all, idempotent.acks);
+    try std.testing.expectEqual(Origin.default, src.origins.get(.acks));
+    const plain = try applyProps(a, &env, try testDoc(a, "bootstrap.servers=h:1\nacks=0\nenable.idempotence=false\n", null, &.{}), .{}, &src);
+    try std.testing.expectEqual(Acks.none, plain.acks);
+    const short = try applyProps(a, &env, try testDoc(a, "bootstrap.servers=h:1\ndelivery.timeout.ms=10\n", null, &.{}), .{}, &src);
+    try std.testing.expectEqual(@as(u64, 30_050), short.delivery_timeout_ms);
 }

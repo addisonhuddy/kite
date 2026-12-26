@@ -341,7 +341,8 @@ def paused_group_commits(kite):
             broker.before_fetch = pause_on_second_fetch
             threading.Thread(target=broker.serve_forever, daemon=True).start()
             wait_for_status(master, b"kite: paused")
-            deadline = time.monotonic() + 3
+            # Longer than the default auto.commit.interval.ms.
+            deadline = time.monotonic() + 8
             while broker.commits == [{0: 1}] and time.monotonic() < deadline:
                 time.sleep(0.05)
             assert broker.commits == [{0: 1}, {0: 2}], broker.commits
@@ -436,24 +437,27 @@ def foreground_enables_controls(kite):
 def main():
     kite = sys.argv[1]
 
-    # 1. Verify partition_max_bytes honors fetch.max.bytes (default 8 MiB and custom 24 MiB).
+    # 1. Verify fetch.max.bytes and max.partition.fetch.bytes (defaults and custom).
     small_batch = record_batch(0, b"ok")
-    for label, cfg_val, expected in (("default", None, 8 << 20), ("custom-24m", 24 << 20, 24 << 20)):
+    for label, settings, expected, partition_expected in (
+        ("default", "", 50 << 20, 1 << 20),
+        ("custom", f"fetch.max.bytes={24 << 20}\nmax.partition.fetch.bytes={2 << 20}\n", 24 << 20, 2 << 20),
+    ):
         with LargeBroker("budget", batches_by_part={0: {0: small_batch}}) as broker:
             threading.Thread(target=broker.serve_forever, daemon=True).start()
             with tempfile.TemporaryDirectory() as tmp:
                 extra = []
-                if cfg_val is not None:
+                if settings:
                     cfg_path = Path(tmp) / "kite.properties"
-                    cfg_path.write_text(f"fetch.max.bytes={cfg_val}\n")
+                    cfg_path.write_text(settings)
                     extra = ["--config", str(cfg_path)]
                 res = run_kite(kite, broker.server_address[1], ["consume", *extra, "-B", "-n", "1", "--format", "value", "large"])
             assert res.returncode == 0 and res.stdout == "ok\n", (label, res.returncode, res.stderr)
             assert broker.fetch_requests, label
             max_bytes, parts = broker.fetch_requests[0]
             assert max_bytes == expected, (label, max_bytes, expected)
-            assert parts[0][2] == expected, (label, parts[0][2], expected)
-    print("PASS partition_max_bytes honors fetch.max.bytes", flush=True)
+            assert parts[0][2] == partition_expected, (label, parts[0][2], partition_expected)
+    print("PASS fetch.max.bytes and max.partition.fetch.bytes are sent separately", flush=True)
 
     # 2. Verify 15 MiB -> 17 MiB -> trailing small record succeed in standalone and group modes.
     # Build batches using repeated chunks (fast to construct).

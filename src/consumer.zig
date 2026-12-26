@@ -507,7 +507,6 @@ test "retention before the first discovered fetch resets to earliest regardless 
 
 const group_rebalance_timeout_ms = 30000;
 const group_session_assumed_ms = 45000;
-const group_commit_floor_ms = 1000;
 const classic_heartbeat_interval_ms = 3000;
 const group_rpc_min_timeout_ms = 1000;
 const heartbeat_min_timeout_ms = 50;
@@ -922,7 +921,7 @@ const GroupSession = struct {
         }
         const now = std.Io.Timestamp.now(s.c.io, .awake);
         if (!force) if (s.last_commit) |last| {
-            if (last.durationTo(now).toMilliseconds() < group_commit_floor_ms) return;
+            if (last.durationTo(now).toMilliseconds() < s.c.cfg.auto_commit_interval_ms) return;
         };
         const metadata = if (s.classic and s.classic_joining) try s.c.listTopics() else null;
         defer if (metadata) |topics| freeTopicInfo(s.c, topics);
@@ -2014,6 +2013,8 @@ test "fences after long stalls start a current bounded rejoin budget" {
 test "commit floor skips network requests until due" {
     var c: client.Client = undefined;
     c.io = std.testing.io;
+    const cfg: config.Config = .{ .bootstrap_servers = &.{} };
+    c.cfg = &cfg;
     var session: GroupSession = undefined;
     session.c = &c;
     session.last_commit = std.Io.Timestamp.now(c.io, .awake);
@@ -3210,12 +3211,14 @@ const FetchRequestCtx = struct {
     rack_id: []const u8 = "",
     max_wait_ms: u64,
     max_bytes: usize,
+    partition_max_bytes: usize,
     isolation: protocol.Isolation,
     fetch_idle_deadline: ?std.Io.Timestamp = null,
 };
 
 fn encodeFetchBody(e: *Encoder, ctx: FetchRequestCtx) protocol.ProtoError!void {
     const max_bytes: i32 = @intCast(@min(ctx.max_bytes, std.math.maxInt(i32)));
+    const partition_max_bytes: i32 = @intCast(@min(ctx.partition_max_bytes, std.math.maxInt(i32)));
     try e.i32v(-1);
     try e.i32v(@intCast(ctx.max_wait_ms));
     try e.i32v(1);
@@ -3233,7 +3236,7 @@ fn encodeFetchBody(e: *Encoder, ctx: FetchRequestCtx) protocol.ProtoError!void {
             try e.i64v(part.cursor.offset);
             try e.i32v(-1);
             try e.i64v(-1);
-            try e.i32v(max_bytes);
+            try e.i32v(partition_max_bytes);
             try e.tagBuffer();
         }
         try e.tagBuffer();
@@ -3287,7 +3290,7 @@ const FetchSession = struct {
         try next.ensureTotalCapacity(scratch, @intCast(request.parts.len));
         var changed: std.ArrayList(FetchPart) = .empty;
         for (request.parts) |part| {
-            const state: Partition = .{ .offset = part.cursor.offset, .leader_epoch = part.cursor.leader_epoch, .max_bytes = request.max_bytes };
+            const state: Partition = .{ .offset = part.cursor.offset, .leader_epoch = part.cursor.leader_epoch, .max_bytes = request.partition_max_bytes };
             next.putAssumeCapacity(part.pidx, state);
             if (session.id != 0) {
                 const previous = session.sent.get(part.pidx);
@@ -3318,6 +3321,7 @@ const FetchSession = struct {
             .session_epoch = -1,
             .max_wait_ms = 0,
             .max_bytes = 1,
+            .partition_max_bytes = 1,
             .isolation = isolation,
             .rack_id = rack,
         };
@@ -3583,6 +3587,7 @@ fn fetchBroker(
         .parts = ready,
         .max_wait_ms = wait_ms,
         .max_bytes = c.cfg.fetch_max_bytes,
+        .partition_max_bytes = c.cfg.max_partition_fetch_bytes,
         .isolation = opts.isolation,
         .rack_id = target.rackId(c.cfg.client_rack, ready, .now(c.io, .awake)),
         .fetch_idle_deadline = if (opts.group != null) opts.fetch_idle_deadline else null,
@@ -3618,7 +3623,7 @@ fn fetchBroker(
     };
 }
 
-test "fetch request honors fetch.max.bytes for partition_max_bytes" {
+test "fetch request sends fetch.max.bytes and max.partition.fetch.bytes separately" {
     const alloc = std.testing.allocator;
     var cursors = [_]Cursor{
         .{ .pidx = 0, .leader = 1, .offset = 10 },
@@ -3636,6 +3641,7 @@ test "fetch request honors fetch.max.bytes for partition_max_bytes" {
             .parts = &parts,
             .max_wait_ms = 500,
             .max_bytes = budget,
+            .partition_max_bytes = 1 << 20,
             .isolation = .read_committed,
         });
         var d = Decoder.init(e.written());
@@ -3655,7 +3661,7 @@ test "fetch request honors fetch.max.bytes for partition_max_bytes" {
             try std.testing.expectEqual(cursor.offset, try d.i64v());
             _ = try d.i32v();
             _ = try d.i64v();
-            try std.testing.expectEqual(@as(i32, @intCast(budget)), try d.i32v());
+            try std.testing.expectEqual(@as(i32, 1 << 20), try d.i32v());
             try d.tagBuffer();
         }
     }
@@ -3679,6 +3685,7 @@ test "incremental fetch tracks changes, forgotten partitions, broker errors and 
         .parts = &parts,
         .max_wait_ms = 500,
         .max_bytes = 4096,
+        .partition_max_bytes = 4096,
         .isolation = .read_committed,
         .rack_id = "west-1",
     };
