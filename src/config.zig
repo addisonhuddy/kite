@@ -2,11 +2,17 @@ const std = @import("std");
 const term = @import("term.zig");
 const transport = @import("transport.zig");
 const yaml = @import("yaml.zig");
+const compress = @import("compress.zig");
 
 pub const SecurityProtocol = enum { plaintext, ssl, sasl_ssl, sasl_plaintext };
-pub const SaslMechanism = enum { plain, scram_sha_256, scram_sha_512 };
+pub const SaslMechanism = enum { plain, scram_sha_256, scram_sha_512, oauthbearer };
+pub const GroupProtocol = enum { consumer, classic };
 
 pub const max_fetch_bytes: usize = transport.max_response_len - (1 << 20);
+const max_ms: u64 = std.math.maxInt(i32);
+
+/// Values are the ProduceRequest `acks` field.
+pub const Acks = enum(i16) { all = -1, none = 0, leader = 1 };
 
 pub const Config = struct {
     bootstrap_servers: [][]const u8,
@@ -14,14 +20,32 @@ pub const Config = struct {
     sasl_mechanism: ?SaslMechanism = null,
     sasl_username: ?[]const u8 = null,
     sasl_password: ?[]const u8 = null,
+    sasl_oauthbearer_token: ?[]const u8 = null,
     ssl_truststore_location: ?[]const u8 = null,
+    ssl_keystore_location: ?[]const u8 = null,
+    ssl_keystore_key: ?[]const u8 = null,
+    client_id: []const u8 = "kite",
+    /// Higher than Java's 5 ms and 16 KiB: CLI input arrives in bulk.
     linger_ms: u64 = 50,
     batch_size: usize = 1 << 20,
-    fetch_max_bytes: usize = 8 << 20,
+    compression_type: compress.Codec = .none,
+    /// Only configurable with enable.idempotence=false.
+    acks: Acks = .all,
+    request_timeout_ms: u64 = 30_000,
+    delivery_timeout_ms: u64 = 120_000,
+    retry_backoff_ms: u64 = 100,
+    retry_backoff_max_ms: u64 = 1000,
+    fetch_max_bytes: usize = 50 << 20,
+    max_partition_fetch_bytes: usize = 1 << 20,
     fetch_max_wait_ms: u64 = 500,
+    auto_commit_interval_ms: u64 = 5000,
+    client_rack: []const u8 = "",
+    group_protocol: GroupProtocol = .consumer,
+    group_instance_id: ?[]const u8 = null,
     /// Idempotent produce: InitProducerId handshake + per-partition sequence
     /// numbers so broker-side retries/dedup can never duplicate records.
     enable_idempotence: bool = true,
+    allow_auto_create_topics: bool = true,
     /// Transaction timeout sent in InitProducerId for `produce --txn`.
     transaction_timeout_ms: i32 = 60_000,
     /// Verbose diagnostics on stderr (-v / --verbose flag).
@@ -45,6 +69,8 @@ pub const LoadError = error{
     InvalidSaslMechanism,
     MissingSaslMechanism,
     MissingSaslCredentials,
+    MissingSaslOauthBearerToken,
+    MissingSslKeystoreLocation,
     /// A target was selected but the file defines no such cluster.
     UnknownTarget,
     /// @NAME/KITE_TARGET was given but no config file was found.
@@ -92,13 +118,29 @@ pub const Key = enum {
     sasl_mechanism,
     sasl_username,
     sasl_password,
+    sasl_oauthbearer_token,
     ssl_truststore_location,
+    ssl_keystore_location,
+    ssl_keystore_key,
     linger_ms,
     batch_size,
+    compression_type,
     fetch_max_bytes,
     fetch_max_wait_ms,
+    client_rack,
+    group_protocol,
+    group_instance_id,
     enable_idempotence,
+    allow_auto_create_topics,
     transaction_timeout_ms,
+    client_id,
+    acks,
+    max_partition_fetch_bytes,
+    auto_commit_interval_ms,
+    request_timeout_ms,
+    delivery_timeout_ms,
+    retry_backoff_ms,
+    retry_backoff_max_ms,
 };
 
 pub const Origin = enum { default, file, env, flag, target };
@@ -120,13 +162,29 @@ pub const key_names = std.EnumArray(Key, []const u8).init(.{
     .sasl_mechanism = "sasl.mechanism",
     .sasl_username = "sasl.username",
     .sasl_password = "sasl.password",
+    .sasl_oauthbearer_token = "sasl.oauthbearer.token",
     .ssl_truststore_location = "ssl.truststore.location",
+    .ssl_keystore_location = "ssl.keystore.location",
+    .ssl_keystore_key = "ssl.keystore.key",
     .linger_ms = "linger.ms",
     .batch_size = "batch.size",
+    .compression_type = "compression.type",
     .fetch_max_bytes = "fetch.max.bytes",
     .fetch_max_wait_ms = "fetch.max.wait.ms",
+    .client_rack = "client.rack",
+    .group_protocol = "group.protocol",
+    .group_instance_id = "group.instance.id",
     .enable_idempotence = "enable.idempotence",
+    .allow_auto_create_topics = "allow.auto.create.topics",
     .transaction_timeout_ms = "transaction.timeout.ms",
+    .client_id = "client.id",
+    .acks = "acks",
+    .max_partition_fetch_bytes = "max.partition.fetch.bytes",
+    .auto_commit_interval_ms = "auto.commit.interval.ms",
+    .request_timeout_ms = "request.timeout.ms",
+    .delivery_timeout_ms = "delivery.timeout.ms",
+    .retry_backoff_ms = "retry.backoff.ms",
+    .retry_backoff_max_ms = "retry.backoff.max.ms",
 });
 
 fn keyFromName(name: []const u8) ?Key {
@@ -150,13 +208,33 @@ pub fn valueString(cfg: *const Config, alloc: std.mem.Allocator, key: Key) ![]co
         .sasl_mechanism => return if (cfg.sasl_mechanism) |m| mechName(m) else "",
         .sasl_username => return cfg.sasl_username orelse "",
         .sasl_password => return if (cfg.sasl_password != null) "********" else "",
+        .sasl_oauthbearer_token => return if (cfg.sasl_oauthbearer_token != null) "********" else "",
         .ssl_truststore_location => return cfg.ssl_truststore_location orelse "",
+        .ssl_keystore_location => return cfg.ssl_keystore_location orelse "",
+        .ssl_keystore_key => return cfg.ssl_keystore_key orelse "",
         .linger_ms => return fmtInt(alloc, cfg.linger_ms),
         .batch_size => return fmtInt(alloc, cfg.batch_size),
+        .compression_type => return @tagName(cfg.compression_type),
         .fetch_max_bytes => return fmtInt(alloc, cfg.fetch_max_bytes),
         .fetch_max_wait_ms => return fmtInt(alloc, cfg.fetch_max_wait_ms),
+        .client_rack => return cfg.client_rack,
+        .group_protocol => return @tagName(cfg.group_protocol),
+        .group_instance_id => return cfg.group_instance_id orelse "",
         .enable_idempotence => return if (cfg.enable_idempotence) "true" else "false",
+        .allow_auto_create_topics => return if (cfg.allow_auto_create_topics) "true" else "false",
         .transaction_timeout_ms => return fmtInt(alloc, @intCast(cfg.transaction_timeout_ms)),
+        .client_id => return cfg.client_id,
+        .acks => return switch (cfg.acks) {
+            .all => "all",
+            .none => "0",
+            .leader => "1",
+        },
+        .max_partition_fetch_bytes => return fmtInt(alloc, cfg.max_partition_fetch_bytes),
+        .auto_commit_interval_ms => return fmtInt(alloc, cfg.auto_commit_interval_ms),
+        .request_timeout_ms => return fmtInt(alloc, cfg.request_timeout_ms),
+        .delivery_timeout_ms => return fmtInt(alloc, cfg.delivery_timeout_ms),
+        .retry_backoff_ms => return fmtInt(alloc, cfg.retry_backoff_ms),
+        .retry_backoff_max_ms => return fmtInt(alloc, cfg.retry_backoff_max_ms),
     }
 }
 
@@ -165,7 +243,7 @@ fn fmtInt(alloc: std.mem.Allocator, v: u64) ![]const u8 {
 }
 
 pub fn isSecret(key: Key) bool {
-    return key == .sasl_password;
+    return key == .sasl_password or key == .sasl_oauthbearer_token;
 }
 
 fn protoName(p: SecurityProtocol) []const u8 {
@@ -308,7 +386,12 @@ const env_keys = [_][2][]const u8{
     .{ "SASL_MECHANISM", "sasl.mechanism" },
     .{ "SASL_USERNAME", "sasl.username" },
     .{ "SASL_PASSWORD", "sasl.password" },
+    .{ "SASL_OAUTHBEARER_TOKEN", "sasl.oauthbearer.token" },
     .{ "SSL_TRUSTSTORE_LOCATION", "ssl.truststore.location" },
+    .{ "SSL_KEYSTORE_LOCATION", "ssl.keystore.location" },
+    .{ "SSL_KEYSTORE_KEY", "ssl.keystore.key" },
+    .{ "GROUP_PROTOCOL", "group.protocol" },
+    .{ "GROUP_INSTANCE_ID", "group.instance.id" },
 };
 
 fn overriddenByEnv(env: *std.process.Environ.Map, key: []const u8) bool {
@@ -335,9 +418,13 @@ pub fn load(
     var ov = overrides;
     ov.current = validatedCurrent(io, alloc, env, doc, source);
     const cfg = try applyProps(alloc, env, doc, ov, source);
-    const password_origin = source.origins.get(.sasl_password);
-    if (password_origin == .file or password_origin == .target)
+    for (std.enums.values(Key)) |key| {
+        if (!isSecret(key)) continue;
+        const origin = source.origins.get(key);
+        if (origin != .file and origin != .target) continue;
         warnIfLoosePerms(io, source.file.?);
+        break;
+    }
     return cfg;
 }
 
@@ -457,7 +544,7 @@ fn sortedClusterNames(alloc: std.mem.Allocator, doc: Doc) error{OutOfMemory}![][
     var names: std.ArrayListUnmanaged([]const u8) = .empty;
     var it = doc.clusters.iterator();
     while (it.next()) |e| try names.append(alloc, e.key_ptr.*);
-    std.mem.sort([]const u8, names.items, {}, struct {
+    std.sort.heap([]const u8, names.items, {}, struct {
         fn lt(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.order(u8, a, b) == .lt;
         }
@@ -606,14 +693,31 @@ pub fn applyProps(
         },
         else => {},
     }
-    if (cfg.sasl_mechanism != null) {
-        if (cfg.sasl_username == null or cfg.sasl_password == null)
-            return error.MissingSaslCredentials;
+    if (cfg.sasl_mechanism) |mechanism| switch (mechanism) {
+        .plain, .scram_sha_256, .scram_sha_512 => if (cfg.sasl_username == null or cfg.sasl_password == null)
+            return error.MissingSaslCredentials,
+        .oauthbearer => {
+            const token = cfg.sasl_oauthbearer_token orelse return error.MissingSaslOauthBearerToken;
+            if (token.len == 0) return error.MissingSaslOauthBearerToken;
+        },
+    };
+    if (cfg.ssl_keystore_key != null and cfg.ssl_keystore_location == null)
+        return error.MissingSslKeystoreLocation;
+    if (cfg.enable_idempotence and cfg.acks != .all) {
+        warn("acks requires enable.idempotence=false; using acks=all", .{});
+        cfg.acks = .all;
+        source.origins.set(.acks, .default);
+    }
+    const min_delivery = @min(cfg.linger_ms +| cfg.request_timeout_ms, max_ms);
+    if (cfg.delivery_timeout_ms < min_delivery) {
+        if (source.origins.get(.delivery_timeout_ms) != .default)
+            warn("delivery.timeout.ms is below linger.ms + request.timeout.ms; using {d}", .{min_delivery});
+        cfg.delivery_timeout_ms = min_delivery;
     }
     return cfg;
 }
 
-/// Warn when a properties file that supplied sasl.password is readable by
+/// Warn when a config file that supplied a secret is readable by
 /// group/other users.
 fn warnIfLoosePerms(io: std.Io, path: []const u8) void {
     const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return;
@@ -648,7 +752,11 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
             return error.InvalidSaslMechanism,
         .sasl_username => cfg.sasl_username = val,
         .sasl_password => cfg.sasl_password = val,
+        .sasl_oauthbearer_token => cfg.sasl_oauthbearer_token = val,
         .ssl_truststore_location => cfg.ssl_truststore_location = val,
+        .ssl_keystore_location => cfg.ssl_keystore_location = val,
+        .ssl_keystore_key => cfg.ssl_keystore_key = val,
+        .client_rack => cfg.client_rack = val,
         .linger_ms => cfg.linger_ms = std.fmt.parseInt(u64, val, 10) catch {
             warn("invalid linger.ms '{f}' ignored", .{term.escaped(val)});
             return;
@@ -656,6 +764,13 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
         .batch_size => cfg.batch_size = std.fmt.parseInt(usize, val, 10) catch {
             warn("invalid batch.size '{f}' ignored", .{term.escaped(val)});
             return;
+        },
+        .compression_type => {
+            const v = try lower(alloc, val);
+            cfg.compression_type = std.meta.stringToEnum(compress.Codec, v) orelse {
+                warn("invalid compression.type '{f}' ignored", .{term.escaped(val)});
+                return;
+            };
         },
         .fetch_max_bytes => {
             const parsed = std.fmt.parseInt(usize, val, 10) catch {
@@ -682,12 +797,31 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
                 cfg.fetch_max_wait_ms = 500;
             }
         },
+        .group_protocol => cfg.group_protocol = std.meta.stringToEnum(GroupProtocol, val) orelse {
+            warn("invalid group.protocol '{f}' ignored (want consumer or classic)", .{term.escaped(val)});
+            return;
+        },
+        .group_instance_id => {
+            if (val.len == 0) {
+                warn("empty group.instance.id ignored", .{});
+                return;
+            }
+            cfg.group_instance_id = try alloc.dupe(u8, val);
+        },
         .enable_idempotence => if (std.ascii.eqlIgnoreCase(val, "true")) {
             cfg.enable_idempotence = true;
         } else if (std.ascii.eqlIgnoreCase(val, "false")) {
             cfg.enable_idempotence = false;
         } else {
             warn("invalid enable.idempotence '{f}' ignored", .{term.escaped(val)});
+            return;
+        },
+        .allow_auto_create_topics => if (std.ascii.eqlIgnoreCase(val, "true")) {
+            cfg.allow_auto_create_topics = true;
+        } else if (std.ascii.eqlIgnoreCase(val, "false")) {
+            cfg.allow_auto_create_topics = false;
+        } else {
+            warn("invalid allow.auto.create.topics '{f}' ignored", .{term.escaped(val)});
             return;
         },
         .transaction_timeout_ms => {
@@ -701,8 +835,38 @@ fn applyKey(cfg: *Config, alloc: std.mem.Allocator, source: *Source, origin: Ori
             }
             cfg.transaction_timeout_ms = parsed;
         },
+        .client_id => {
+            if (val.len > std.math.maxInt(i16)) {
+                warn("invalid client.id (too long) ignored", .{});
+                return;
+            }
+            cfg.client_id = val;
+        },
+        .acks => cfg.acks = if (std.ascii.eqlIgnoreCase(val, "all") or std.mem.eql(u8, val, "-1"))
+            .all
+        else if (std.mem.eql(u8, val, "0"))
+            .none
+        else if (std.mem.eql(u8, val, "1"))
+            .leader
+        else {
+            warn("invalid acks '{f}' ignored", .{term.escaped(val)});
+            return;
+        },
+        .max_partition_fetch_bytes => cfg.max_partition_fetch_bytes = parseBounded(key, val, 1, std.math.maxInt(i32)) orelse return,
+        .auto_commit_interval_ms => cfg.auto_commit_interval_ms = parseBounded(key, val, 0, max_ms) orelse return,
+        .request_timeout_ms => cfg.request_timeout_ms = parseBounded(key, val, 1, max_ms) orelse return,
+        .delivery_timeout_ms => cfg.delivery_timeout_ms = parseBounded(key, val, 0, max_ms) orelse return,
+        .retry_backoff_ms => cfg.retry_backoff_ms = parseBounded(key, val, 0, max_ms) orelse return,
+        .retry_backoff_max_ms => cfg.retry_backoff_max_ms = parseBounded(key, val, 0, max_ms) orelse return,
     }
     source.origins.set(k, origin);
+}
+
+fn parseBounded(key: []const u8, val: []const u8, min: u64, max: u64) ?u64 {
+    const parsed = std.fmt.parseInt(u64, val, 10) catch null;
+    if (parsed) |v| if (v >= min and v <= max) return v;
+    warn("invalid {f} '{f}' ignored", .{ term.escaped(key), term.escaped(val) });
+    return null;
 }
 
 fn lower(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
@@ -714,6 +878,7 @@ fn mechFromString(s: []const u8) ?SaslMechanism {
     if (std.ascii.eqlIgnoreCase(s, "PLAIN")) return .plain;
     if (std.ascii.eqlIgnoreCase(s, "SCRAM-SHA-256")) return .scram_sha_256;
     if (std.ascii.eqlIgnoreCase(s, "SCRAM-SHA-512")) return .scram_sha_512;
+    if (std.ascii.eqlIgnoreCase(s, "OAUTHBEARER")) return .oauthbearer;
     return null;
 }
 
@@ -722,6 +887,7 @@ pub fn mechName(m: SaslMechanism) []const u8 {
         .plain => "PLAIN",
         .scram_sha_256 => "SCRAM-SHA-256",
         .scram_sha_512 => "SCRAM-SHA-512",
+        .oauthbearer => "OAUTHBEARER",
     };
 }
 
@@ -838,6 +1004,52 @@ test "applyProps: override.target beats file default and env, env fills gaps" {
     try std.testing.expectEqual(@as(usize, 4096), cfg.fetch_max_bytes);
     try std.testing.expectEqual(Origin.file, src.origins.get(.fetch_max_bytes));
     try std.testing.expectError(error.InvalidSaslMechanism, applyProps(gpa, &env, doc, .{ .target = "dev" }, &src));
+}
+
+test "applyProps: OAUTHBEARER accepts a token without username and password" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const base = "bootstrap.servers=broker:9093\nsecurity.protocol=SASL_SSL\nsasl.mechanism=oauthbearer\n";
+    var env = try testEnv(alloc, &.{});
+    defer env.deinit();
+    var src: Source = .{};
+    try std.testing.expectError(error.MissingSaslOauthBearerToken, applyProps(alloc, &env, .{ .base = try parse(alloc, base) }, .{}, &src));
+    const doc: Doc = .{ .base = try parse(alloc, base ++ "sasl.oauthbearer.token=file-token\n") };
+    const file_cfg = try applyProps(alloc, &env, doc, .{}, &src);
+    try std.testing.expectEqual(SaslMechanism.oauthbearer, file_cfg.sasl_mechanism.?);
+    try std.testing.expectEqualStrings("OAUTHBEARER", mechName(file_cfg.sasl_mechanism.?));
+    try std.testing.expectEqualStrings("file-token", file_cfg.sasl_oauthbearer_token.?);
+    try std.testing.expectEqual(Origin.file, src.origins.get(.sasl_oauthbearer_token));
+
+    try env.put("SASL_OAUTHBEARER_TOKEN", "env-token");
+    const env_cfg = try applyProps(alloc, &env, doc, .{}, &src);
+    try std.testing.expectEqualStrings("env-token", env_cfg.sasl_oauthbearer_token.?);
+    try std.testing.expectEqual(Origin.env, src.origins.get(.sasl_oauthbearer_token));
+    try std.testing.expect(isSecret(.sasl_oauthbearer_token));
+    try std.testing.expectEqualStrings("********", try valueString(&env_cfg, alloc, .sasl_oauthbearer_token));
+    try std.testing.expectEqualStrings("", try valueString(&.{ .bootstrap_servers = &.{} }, alloc, .sasl_oauthbearer_token));
+}
+
+test "applyProps: mTLS paths are optional and may come from config and environment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const base = "bootstrap.servers=broker:9093\nsecurity.protocol=SSL\n";
+    var env = try testEnv(alloc, &.{});
+    defer env.deinit();
+    var src: Source = .{};
+    const doc: Doc = .{ .base = try parse(alloc, base ++ "ssl.keystore.location=chain.pem\n") };
+    var cfg = try applyProps(alloc, &env, doc, .{}, &src);
+    try std.testing.expectEqualStrings("chain.pem", cfg.ssl_keystore_location.?);
+    try std.testing.expectEqual(null, cfg.ssl_keystore_key);
+    try env.put("SSL_KEYSTORE_KEY", "key.pem");
+    try std.testing.expectError(error.MissingSslKeystoreLocation, applyProps(alloc, &env, .{ .base = try parse(alloc, base) }, .{}, &src));
+    try env.put("SSL_KEYSTORE_LOCATION", "env-chain.pem");
+    cfg = try applyProps(alloc, &env, doc, .{}, &src);
+    try std.testing.expectEqualStrings("env-chain.pem", cfg.ssl_keystore_location.?);
+    try std.testing.expectEqualStrings("key.pem", try valueString(&cfg, alloc, .ssl_keystore_key));
+    try std.testing.expect(!isSecret(.ssl_keystore_key));
 }
 
 test "applyProps: unknown and missing targets" {
@@ -962,6 +1174,48 @@ test "origins track the highest-precedence writer" {
     try std.testing.expectEqual(Origin.flag, src.origins.get(.bootstrap_servers));
 }
 
+test "group config defaults to consumer and accepts static classic membership" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg: Config = .{ .bootstrap_servers = &.{} };
+    var source: Source = .{};
+    try std.testing.expectEqual(GroupProtocol.consumer, cfg.group_protocol);
+    try std.testing.expectEqual(@as(?[]const u8, null), cfg.group_instance_id);
+    try applyKey(&cfg, a, &source, .file, "group.protocol", "classic");
+    try applyKey(&cfg, a, &source, .file, "group.instance.id", "worker-1");
+    try applyKey(&cfg, a, &source, .env, "group.protocol", "invalid");
+    try applyKey(&cfg, a, &source, .env, "group.instance.id", "");
+    try std.testing.expectEqualStrings("classic", try valueString(&cfg, a, .group_protocol));
+    try std.testing.expectEqualStrings("worker-1", try valueString(&cfg, a, .group_instance_id));
+    try std.testing.expectEqual(Origin.file, source.origins.get(.group_protocol));
+}
+
+test "allow.auto.create.topics defaults to true and tracks valid overrides" {
+    const alloc = std.testing.allocator;
+    var cfg: Config = .{ .bootstrap_servers = &.{} };
+    var src: Source = .{};
+    const key: Key = .allow_auto_create_topics;
+    const name = "allow.auto.create.topics";
+    try std.testing.expect(cfg.allow_auto_create_topics);
+    try std.testing.expectEqualStrings("true", try valueString(&cfg, alloc, key));
+    try std.testing.expectEqual(Origin.default, src.origins.get(key));
+
+    try applyKey(&cfg, alloc, &src, .file, name, "false");
+    try std.testing.expect(!cfg.allow_auto_create_topics);
+    try std.testing.expectEqualStrings("false", try valueString(&cfg, alloc, key));
+    try std.testing.expectEqual(Origin.file, src.origins.get(key));
+
+    try applyKey(&cfg, alloc, &src, .target, name, "invalid");
+    try std.testing.expect(!cfg.allow_auto_create_topics);
+    try std.testing.expectEqual(Origin.file, src.origins.get(key));
+
+    try applyKey(&cfg, alloc, &src, .target, name, "TRUE");
+    try std.testing.expect(cfg.allow_auto_create_topics);
+    try std.testing.expectEqualStrings("true", try valueString(&cfg, alloc, key));
+    try std.testing.expectEqual(Origin.target, src.origins.get(key));
+}
+
 test "transaction.timeout.ms parses positive ints and ignores invalid values" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -977,12 +1231,42 @@ test "transaction.timeout.ms parses positive ints and ignores invalid values" {
     try std.testing.expectEqual(@as(i32, 15_000), cfg.transaction_timeout_ms);
 }
 
+test "compression.type parses every codec and ignores invalid values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg: Config = .{ .bootstrap_servers = &.{} };
+    var src: Source = .{};
+    try applyKey(&cfg, a, &src, .file, "compression.type", "brotli");
+    try std.testing.expectEqual(compress.Codec.none, cfg.compression_type);
+    try std.testing.expectEqual(Origin.default, src.origins.get(.compression_type));
+    for (std.enums.values(compress.Codec)) |codec| {
+        try applyKey(&cfg, a, &src, .file, "compression.type", @tagName(codec));
+        try std.testing.expectEqual(codec, cfg.compression_type);
+        try std.testing.expectEqualStrings(@tagName(codec), try valueString(&cfg, a, .compression_type));
+    }
+    try applyKey(&cfg, a, &src, .file, "compression.type", "LZ4");
+    try std.testing.expectEqual(compress.Codec.lz4, cfg.compression_type);
+}
+
+test "client.rack is an optional string config key" {
+    const alloc = std.testing.allocator;
+    var cfg: Config = .{ .bootstrap_servers = &.{} };
+    var src: Source = .{};
+    try std.testing.expectEqualStrings("", cfg.client_rack);
+    try applyKey(&cfg, alloc, &src, .file, "client.rack", "west-1");
+    try std.testing.expectEqualStrings("west-1", cfg.client_rack);
+    try std.testing.expectEqual(Origin.file, src.origins.get(.client_rack));
+    try applyKey(&cfg, alloc, &src, .target, "client.rack", "");
+    try std.testing.expectEqualStrings("", cfg.client_rack);
+}
+
 test "fetch.max.bytes honors transport limit and rejects zero" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var cfg: Config = .{ .bootstrap_servers = &.{} };
     var src: Source = .{};
-    try std.testing.expectEqual(@as(usize, 8 << 20), cfg.fetch_max_bytes);
+    try std.testing.expectEqual(@as(usize, 50 << 20), cfg.fetch_max_bytes);
     try applyKey(&cfg, arena.allocator(), &src, .file, "fetch.max.bytes", "33554432");
     try std.testing.expectEqual(@as(usize, 32 << 20), cfg.fetch_max_bytes);
     try std.testing.expectEqual(Origin.file, src.origins.get(.fetch_max_bytes));
@@ -997,4 +1281,53 @@ test "fetch.max.bytes honors transport limit and rejects zero" {
     try applyKey(&cfg, arena.allocator(), &src, .env, "fetch.max.bytes", at_limit);
     try std.testing.expectEqual(max_fetch_bytes, cfg.fetch_max_bytes);
     try std.testing.expectEqual(Origin.env, src.origins.get(.fetch_max_bytes));
+}
+
+test "client defaults and their keys" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = try testEnv(a, &.{});
+    var src: Source = .{};
+    var cfg = try applyProps(a, &env, try testDoc(a, "bootstrap.servers=h:1\n", null, &.{}), .{}, &src);
+    const defaults = [_]struct { Key, []const u8 }{
+        .{ .client_id, "kite" },
+        .{ .acks, "all" },
+        .{ .max_partition_fetch_bytes, "1048576" },
+        .{ .fetch_max_bytes, "52428800" },
+        .{ .auto_commit_interval_ms, "5000" },
+        .{ .request_timeout_ms, "30000" },
+        .{ .delivery_timeout_ms, "120000" },
+        .{ .retry_backoff_ms, "100" },
+        .{ .retry_backoff_max_ms, "1000" },
+    };
+    for (defaults) |d| try std.testing.expectEqualStrings(d[1], try valueString(&cfg, a, d[0]));
+    for (defaults) |d| {
+        const name = key_names.get(d[0]);
+        const value = if (d[0] == .client_id) "app" else if (d[0] == .acks) "1" else "7";
+        try applyKey(&cfg, a, &src, .file, name, value);
+        try std.testing.expectEqualStrings(value, try valueString(&cfg, a, d[0]));
+        if (d[0] == .client_id) continue;
+        try applyKey(&cfg, a, &src, .env, name, "-2");
+        try applyKey(&cfg, a, &src, .env, name, "2147483648");
+        try std.testing.expectEqualStrings(value, try valueString(&cfg, a, d[0]));
+        try std.testing.expectEqual(Origin.file, src.origins.get(d[0]));
+    }
+    try applyKey(&cfg, a, &src, .file, "acks", "-1");
+    try std.testing.expectEqual(Acks.all, cfg.acks);
+}
+
+test "applyProps: acks needs idempotence off and delivery timeout covers a request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = try testEnv(a, &.{});
+    var src: Source = .{};
+    const idempotent = try applyProps(a, &env, try testDoc(a, "bootstrap.servers=h:1\nacks=1\n", null, &.{}), .{}, &src);
+    try std.testing.expectEqual(Acks.all, idempotent.acks);
+    try std.testing.expectEqual(Origin.default, src.origins.get(.acks));
+    const plain = try applyProps(a, &env, try testDoc(a, "bootstrap.servers=h:1\nacks=0\nenable.idempotence=false\n", null, &.{}), .{}, &src);
+    try std.testing.expectEqual(Acks.none, plain.acks);
+    const short = try applyProps(a, &env, try testDoc(a, "bootstrap.servers=h:1\ndelivery.timeout.ms=10\n", null, &.{}), .{}, &src);
+    try std.testing.expectEqual(@as(u64, 30_050), short.delivery_timeout_ms);
 }

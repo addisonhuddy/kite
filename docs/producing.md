@@ -55,6 +55,18 @@ batch and commit.
 Transactions require `enable.idempotence=true` (Kite's default) and broker
 `transaction.partition.verification.enable=true` (the Kafka 3.6+ default).
 
+## Compression
+
+`kite produce` sends uncompressed batches by default. Set `compression.type`
+to `gzip`, `snappy`, `lz4`, or `zstd` in your config file (`none` turns it
+off), for example in a properties file passed with `--config FILE`:
+
+```properties
+compression.type=zstd
+```
+
+`kite consume` decodes all of these codecs without any setting.
+
 ## CSV input
 
 CSV input accepts a UTF-8 BOM before the header. Column names must be unique,
@@ -62,12 +74,21 @@ and a closing quote must be followed by a comma or the end of the row.
 
 ## Missing topics
 
-`kite produce` checks for the topic before reading stdin. If it is missing,
-Kite prompts when stderr is a terminal and `/dev/tty` is available, even with
-piped input or `-q`. Otherwise, including when stderr is redirected, Kite
-creates the topic without prompting. This can happen even if stdin is empty
-or the input is invalid. Use `kite produce --require-existing TOPIC` in scripts
-that should fail if a topic is missing instead of prompting or creating it.
+`kite produce` checks for the topic before reading stdin. By default, it asks
+the broker to auto-create a missing topic if the broker's
+`auto.create.topics.enable` is enabled. Set `allow.auto.create.topics=false` in
+the Kite config to disable this request. If the broker does not create the
+topic, Kite reports it missing after the metadata retry window.
+
+Use `kite produce --create TOPIC` to explicitly create a missing topic with
+`CreateTopics`, even when broker auto-creation is disabled. Use
+`kite produce --require-existing TOPIC` to fail without prompting or creating
+the topic. These flags cannot be combined.
+
+When creation is allowed and stderr is a terminal with `/dev/tty` available,
+Kite prompts first, even with piped input or `-q`. Otherwise, including when
+stderr is redirected, it requests creation without prompting. This can happen
+even if stdin is empty or the input is invalid.
 
 ## Producer partition changes
 

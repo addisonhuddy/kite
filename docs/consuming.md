@@ -74,12 +74,37 @@ not stall. If fencing, a failed revoke commit, or an exit-time drain leaves
 uncommitted offsets unrecovered, Kite reports a commit failure instead of
 exiting 0.
 
-With `--group` and `--idle`, Kite snapshots end offsets before the first
-assignment starts the idle clock. If assignment setup uses up the window before
-any Fetch is sent, Kite makes a bounded zero-wait check for queued records below
-those offsets. Records at or beyond the snapshot are left for a later read.
-If a partition has no usable snapshot, Kite skips its fallback check and warns
-on stderr that queued records were deferred.
+With `--group` and `--idle`, startup has a separate budget of up to 45 seconds
+to join, reconcile the assignment, resolve offsets, and complete the first
+normal Fetch for each assigned partition. An explicitly empty assignment starts
+the idle clock immediately. Terminal startup errors, including running out of
+the startup budget, exit nonzero.
+
+After startup, only emitted records reset the idle clock. The broker's Fetch
+wait and the RPC timeout are independent of `--idle`. When the idle window
+expires, Kite stops fetching, flushes output, commits progress, and leaves the
+group. It does not make a final Fetch after the idle window.
+
+## Group subscriptions and membership
+
+Use comma-separated topic names or a full-topic-name regex with `--group`:
+
+```sh
+kite consume --group audit --offset start login,logout
+kite consume --group audit --regex '^audit-(login|logout)$'
+kite consume --group audit --group-protocol classic --group-instance-id worker-1 login
+```
+
+Kite defaults to the `consumer` protocol and falls back to `classic` if the
+broker does not support the consumer heartbeat. Select either mode with
+`--group-protocol` or the `group.protocol` config key. Classic groups use
+Kafka's range assignor and match regex subscriptions against non-internal
+topic names locally; use `--format json` to include the topic on each record.
+
+Use `--group-instance-id` or `group.instance.id` to give each member a stable,
+unique ID. On clean shutdown, a classic static member does not leave the
+group; restart it with the same ID before its session expires. A static
+`consumer` member sends Kafka's static-member leave heartbeat instead.
 
 ## Group offsets
 

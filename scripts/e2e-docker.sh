@@ -5,10 +5,17 @@
 # Needs: docker, JDK 17+, a built zig-out/bin/kite (built here if missing).
 # Env: KITE_KAFKA_IMAGE (default apache/kafka:4.0.0),
 #      KITE_KAFKA_IMAGE_PRELOADED=1 to use an image already loaded into Docker,
+#      KITE_E2E_SHARD (core or transactions-groups; default all),
 #      KITE_E2E_TIMEOUT (broker readiness deadline, seconds; default 120),
 #      KITE_E2E_KEEP=1 to keep the container running for debugging.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+SHARD=${KITE_E2E_SHARD:-all}
+case "$SHARD" in
+    all|core|transactions-groups) ;;
+    *) echo "Invalid KITE_E2E_SHARD: $SHARD (expected all, core or transactions-groups)" >&2; exit 2 ;;
+esac
 
 IMAGE=${KITE_KAFKA_IMAGE:-apache/kafka:4.0.0}
 NAME=kite-e2e-kafka
@@ -72,12 +79,14 @@ while [ "$SECONDS" -lt "$deadline" ]; do
 done
 [ "$ready" -eq 1 ] || fail "readiness: broker did not answer kafka-topics --list within ${TIMEOUT}s"
 
+export BOOTSTRAP_SERVERS=127.0.0.1:9092
+[ -x zig-out/bin/kite ] || zig build
+
+if [ "$SHARD" != transactions-groups ]; then
+
 docker exec "$NAME" /opt/kafka/bin/kafka-topics.sh \
     --bootstrap-server localhost:9092 --create --topic "$TOPIC" \
     --partitions 1 --replication-factor 1 >/dev/null
-
-export BOOTSTRAP_SERVERS=127.0.0.1:9092
-[ -x zig-out/bin/kite ] || zig build
 
 zig-out/bin/kite topic create kite-quickstart
 printf 'older record\n' | zig-out/bin/kite produce kite-quickstart
@@ -145,16 +154,20 @@ printf 'enable.idempotence=false\n' >"$TMP/stream.properties"
 stream_fixture | (ulimit -v 131072; exec timeout 60s zig-out/bin/kite produce \
     --config "$TMP/stream.properties" --format value "$WIDE_TOPIC") \
     || fail "stream-produce: in-flight batches exceeded the memory limit"
-timeout 60s zig-out/bin/kite consume -B --idle 2s --format value "$WIDE_TOPIC" | python3 -c '
+timeout 60s zig-out/bin/kite consume -B --idle 2s --json "$WIDE_TOPIC" | python3 -c '
+import json
 import sys
-tail = b"x" * (32768 - 5) + b"\n"
-next_record = list(range(16))
+tail = "x" * (32768 - 5)
+last_record = {}
+seen = set()
 for line in sys.stdin.buffer:
-    i = int(line[:5])
-    partition = i % 16
-    assert i == next_record[partition] and line[5:] == tail, i
-    next_record[partition] += 16
-assert sorted(next_record) == list(range(5000, 5016)), next_record
+    row = json.loads(line)
+    partition, value = row["partition"], row["value"]
+    i = int(value[:5])
+    assert i > last_record.get(partition, -1) and i not in seen and value[5:] == tail, i
+    last_record[partition] = i
+    seen.add(i)
+assert seen == set(range(5000)) and set(last_record) == set(range(16))
 ' || fail "stream-produce: missing, corrupt, or out-of-order records across 16 partitions"
 echo "PASS stream-produce: 16 partitions with idempotence disabled under a 128 MiB limit"
 
@@ -288,6 +301,24 @@ printf 'strict\n' | zig-out/bin/kite produce -q --require-existing "$CREATE_TOPI
 got=$(zig-out/bin/kite consume -q -B -n 2 --idle 3s --format value "$CREATE_TOPIC-redirected")
 [ "$got" = $'hello\nstrict' ] || fail "produce require-existing: did not write to the existing topic"
 echo "PASS produce require-existing: refuses missing topics and writes to existing topics"
+
+no_auto_create="$TMP/no-auto-create.properties"
+printf 'bootstrap.servers=%s\nallow.auto.create.topics=false\n' "$BOOTSTRAP_SERVERS" >"$no_auto_create"
+rc=0
+printf 'hello\n' | zig-out/bin/kite produce --config "$no_auto_create" "$CREATE_TOPIC-explicit" \
+    2>"$TMP/create-disabled.err" || rc=$?
+[ "$rc" -eq 1 ] || fail "produce auto-creation disabled: exited $rc, want 1"
+grep -Fq "topic '$CREATE_TOPIC-explicit' does not exist" "$TMP/create-disabled.err" \
+    || fail "produce auto-creation disabled: missing error"
+topics=$(zig-out/bin/kite topic list)
+if grep -Fxq "$CREATE_TOPIC-explicit" <<<"$topics"; then
+    fail "produce auto-creation disabled: created a missing topic"
+fi
+printf 'hello\n' | zig-out/bin/kite produce -q --config "$no_auto_create" --create "$CREATE_TOPIC-explicit" \
+    2>"$TMP/create-explicit.err" || fail "produce --create: explicit creation failed"
+got=$(zig-out/bin/kite consume -q -B -n 1 --idle 3s --format value "$CREATE_TOPIC-explicit")
+[ "$got" = hello ] || fail "produce --create: did not write to the created topic"
+echo "PASS produce creation config: opt-out refuses missing topics; --create overrides opt-out"
 
 # Invalid UTF-8 in record fields must survive a jq pass and a JSON produce.
 B64_SRC="kite-b64-src-$(date +%s)-$RANDOM"
@@ -744,8 +775,9 @@ until grep -q '"value":"before-1"' "$TMP/follow.json"; do
     sleep 0.1
 done
 zig-out/bin/kite topic update --partitions 4 "$FOLLOW_TOPIC" >/dev/null
-# Unkeyed records round-robin, so all four partitions receive one record.
-printf '%s\n' after-0 after-1 after-2 after-3 | zig-out/bin/kite produce --format value "$FOLLOW_TOPIC"
+# Force one record per batch so sticky routing visits every partition.
+printf 'batch.size=1\n' >"$TMP/follow-produce.properties"
+printf '%s\n' after-0 after-1 after-2 after-3 | zig-out/bin/kite produce --config "$TMP/follow-produce.properties" --format value "$FOLLOW_TOPIC"
 wait "$FOLLOW_PID" || fail "follow: did not read all records after expansion: $(<"$TMP/follow.err")"
 unset FOLLOW_PID
 for p in 0 1 2 3; do
@@ -1052,6 +1084,10 @@ zig-out/bin/kite topic delete -y "$TT" >/dev/null 2>&1 || true
 rm -f "$TERR"
 echo "PASS topic"
 
+fi
+
+if [ "$SHARD" != core ]; then
+
 echo "== transactional produce =="
 TXN_TOPIC=kite-txn-e2e
 zig-out/bin/kite topic delete -y --if-exists "$TXN_TOPIC" >/dev/null 2>&1 || true
@@ -1251,6 +1287,8 @@ GROUP_LOG=${KITE_GROUP_LOG_DIR:-$HOME/kite-group-e2e-$(date +%s)}
 mkdir -p "$GROUP_LOG"
 echo "group logs: $GROUP_LOG"
 python3 scripts/check-groups.py "$PWD/zig-out/bin/kite" "$GROUP_LOG"
+
+fi
 
 status=0
 echo "ok: e2e against $IMAGE"

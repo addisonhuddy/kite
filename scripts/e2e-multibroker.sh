@@ -2,9 +2,16 @@
 # Three-node KRaft fault tests. Needs docker, python3, timeout and zig.
 # KITE_KAFKA_IMAGE defaults to apache/kafka:4.0.0 (GCR mirror fallback).
 # KITE_KAFKA_IMAGE_PRELOADED=1 uses an image already loaded into Docker.
+# KITE_E2E_SHARD selects routing-failover, bootstrap-recovery or heartbeat-records (default all).
 # KITE_E2E_KEEP=1 retains containers; logs always survive in KITE_E2E_LOG_DIR.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+SHARD=${KITE_E2E_SHARD:-all}
+case "$SHARD" in
+    all|routing-failover|bootstrap-recovery|heartbeat-records) ;;
+    *) echo "Invalid KITE_E2E_SHARD: $SHARD (expected all, routing-failover, bootstrap-recovery or heartbeat-records)" >&2; exit 2 ;;
+esac
+
 IMAGE=${KITE_KAFKA_IMAGE:-apache/kafka:4.0.0}
 NAME=kite-multibroker
 TIMEOUT=${KITE_E2E_TIMEOUT:-120}
@@ -137,11 +144,10 @@ baseline() {
         grep -q "connected broker $i at" "$LOG/01-routing-produce.err"
     done
 }
-run 01-routing baseline
-
 # Read controller_id from the same broker Metadata API used by kite. v8 has
 # a non-flexible prefix, so no Kafka client dependency is needed here.
-controller=$(python3 - <<'PY'
+controller_id() {
+    python3 - <<'PY'
 import socket,struct
 s=socket.create_connection(('127.0.0.1',19092))
 body=struct.pack('>hhih',3,8,1,0)+struct.pack('>i???',-1,True,False,False)
@@ -166,9 +172,7 @@ for _ in range(integer()):
 string()
 print(integer())
 PY
-) || controller=unknown
-echo "metadata controller_id=$controller" | tee "$LOG/controller.txt"
-export controller
+}
 admin_ops() {
     local i=$1 t=mb-admin-$1
     export BOOTSTRAP_SERVERS=127.0.0.1:$((19091+i))
@@ -185,8 +189,6 @@ admin_ops() {
         sleep 1
     done
 }
-for i in 1 2 3; do run "02-admin-$i" admin_ops "$i"; done
-
 produce_fault() {
     local label=$1 mode=$2 t=mb-$1 victim pid rc=0
     export BOOTSTRAP_SERVERS=$ALL
@@ -206,9 +208,6 @@ produce_fault() {
     ADMIN_NODE=$((victim % 3 + 1)) dump "$t" "$label" 200000 || rc=1
     [ "$rc" -eq 0 ]
 }
-run 03-produce-election produce_fault 03-produce-election all
-restore
-
 consume_fault() {
     local label=04-consume-election t=mb-consume victim consumer rc=0
     create "$t" 2>"$LOG/$label-create.err"
@@ -230,19 +229,12 @@ with open(sys.argv[1], "w") as out:
     verify "$LOG/$label.jsonl" 200000 || rc=1
     [ "$rc" -eq 0 ]
 }
-run 04-consume-election consume_fault
-restore
-run 05-single-bootstrap-down produce_fault 05-single-bootstrap-down single
-restore
 bootstrap_down() {
     create mb-bootstrap-down 2>"$LOG/05-list-bootstrap-down-create.err"
     docker stop -t 1 "$NAME-1"
     fixture 20000 | cli produce mb-bootstrap-down 2>"$LOG/05-list-bootstrap-down-produce.err"
     dump mb-bootstrap-down 05-list-bootstrap-down 20000
 }
-run 05-list-bootstrap-down bootstrap_down
-restore
-
 idle_election() {
     local label=06-idle-election t=mb-idle consumer rc=0 victim
     create "$t" 2>"$LOG/$label-create.err"
@@ -264,8 +256,6 @@ idle_election() {
     verify "$LOG/$label.jsonl" 20000 || rc=1
     [ "$rc" -eq 0 ]
 }
-run 06-idle-election idle_election
-
 offset_cursor() {
     local t=mb-offset-cursor
     cli topic create -p 1 -r 3 "$t"
@@ -277,9 +267,6 @@ rows=[json.loads(s) for s in open(sys.argv[1])]
 assert [(r['offset'],r['value']) for r in rows]==[(i,f'value-{i}') for i in range(4,7)], rows
 PY
 }
-run 07-offset-cursor offset_cursor
-run 08-idle-during-recovery python3 scripts/check-idle-recovery.py "$KITE"
-
 group_coordinator() {
     local t=mb-group g coordinator found=0
     cli topic create -p 6 -r 3 "$t"
@@ -305,8 +292,6 @@ rows=[json.loads(s) for s in open(sys.argv[1])]
 assert len(rows)==6 and all(r['lag']==0 and not r['member_id'] for r in rows), rows
 PY
 }
-run 09-group-nonbootstrap-coordinator group_coordinator
-
 group_failover() {
     local coordinator g pid deadline
     g=$(awk 'NR==3 {print $1}' "$LOG/09-group-state.txt")
@@ -329,7 +314,37 @@ group_failover() {
     echo "recovered after killing bootstrap/coordinator broker $coordinator"
     restore
 }
-run 10-group-bootstrap-coordinator-loss group_failover
-run 11-group-recovery-heartbeats python3 scripts/check-group-recovery.py "$KITE"
-run 12-large-records python3 scripts/check-large-records.py "$KITE"
+
+if [[ "$SHARD" == all || "$SHARD" == routing-failover ]]; then
+    run 01-routing baseline
+    controller=$(controller_id) || controller=unknown
+    echo "metadata controller_id=$controller" | tee "$LOG/controller.txt"
+    export controller
+    for i in 1 2 3; do run "02-admin-$i" admin_ops "$i"; done
+    run 03-produce-election produce_fault 03-produce-election all
+    restore
+    run 04-consume-election consume_fault
+    restore
+fi
+
+if [[ "$SHARD" == all || "$SHARD" == bootstrap-recovery ]]; then
+    run 05-single-bootstrap-down produce_fault 05-single-bootstrap-down single
+    restore
+    run 05-list-bootstrap-down bootstrap_down
+    restore
+    run 06-idle-election idle_election
+    run 07-offset-cursor offset_cursor
+    run 08-idle-during-recovery python3 scripts/check-idle-recovery.py "$KITE"
+fi
+
+if [[ "$SHARD" == all || "$SHARD" == routing-failover ]]; then
+    run 09-group-nonbootstrap-coordinator group_coordinator
+    run 10-group-bootstrap-coordinator-loss group_failover
+fi
+
+if [[ "$SHARD" == all || "$SHARD" == heartbeat-records ]]; then
+    run 11-group-recovery-heartbeats python3 scripts/check-group-recovery.py "$KITE"
+    run 12-large-records python3 scripts/check-large-records.py "$KITE"
+fi
+
 exit "$status"

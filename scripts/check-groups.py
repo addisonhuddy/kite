@@ -124,7 +124,7 @@ def check_first_fetch_idle():
             stdout=subprocess.PIPE, stderr=errors, text=True) as consumer:
         try:
             deadline = time.monotonic() + 15
-            while "assignment 1 partition(s)" not in log.read_text():
+            while "offsets empty..empty" not in log.read_text():
                 assert consumer.poll() is None and time.monotonic() < deadline, log.read_text()
                 time.sleep(0.005)
             time.sleep(0.3)
@@ -140,7 +140,7 @@ def check_first_fetch_idle():
     description = rows(run("group", "describe", group, "--json"))[0]
     assert (description["committed"], description["end"], description["lag"]) == (1, 2, 1), description
     assert [r["offset"] for r in consume(group, topic, "--idle", "100ms")] == [1]
-    print("PASS group first fetch honors idle without consuming or committing a late record", flush=True)
+    print("PASS group startup reads queued records and leaves late records for resume", flush=True)
 
 
 def prepare_transaction_fixture():
@@ -224,20 +224,35 @@ def check_partial_transactional_offsets():
     run("topic", "create", "-p", "2", topic)
     produce(topic, 0, 20)
     fixture, fixture_errors = start_transaction(topic, group, "abort")
+    output = root / f"{topic}.jsonl"
+    log = root / f"{topic}.err"
+    consumer = None
     try:
-        # Only partition 0 has a pending offset. Drain partition 1 before idle expires.
-        first = consume(group, topic, "-B", "--idle", "1s")
-        assert {r["partition"] for r in first} == {1}, first
+        with output.open("w") as records, log.open("w") as errors:
+            consumer = subprocess.Popen(
+                [kite, "consume", "-v", "-g", group, "-B", "--idle", "1s", "--json", topic],
+                stdout=records, stderr=errors,
+            )
+
+        def stable_partition_read():
+            assert consumer.poll() is None, log.read_text()
+            return output.stat().st_size > 0
+
+        wait_for(stable_partition_read, "records from partition 1", seconds=15)
+        assert {r["partition"] for r in rows(output.read_text())} == {1}
         assert fixture.poll() is None, fixture_errors.read_text()
         fixture.communicate("\n", timeout=30)
         assert fixture.returncode == 0, fixture_errors.read_text()
+        assert consumer.wait(timeout=20) == 0, log.read_text()
     finally:
-        if fixture.poll() is None:
-            fixture.kill()
-            fixture.wait()
+        for process in (consumer, fixture):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
+    first = rows(output.read_text())
     second = consume(group, topic, "-B", "--idle", "1s")
-    assert {r["partition"] for r in second} == {0}, second
-    assert len(first) + len(second) == 20, (first, second)
+    assert {r["partition"] for r in first} == {0, 1}, first
+    assert len(first) == 20 and not second, (first, second)
     print("PASS stable partitions keep making progress during a pending offset commit", flush=True)
 
 

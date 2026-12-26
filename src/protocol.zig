@@ -4,9 +4,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const decompress = @import("decompress.zig");
+const compress = @import("compress.zig");
 
 pub const api_key = struct {
     pub const find_coordinator: i16 = 10;
+    pub const join_group: i16 = 11;
+    pub const heartbeat: i16 = 12;
+    pub const leave_group: i16 = 13;
+    pub const sync_group: i16 = 14;
     pub const offset_commit: i16 = 8;
     pub const offset_fetch: i16 = 9;
     pub const describe_groups: i16 = 15;
@@ -33,6 +38,10 @@ pub const api_key = struct {
 /// Request versions this client pins, all flexible (Kafka 4.x baseline).
 pub const version = struct {
     pub const find_coordinator: i16 = 6;
+    pub const join_group: i16 = 9;
+    pub const heartbeat: i16 = 4;
+    pub const leave_group: i16 = 5;
+    pub const sync_group: i16 = 5;
     pub const offset_commit: i16 = 9;
     pub const offset_fetch: i16 = 9;
     pub const describe_groups: i16 = 6;
@@ -42,14 +51,17 @@ pub const version = struct {
     pub const api_versions: i16 = 3;
     pub const metadata: i16 = 12;
     pub const produce: i16 = 11;
+    pub const produce_tv2: i16 = 12;
     pub const fetch: i16 = 12;
     pub const list_offsets: i16 = 8;
     pub const sasl_handshake: i16 = 1;
     pub const sasl_authenticate: i16 = 2;
     pub const init_producer_id: i16 = 4;
+    pub const init_producer_id_tv2: i16 = 5;
     pub const offset_for_leader_epoch: i16 = 4;
     pub const add_partitions_to_txn: i16 = 3;
     pub const end_txn: i16 = 4;
+    pub const end_txn_tv2: i16 = 5;
     pub const create_topics: i16 = 7;
     pub const delete_topics: i16 = 6;
     pub const create_partitions: i16 = 3;
@@ -112,8 +124,17 @@ pub const ErrorCode = enum(i16) {
     invalid_record = 87,
     unknown_topic_id = 100,
     unknown_member_id = 25,
+    illegal_generation = 22,
+    inconsistent_group_protocol = 23,
+    invalid_group_id = 24,
+    rebalance_in_progress = 27,
+    member_id_required = 79,
+    fenced_instance_id = 82,
+    unsupported_assignor = 112,
     group_authorization_failed = 30,
     group_id_not_found = 69,
+    fetch_session_id_not_found = 70,
+    invalid_fetch_session_epoch = 71,
     non_empty_group = 68,
     fenced_member_epoch = 110,
     unreleased_instance_id = 111,
@@ -124,6 +145,13 @@ pub const ErrorCode = enum(i16) {
     pub fn name(self: ErrorCode) []const u8 {
         return switch (self) {
             .unknown_member_id => "UNKNOWN_MEMBER_ID",
+            .illegal_generation => "ILLEGAL_GENERATION",
+            .inconsistent_group_protocol => "INCONSISTENT_GROUP_PROTOCOL",
+            .invalid_group_id => "INVALID_GROUP_ID",
+            .rebalance_in_progress => "REBALANCE_IN_PROGRESS",
+            .member_id_required => "MEMBER_ID_REQUIRED",
+            .fenced_instance_id => "FENCED_INSTANCE_ID",
+            .unsupported_assignor => "UNSUPPORTED_ASSIGNOR",
             .group_authorization_failed => "GROUP_AUTHORIZATION_FAILED",
             .group_id_not_found => "GROUP_ID_NOT_FOUND",
             .non_empty_group => "NON_EMPTY_GROUP",
@@ -180,6 +208,8 @@ pub const ErrorCode = enum(i16) {
             .sasl_authentication_failed => "SASL_AUTHENTICATION_FAILED",
             .topic_deletion_disabled => "TOPIC_DELETION_DISABLED",
             .unknown_topic_id => "UNKNOWN_TOPIC_ID",
+            .fetch_session_id_not_found => "FETCH_SESSION_ID_NOT_FOUND",
+            .invalid_fetch_session_epoch => "INVALID_FETCH_SESSION_EPOCH",
             .fenced_leader_epoch => "FENCED_LEADER_EPOCH",
             .unknown_leader_epoch => "UNKNOWN_LEADER_EPOCH",
             .unsupported_compression_type => "UNSUPPORTED_COMPRESSION_TYPE",
@@ -203,6 +233,8 @@ pub const ErrorCode = enum(i16) {
             .fenced_leader_epoch,
             .unknown_leader_epoch,
             .offset_not_available,
+            .fetch_session_id_not_found,
+            .invalid_fetch_session_epoch,
             .group_load_in_progress,
             .coordinator_not_available,
             .not_coordinator,
@@ -718,11 +750,20 @@ pub fn endTxnRequest(e: *Encoder, req: EndTxn) ProtoError!void {
     try e.tagBuffer();
 }
 
-pub fn endTxnResponse(d: *Decoder) ProtoError!ErrorCode {
+pub const ProducerIdentity = struct {
+    id: i64,
+    epoch: i16,
+};
+
+pub fn endTxnResponse(d: *Decoder, ver: i16) ProtoError!struct { code: ErrorCode, producer: ?ProducerIdentity } {
     _ = try d.i32v(); // throttle_time_ms
     const code: ErrorCode = @fromBackingInt(@intCast(try d.i16v()));
+    const producer: ?ProducerIdentity = if (ver >= version.end_txn_tv2)
+        .{ .id = try d.i64v(), .epoch = try d.i16v() }
+    else
+        null;
     try d.tagBuffer();
-    return code;
+    return .{ .code = code, .producer = producer };
 }
 
 pub const Coordinator = struct {
@@ -1013,6 +1054,7 @@ pub const OffsetCommit = struct {
     group: []const u8,
     member_id: []const u8 = "",
     member_epoch: i32 = -1,
+    group_instance_id: ?[]const u8 = null,
     topics: []const CommitTopic,
 };
 
@@ -1020,7 +1062,7 @@ pub fn offsetCommitRequest(e: *Encoder, req: OffsetCommit) ProtoError!void {
     try e.compactString(req.group);
     try e.i32v(req.member_epoch);
     try e.compactString(req.member_id);
-    try e.compactString(null);
+    try e.compactString(req.group_instance_id);
     try e.compactArrayLen(req.topics.len);
     for (req.topics) |t| {
         try e.compactString(t.name);
@@ -1042,12 +1084,15 @@ pub const Heartbeat = struct {
     group: []const u8,
     member_id: []const u8,
     member_epoch: i32,
+    instance_id: ?[]const u8 = null,
+    subscribed_topic_regex: ?[]const u8 = null,
     rebalance_timeout_ms: i32 = -1,
     topics: ?[]const []const u8 = null,
     assignment: ?[]const TopicAssignment = null,
     retry_fields: ?struct {
         rebalance_timeout_ms: i32,
-        topics: []const []const u8,
+        topics: ?[]const []const u8,
+        subscribed_topic_regex: ?[]const u8 = null,
         assignment: []const TopicAssignment,
     } = null,
 
@@ -1056,6 +1101,7 @@ pub const Heartbeat = struct {
         if (req.retry_fields) |fields| {
             full.rebalance_timeout_ms = fields.rebalance_timeout_ms;
             full.topics = fields.topics;
+            full.subscribed_topic_regex = fields.subscribed_topic_regex;
             full.assignment = fields.assignment;
         }
         return full;
@@ -1066,14 +1112,14 @@ pub fn heartbeatRequest(e: *Encoder, req: Heartbeat) ProtoError!void {
     try e.compactString(req.group);
     try e.compactString(req.member_id);
     try e.i32v(req.member_epoch);
-    try e.compactString(null);
+    try e.compactString(req.instance_id);
     try e.compactString(null);
     try e.i32v(req.rebalance_timeout_ms);
     if (req.topics) |topics| {
         try e.compactArrayLen(topics.len);
         for (topics) |t| try e.compactString(t);
     } else try e.uvarint(0);
-    try e.compactString(null); // subscribed_topic_regex (v1)
+    try e.compactString(req.subscribed_topic_regex);
     try e.compactString(null);
     if (req.assignment) |assignment| {
         try e.compactArrayLen(assignment.len);
@@ -1085,6 +1131,282 @@ pub fn heartbeatRequest(e: *Encoder, req: Heartbeat) ProtoError!void {
         }
     } else try e.uvarint(0);
     try e.tagBuffer();
+}
+
+// ---------------------------------------------------------------------------
+// Classic consumer groups
+// ---------------------------------------------------------------------------
+
+pub const JoinGroup = struct {
+    group: []const u8,
+    member_id: []const u8,
+    group_instance_id: ?[]const u8,
+    session_timeout_ms: i32,
+    rebalance_timeout_ms: i32,
+    subscription: []const u8,
+};
+
+pub fn joinGroupRequest(e: *Encoder, req: JoinGroup) ProtoError!void {
+    try e.compactString(req.group);
+    try e.i32v(req.session_timeout_ms);
+    try e.i32v(req.rebalance_timeout_ms);
+    try e.compactString(req.member_id);
+    try e.compactString(req.group_instance_id);
+    try e.compactString("consumer");
+    try e.compactArrayLen(1);
+    try e.compactString("range");
+    try e.compactBytes(req.subscription);
+    try e.tagBuffer();
+    try e.compactString(null);
+    try e.tagBuffer();
+}
+
+pub const JoinMember = struct { member_id: []const u8, instance_id: ?[]const u8, subscription: []const u8 };
+pub const JoinResult = struct {
+    code: ErrorCode,
+    generation: i32,
+    leader: []const u8,
+    skip_assignment: bool,
+    member_id: []const u8,
+    members: []JoinMember,
+};
+
+pub fn joinGroupResponse(d: *Decoder, alloc: std.mem.Allocator) ProtoError!JoinResult {
+    _ = try d.i32v();
+    const code: ErrorCode = @fromBackingInt(try d.i16v());
+    const generation = try d.i32v();
+    _ = try d.compactString();
+    _ = try d.compactString();
+    const leader = (try d.compactString()) orelse return error.NegativeLength;
+    const skip_assignment = try d.boolean();
+    const member_id = (try d.compactString()) orelse return error.NegativeLength;
+    const members = try alloc.alloc(JoinMember, try groupArrayLen(d));
+    errdefer alloc.free(members);
+    for (members) |*m| {
+        m.* = .{
+            .member_id = (try d.compactString()) orelse return error.NegativeLength,
+            .instance_id = try d.compactString(),
+            .subscription = (try d.compactBytes()) orelse return error.NegativeLength,
+        };
+        try d.tagBuffer();
+    }
+    try d.tagBuffer();
+    return .{ .code = code, .generation = generation, .leader = leader, .skip_assignment = skip_assignment, .member_id = member_id, .members = members };
+}
+
+pub const ClassicHeartbeat = struct {
+    group: []const u8,
+    generation: i32,
+    member_id: []const u8,
+    group_instance_id: ?[]const u8,
+};
+
+fn classicMember(e: *Encoder, req: ClassicHeartbeat) ProtoError!void {
+    try e.compactString(req.group);
+    try e.i32v(req.generation);
+    try e.compactString(req.member_id);
+    try e.compactString(req.group_instance_id);
+}
+
+pub fn classicHeartbeatRequest(e: *Encoder, req: ClassicHeartbeat) ProtoError!void {
+    try classicMember(e, req);
+    try e.tagBuffer();
+}
+
+pub fn classicHeartbeatResponse(d: *Decoder) ProtoError!ErrorCode {
+    _ = try d.i32v();
+    const code: ErrorCode = @fromBackingInt(try d.i16v());
+    try d.tagBuffer();
+    return code;
+}
+
+pub const SyncAssignment = struct { member_id: []const u8, assignment: []const u8 };
+pub const SyncGroup = struct { member: ClassicHeartbeat, assignments: []const SyncAssignment };
+pub fn syncGroupRequest(e: *Encoder, req: SyncGroup) ProtoError!void {
+    try classicMember(e, req.member);
+    try e.compactString("consumer");
+    try e.compactString("range");
+    try e.compactArrayLen(req.assignments.len);
+    for (req.assignments) |m| {
+        try e.compactString(m.member_id);
+        try e.compactBytes(m.assignment);
+        try e.tagBuffer();
+    }
+    try e.tagBuffer();
+}
+
+pub const SyncResult = struct { code: ErrorCode, assignment: []const u8 };
+pub fn syncGroupResponse(d: *Decoder) ProtoError!SyncResult {
+    _ = try d.i32v();
+    const code: ErrorCode = @fromBackingInt(try d.i16v());
+    _ = try d.compactString();
+    _ = try d.compactString();
+    const assignment = (try d.compactBytes()) orelse return error.NegativeLength;
+    try d.tagBuffer();
+    return .{ .code = code, .assignment = assignment };
+}
+
+pub const LeaveGroup = struct { group: []const u8, member_id: []const u8 };
+pub fn leaveGroupRequest(e: *Encoder, req: LeaveGroup) ProtoError!void {
+    try e.compactString(req.group);
+    try e.compactArrayLen(1);
+    try e.compactString(req.member_id);
+    try e.compactString(null);
+    try e.compactString(null);
+    try e.tagBuffer();
+    try e.tagBuffer();
+}
+
+pub fn leaveGroupResponse(d: *Decoder) ProtoError!ErrorCode {
+    _ = try d.i32v();
+    var code: ErrorCode = @fromBackingInt(try d.i16v());
+    const count = try groupArrayLen(d);
+    for (0..count) |_| {
+        _ = try d.compactString();
+        _ = try d.compactString();
+        const member_code: ErrorCode = @fromBackingInt(try d.i16v());
+        if (code == .none) code = member_code;
+        try d.tagBuffer();
+    }
+    try d.tagBuffer();
+    return code;
+}
+
+pub fn consumerSubscription(e: *Encoder, topics: []const []const u8, marker: bool) ProtoError!void {
+    try e.i16v(0);
+    try e.i32v(std.math.cast(i32, topics.len) orelse return error.Overflow);
+    for (topics) |topic| {
+        if (topic.len > std.math.maxInt(i16)) return error.Overflow;
+        try e.string(topic);
+    }
+    try e.i32v(if (marker) 1 else -1);
+    if (marker) try e.u8v(1);
+}
+
+fn legacyCount(d: *Decoder, min_item_size: usize) ProtoError!usize {
+    const n = try d.i32v();
+    if (n < 0) return error.NegativeLength;
+    if (n > (d.data.len - d.pos) / min_item_size) return error.Truncated;
+    return @intCast(n);
+}
+
+fn legacyString(d: *Decoder) ProtoError![]const u8 {
+    const n = try d.i16v();
+    if (n < 0) return error.NegativeLength;
+    const start = d.pos;
+    try d.skip(@intCast(n));
+    return d.data[start..d.pos];
+}
+
+fn skipConsumerUserData(d: *Decoder) ProtoError!void {
+    const n = try d.i32v();
+    if (n < -1) return error.NegativeLength;
+    if (n >= 0) try d.skip(@intCast(n));
+}
+
+pub fn readConsumerSubscription(d: *Decoder, alloc: std.mem.Allocator) ProtoError![][]const u8 {
+    // Newer subscription versions append fields after the v0 prefix.
+    if (try d.i16v() < 0) return error.NegativeLength;
+    const topics = try alloc.alloc([]const u8, try legacyCount(d, 2));
+    errdefer alloc.free(topics);
+    for (topics) |*topic| topic.* = try legacyString(d);
+    try skipConsumerUserData(d);
+    return topics;
+}
+
+pub fn consumerAssignment(e: *Encoder, topics: []const GroupTopic) ProtoError!void {
+    try e.i16v(0);
+    try e.i32v(std.math.cast(i32, topics.len) orelse return error.Overflow);
+    for (topics) |topic| {
+        if (topic.name.len > std.math.maxInt(i16)) return error.Overflow;
+        try e.string(topic.name);
+        try e.i32v(std.math.cast(i32, topic.partitions.len) orelse return error.Overflow);
+        for (topic.partitions) |part| try e.i32v(part);
+    }
+    try e.i32v(-1);
+}
+
+pub fn readConsumerAssignment(d: *Decoder, alloc: std.mem.Allocator) ProtoError![]GroupTopic {
+    if (try d.i16v() < 0) return error.NegativeLength;
+    var used: usize = 0;
+    const topics = try alloc.alloc(GroupTopic, try legacyCount(d, 6));
+    errdefer alloc.free(topics);
+    errdefer for (topics[0..used]) |topic| alloc.free(topic.partitions);
+    for (topics) |*topic| {
+        const name = try legacyString(d);
+        const partitions = try alloc.alloc(i32, try legacyCount(d, 4));
+        topic.* = .{ .name = name, .partitions = partitions };
+        used += 1;
+        for (partitions) |*part| part.* = try d.i32v();
+    }
+    try skipConsumerUserData(d);
+    return topics;
+}
+
+pub const RangeMember = struct {
+    member_id: []const u8,
+    instance_id: ?[]const u8,
+    topics: []const []const u8,
+};
+
+pub fn rangeAssignment(alloc: std.mem.Allocator, members: []const RangeMember, topics: []const GroupTopic) ProtoError![]SyncAssignment {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const ordered = try tmp.dupe(RangeMember, members);
+    std.sort.heap(RangeMember, ordered, {}, struct {
+        fn less(_: void, a: RangeMember, b: RangeMember) bool {
+            if (a.instance_id) |id| {
+                if (b.instance_id) |other| return std.mem.lessThan(u8, id, other);
+                return true;
+            }
+            if (b.instance_id != null) return false;
+            return std.mem.lessThan(u8, a.member_id, b.member_id);
+        }
+    }.less);
+    const ordered_topics = try tmp.dupe(GroupTopic, topics);
+    std.sort.heap(GroupTopic, ordered_topics, {}, struct {
+        fn less(_: void, a: GroupTopic, b: GroupTopic) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.less);
+    const assignments = try tmp.alloc(std.ArrayList(GroupTopic), ordered.len);
+    @memset(assignments, .empty);
+    const subscribed = try tmp.alloc(usize, ordered.len);
+    for (ordered_topics) |topic| {
+        var len: usize = 0;
+        for (ordered, 0..) |member, i| {
+            for (member.topics) |name| if (std.mem.eql(u8, name, topic.name)) {
+                subscribed[len] = i;
+                len += 1;
+                break;
+            };
+        }
+        if (len == 0) continue;
+        const parts = try tmp.dupe(i32, topic.partitions);
+        std.sort.heap(i32, parts, {}, std.sort.asc(i32));
+        const base = parts.len / len;
+        const extra = parts.len % len;
+        var start: usize = 0;
+        for (subscribed[0..len], 0..) |index, rank| {
+            const count = base + @intFromBool(rank < extra);
+            if (count != 0) try assignments[index].append(tmp, .{ .name = topic.name, .partitions = parts[start..][0..count] });
+            start += count;
+        }
+    }
+    var used: usize = 0;
+    const result = try alloc.alloc(SyncAssignment, ordered.len);
+    errdefer alloc.free(result);
+    errdefer for (result[0..used]) |member| alloc.free(member.assignment);
+    var e = Encoder.init(tmp);
+    defer e.deinit();
+    for (ordered, assignments, result) |member, assignment, *out| {
+        e.reset();
+        try consumerAssignment(&e, assignment.items);
+        out.* = .{ .member_id = member.member_id, .assignment = try alloc.dupe(u8, e.written()) };
+        used += 1;
+    }
+    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -1434,14 +1756,16 @@ pub fn encodeRecordBatch(
     producer_epoch: i16,
     base_sequence: i32,
     transactional: bool,
+    codec: compress.Codec,
 ) ProtoError!void {
     var body = Encoder.init(e.aw.allocator);
     defer body.deinit();
     var r = Encoder.init(e.aw.allocator);
     defer r.deinit();
 
-    // attributes: no compression, ts=CreateTime, bit 4 = transactional
-    try body.i16v(if (transactional) 0x10 else 0);
+    // attributes: bits 0-2 = codec, ts=CreateTime, bit 4 = transactional
+    const transactional_bit: i16 = if (transactional) 0x10 else 0;
+    try body.i16v(transactional_bit | @backingInt(codec));
     try body.i32v(@intCast(records.len - 1)); // last offset delta
     try body.i64v(base_timestamp_ms);
     try body.i64v(base_timestamp_ms); // max timestamp
@@ -1449,6 +1773,10 @@ pub fn encodeRecordBatch(
     try body.i16v(producer_epoch);
     try body.i32v(base_sequence);
     try body.i32v(@intCast(records.len)); // record count
+    var encoded = Encoder.init(e.aw.allocator);
+    defer encoded.deinit();
+    // Only the records are compressed; uncompressed ones go straight to `body`.
+    const sink = if (codec == .none) &body else &encoded;
     for (records, 0..) |rec, idx| {
         r.reset();
         try r.u8v(0); // record attributes
@@ -1477,8 +1805,13 @@ pub fn encodeRecordBatch(
                 try r.varint(-1);
             }
         }
-        try body.varint(@intCast(r.written().len));
-        try body.raw(r.written());
+        try sink.varint(@intCast(r.written().len));
+        try sink.raw(r.written());
+    }
+    if (codec != .none) {
+        const compressed = try compress.compress(e.aw.allocator, codec, encoded.written());
+        defer e.aw.allocator.free(compressed);
+        try body.raw(compressed);
     }
 
     const body_bytes = body.written();
@@ -1491,6 +1824,13 @@ pub fn encodeRecordBatch(
     }
     try e.raw(&prefix);
     try e.raw(body_bytes);
+}
+
+pub fn resetRecordBatchProducer(batch: []u8, producer_id: i64, producer_epoch: i16, base_sequence: i32) void {
+    std.mem.writeInt(i64, batch[43..51], producer_id, .big);
+    std.mem.writeInt(i16, batch[51..53], producer_epoch, .big);
+    std.mem.writeInt(i32, batch[53..57], base_sequence, .big);
+    std.mem.writeInt(u32, batch[17..21], crc32c(batch[21..]), .big);
 }
 
 // ---------------------------------------------------------------------------
@@ -1551,7 +1891,7 @@ test "decodes record batch v2" {
         .{ .key = "key", .value = "value", .headers = &headers },
         .{ .value = "empty-key" },
     };
-    try encodeRecordBatch(&e, &input, 1000, -1, -1, -1, false);
+    try encodeRecordBatch(&e, &input, 1000, -1, -1, -1, false, .none);
 
     var sink = DecodeTestSink{};
     try std.testing.expectEqual(@as(?i64, 2), try decodeBatches(std.testing.allocator, e.written(), .{}, &sink, decodeTestRecord));
@@ -1565,7 +1905,7 @@ test "record batch v2 uses max timestamp for LogAppendTime" {
     const input = [_]Record{ .{ .value = "first" }, .{ .value = "second" } };
     var e = Encoder.init(alloc);
     defer e.deinit();
-    try encodeRecordBatch(&e, &input, 1000, -1, -1, -1, false);
+    try encodeRecordBatch(&e, &input, 1000, -1, -1, -1, false, .none);
     const batch = e.written();
     std.mem.writeInt(i64, batch[35..43], 2000, .big);
 
@@ -1596,7 +1936,7 @@ test "record batch v2 distinguishes tombstone and empty values" {
     const input = [_]Record{ .{ .key = "k", .value = null }, .{ .key = "k", .value = "" } };
     var e = Encoder.init(std.testing.allocator);
     defer e.deinit();
-    try encodeRecordBatch(&e, &input, 1000, -1, -1, -1, false);
+    try encodeRecordBatch(&e, &input, 1000, -1, -1, -1, false, .none);
 
     const batch_header_len = 61;
     var wire = Decoder.init(e.written()[batch_header_len..]);
@@ -1629,7 +1969,7 @@ test "skips control batches and returns next complete offset" {
     var control_encoder = Encoder.init(std.testing.allocator);
     defer control_encoder.deinit();
     const control_input = [_]Record{.{ .value = "control" }};
-    try encodeRecordBatch(&control_encoder, &control_input, 1000, -1, -1, -1, false);
+    try encodeRecordBatch(&control_encoder, &control_input, 1000, -1, -1, -1, false, .none);
     const control = try std.testing.allocator.dupe(u8, control_encoder.written());
     defer std.testing.allocator.free(control);
     std.mem.writeInt(i16, control[21..23], 1 << 5, .big);
@@ -1638,7 +1978,7 @@ test "skips control batches and returns next complete offset" {
     var normal_encoder = Encoder.init(std.testing.allocator);
     defer normal_encoder.deinit();
     const normal_input = [_]Record{.{ .value = "normal" }};
-    try encodeRecordBatch(&normal_encoder, &normal_input, 2000, -1, -1, -1, false);
+    try encodeRecordBatch(&normal_encoder, &normal_input, 2000, -1, -1, -1, false, .none);
     const normal = try std.testing.allocator.dupe(u8, normal_encoder.written());
     defer std.testing.allocator.free(normal);
     std.mem.writeInt(i64, normal[0..8], 1, .big);
@@ -1679,7 +2019,7 @@ test "filters aborted batches by producer and bounds progress by the last stable
     defer e.deinit();
     for (batches, 1..) |batch, offset| {
         const pos = e.written().len;
-        try encodeRecordBatch(&e, &.{.{ .key = batch.key, .value = "" }}, 0, batch.producer, 0, 0, false);
+        try encodeRecordBatch(&e, &.{.{ .key = batch.key, .value = "" }}, 0, batch.producer, 0, 0, false, .none);
         const encoded = e.written()[pos..];
         std.mem.writeInt(i64, encoded[0..8], @intCast(offset), .big);
         std.mem.writeInt(i16, encoded[21..23], batch.attributes, .big);
@@ -1795,6 +2135,114 @@ test "Kafka OFFSET_NOT_AVAILABLE is retriable" {
     try std.testing.expect(code.retriable());
 }
 
+test "classic group request bodies use Kafka flexible v9/v5/v4 schemas" {
+    var e = Encoder.init(std.testing.allocator);
+    defer e.deinit();
+    try joinGroupRequest(&e, .{
+        .group = "g",
+        .member_id = "",
+        .group_instance_id = "s",
+        .session_timeout_ms = 1,
+        .rebalance_timeout_ms = 2,
+        .subscription = "x",
+    });
+    try std.testing.expectEqualSlices(u8, "\x02g\x00\x00\x00\x01\x00\x00\x00\x02\x01\x02s\x09consumer\x02\x06range\x02x\x00\x00\x00", e.written());
+    const member: ClassicHeartbeat = .{ .group = "g", .generation = 3, .member_id = "m", .group_instance_id = "s" };
+    e.reset();
+    try syncGroupRequest(&e, .{ .member = member, .assignments = &.{.{ .member_id = "m", .assignment = "a" }} });
+    try std.testing.expectEqualSlices(u8, "\x02g\x00\x00\x00\x03\x02m\x02s\x09consumer\x06range\x02\x02m\x02a\x00\x00", e.written());
+    e.reset();
+    try classicHeartbeatRequest(&e, member);
+    try std.testing.expectEqualSlices(u8, "\x02g\x00\x00\x00\x03\x02m\x02s\x00", e.written());
+    e.reset();
+    try leaveGroupRequest(&e, .{ .group = "g", .member_id = "m" });
+    try std.testing.expectEqualSlices(u8, "\x02g\x02\x02m\x00\x00\x00\x00", e.written());
+    e.reset();
+    try offsetCommitRequest(&e, .{ .group = "g", .member_epoch = 3, .member_id = "m", .group_instance_id = "s", .topics = &.{} });
+    try std.testing.expectEqualSlices(u8, "\x02g\x00\x00\x00\x03\x02m\x02s\x01\x00", e.written());
+}
+
+test "classic responses decode member identity, sync assignment and errors" {
+    const a = std.testing.allocator;
+    var d = Decoder.init("\x00\x00\x00\x00\x00\x4f\xff\xff\xff\xff\x00\x00\x01\x00\x02m\x01\x00");
+    const required = try joinGroupResponse(&d, a);
+    defer a.free(required.members);
+    try std.testing.expectEqual(ErrorCode.member_id_required, required.code);
+    try std.testing.expectEqualStrings("m", required.member_id);
+    try std.testing.expectEqual(@as(usize, 0), required.members.len);
+    d = Decoder.init("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x09consumer\x06range\x02m\x01\x02m\x02\x02m\x02s\x02x\x00\x00");
+    const joined = try joinGroupResponse(&d, a);
+    defer a.free(joined.members);
+    try std.testing.expectEqual(ErrorCode.none, joined.code);
+    try std.testing.expect(joined.skip_assignment);
+    try std.testing.expectEqualStrings("m", joined.leader);
+    try std.testing.expectEqualStrings("s", joined.members[0].instance_id.?);
+    try std.testing.expectEqualStrings("x", joined.members[0].subscription);
+    d = Decoder.init("\x00\x00\x00\x00\x00\x00\x09consumer\x06range\x02a\x00");
+    try std.testing.expectEqualStrings("a", (try syncGroupResponse(&d)).assignment);
+    d = Decoder.init("\x00\x00\x00\x00\x00\x1b\x00");
+    try std.testing.expectEqual(ErrorCode.rebalance_in_progress, try classicHeartbeatResponse(&d));
+    d = Decoder.init("\x00\x00\x00\x00\x00\x00\x02\x02m\x00\x00\x52\x00\x00");
+    try std.testing.expectEqual(ErrorCode.fenced_instance_id, try leaveGroupResponse(&d));
+    d = Decoder.init("");
+    try std.testing.expectError(error.Truncated, joinGroupResponse(&d, a));
+    try std.testing.expectError(error.Truncated, syncGroupResponse(&d));
+    try std.testing.expectError(error.Truncated, classicHeartbeatResponse(&d));
+    try std.testing.expectError(error.Truncated, leaveGroupResponse(&d));
+}
+
+test "classic subscription and range assignment handle topic overlap and empty members" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var e = Encoder.init(a);
+    defer e.deinit();
+    try consumerSubscription(&e, &.{ "a", "b" }, false);
+    try std.testing.expectEqualSlices(u8, "\x00\x00\x00\x00\x00\x02\x00\x01a\x00\x01b\xff\xff\xff\xff", e.written());
+    var d = Decoder.init(e.written());
+    const names = try readConsumerSubscription(&d, a);
+    try std.testing.expectEqualStrings("b", names[1]);
+    d = Decoder.init(e.written()[0 .. e.written().len - 1]);
+    try std.testing.expectError(error.Truncated, readConsumerSubscription(&d, a));
+    const result = try rangeAssignment(a, &.{
+        .{ .member_id = "dynamic", .instance_id = null, .topics = &.{"a"} },
+        .{ .member_id = "z", .instance_id = "static", .topics = names },
+        .{ .member_id = "idle", .instance_id = null, .topics = &.{} },
+    }, &.{
+        .{ .name = "b", .partitions = &.{0} },
+        .{ .name = "a", .partitions = &.{ 2, 0, 1 } },
+    });
+    try std.testing.expectEqualStrings("z", result[0].member_id);
+    d = Decoder.init(result[0].assignment);
+    const assigned = try readConsumerAssignment(&d, a);
+    try std.testing.expectEqualStrings("a", assigned[0].name);
+    try std.testing.expectEqualSlices(i32, &.{ 0, 1 }, assigned[0].partitions);
+    try std.testing.expectEqualStrings("b", assigned[1].name);
+    d = Decoder.init(result[1].assignment);
+    try std.testing.expectEqualSlices(i32, &.{2}, (try readConsumerAssignment(&d, a))[0].partitions);
+    d = Decoder.init(result[2].assignment);
+    try std.testing.expectEqual(@as(usize, 0), (try readConsumerAssignment(&d, a)).len);
+    d = Decoder.init(result[0].assignment[0..4]);
+    try std.testing.expectError(error.Truncated, readConsumerAssignment(&d, a));
+}
+
+test "consumer heartbeat encodes static instance, regex, and static leave" {
+    var e = Encoder.init(std.testing.allocator);
+    defer e.deinit();
+    try heartbeatRequest(&e, .{
+        .group = "g",
+        .member_id = "m",
+        .member_epoch = 0,
+        .instance_id = "s",
+        .subscribed_topic_regex = "a.*",
+        .assignment = &.{},
+    });
+    try std.testing.expectEqualSlices(u8, "\x02g\x02m\x00\x00\x00\x00\x02s\x00\xff\xff\xff\xff\x00\x04a.*\x00\x01\x00", e.written());
+    e.reset();
+    try heartbeatRequest(&e, .{ .group = "g", .member_id = "m", .member_epoch = -2, .instance_id = "s" });
+    try std.testing.expectEqualSlices(u8, "\x02g\x02m\xff\xff\xff\xfe\x02s\x00\xff\xff\xff\xff\x00\x00\x00\x00\x00", e.written());
+}
+
 test "heartbeat retries restore all fields after lost responses" {
     for ([_][]const TopicAssignment{ &.{}, &.{.{ .topic_id = @splat(1), .partitions = &.{ 0, 2 } }} }) |owned| {
         const incremental: Heartbeat = .{
@@ -1846,7 +2294,7 @@ test "record batch smoke" {
     var e = Encoder.init(std.testing.allocator);
     defer e.deinit();
     const recs = [_]Record{ .{ .value = "a" }, .{ .value = "b" }, .{ .value = "c" } };
-    try encodeRecordBatch(&e, &recs, 1700000000000, -1, -1, -1, false);
+    try encodeRecordBatch(&e, &recs, 1700000000000, -1, -1, -1, false, .none);
     const batch = e.written();
     var d = Decoder.init(batch);
     try std.testing.expectEqual(@as(i64, 0), try d.i64v());
@@ -1864,7 +2312,7 @@ test "transactional record batch sets transactional attribute bit" {
     var e = Encoder.init(std.testing.allocator);
     defer e.deinit();
     const recs = [_]Record{.{ .value = "tx" }};
-    try encodeRecordBatch(&e, &recs, 1700000000000, 42, 1, 0, true);
+    try encodeRecordBatch(&e, &recs, 1700000000000, 42, 1, 0, true, .none);
     const batch = e.written();
     const attrs = std.mem.readInt(i16, batch[21..23], .big);
     try std.testing.expectEqual(@as(i16, 0x10), attrs);
@@ -1953,6 +2401,53 @@ test "transactional wire requests and responses" {
     try etr.i16v(@backingInt(ErrorCode.producer_fenced));
     try etr.tagBuffer();
     var etrd = Decoder.init(etr.written());
-    try std.testing.expectEqual(ErrorCode.producer_fenced, try endTxnResponse(&etrd));
+    const v4 = try endTxnResponse(&etrd, version.end_txn);
+    try std.testing.expectEqual(ErrorCode.producer_fenced, v4.code);
+    try std.testing.expectEqual(null, v4.producer);
     try std.testing.expectEqual(etrd.data.len, etrd.pos);
+}
+
+test "compressed record batches round-trip for every codec" {
+    const a = std.testing.allocator;
+    const records = [_]Record{
+        .{ .key = "key-1", .value = "value value value value value value value" },
+        .{ .value = "value value value value value value value", .headers = &.{.{ .key = "h", .value = "v" }} },
+        .{ .key = "key-3", .value = null },
+    };
+    for (std.enums.values(compress.Codec)) |codec| {
+        var e = Encoder.init(a);
+        defer e.deinit();
+        try encodeRecordBatch(&e, &records, 1000, 42, 1, 0, true, codec);
+        const attributes = std.mem.readInt(i16, e.written()[21..23], .big);
+        try std.testing.expectEqual(0x10 | @as(i16, @backingInt(codec)), attributes);
+
+        var count: usize = 0;
+        _ = try decodeBatches(a, e.written(), .{}, &count, struct {
+            fn onRecord(n: *usize, offset: i64, _: i64, record: Record) anyerror!void {
+                try std.testing.expectEqual(@as(i64, @intCast(n.*)), offset);
+                if (n.* == 1) try std.testing.expectEqualStrings("v", record.headers[0].value.?);
+                if (n.* == 2) try std.testing.expect(record.value == null);
+                n.* += 1;
+            }
+        }.onRecord);
+        try std.testing.expectEqual(records.len, count);
+    }
+}
+
+test "EndTxn v5 response decodes the new producer identity before tagged fields" {
+    const bytes = [_]u8{
+        0, 0, 0, 5, // throttle time
+        0, 0, // error code
+        0, 0, 0, 0, 0, 0, 1, 2, // producer ID
+        0, 3, // producer epoch
+        1, 0, 1, 42, // one unknown tag
+    };
+    var d = Decoder.init(&bytes);
+    const result = try endTxnResponse(&d, version.end_txn_tv2);
+    try std.testing.expectEqual(ErrorCode.none, result.code);
+    try std.testing.expectEqual(ProducerIdentity{ .id = 258, .epoch = 3 }, result.producer.?);
+    try std.testing.expectEqual(bytes.len, d.pos);
+
+    d = Decoder.init(bytes[0..15]);
+    try std.testing.expectError(error.Truncated, endTxnResponse(&d, version.end_txn_tv2));
 }
