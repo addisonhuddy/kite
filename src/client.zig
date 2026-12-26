@@ -42,6 +42,10 @@ fn parsePort(port_text: []const u8) !u16 {
 pub const Partition = struct { index: i32, leader: i32, epoch: i32 = -1 };
 
 const ApiRange = struct { min: i16, max: i16 };
+const ApiVersions = struct {
+    ranges: std.AutoHashMapUnmanaged(i16, ApiRange) = .empty,
+    txn_version_max: i16 = 0,
+};
 
 pub const Retry = struct {
     started: ?std.Io.Timestamp = null,
@@ -130,6 +134,7 @@ pub const Client = struct {
     topic_id: [16]u8 = @splat(0),
     /// api_key -> negotiated range, from the last ApiVersions response
     api_ranges: std.AutoHashMapUnmanaged(i16, ApiRange),
+    txn_version_max: i16 = 0,
     ca: ?std.crypto.Certificate.Bundle,
     /// diagnostic detail for error messages
     err_ctx: [512]u8,
@@ -422,8 +427,9 @@ pub const Client = struct {
 
     /// Negotiate APIs before SASL on every fresh connection.
     fn postConnect(c: *Client, conn: *Conn, role: ConnectionRole) !void {
-        var ranges = try c.apiVersions(conn);
-        defer ranges.deinit(c.alloc);
+        var versions = try c.apiVersions(conn);
+        defer versions.ranges.deinit(c.alloc);
+        const ranges = &versions.ranges;
         conn.fetch_by_id = preferredVersion(ranges.get(protocol.api_key.fetch), 13, 13) != null;
         conn.epoch_lookup = preferredVersion(ranges.get(protocol.api_key.offset_for_leader_epoch), 4, 4) != null;
         if (c.cfg.needsSasl()) {
@@ -452,15 +458,19 @@ pub const Client = struct {
             }
             return;
         }
-        std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
-        errdefer std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
+        std.mem.swap(@TypeOf(c.api_ranges), ranges, &c.api_ranges);
+        errdefer std.mem.swap(@TypeOf(c.api_ranges), ranges, &c.api_ranges);
         try c.requireVersion(protocol.api_key.metadata, protocol.version.metadata, "Metadata");
         // ListOffsets is optional and must be checked on the actual leader.
         conn.list_offsets_supported = c.checkVersion(protocol.api_key.list_offsets, protocol.version.list_offsets);
         if (role == .control or c.operation == .produce or c.operation == .consume)
             try c.requireCommandApis();
         // A fetch leader's capabilities must never gate coordinator requests.
-        if (role == .broker) std.mem.swap(@TypeOf(ranges), &ranges, &c.api_ranges);
+        if (role == .broker) {
+            std.mem.swap(@TypeOf(c.api_ranges), ranges, &c.api_ranges);
+        } else {
+            c.txn_version_max = versions.txn_version_max;
+        }
     }
 
     fn requireCommandApis(c: *Client) !void {
@@ -570,7 +580,7 @@ pub const Client = struct {
 
     // -- ApiVersions ---------------------------------------------------------
 
-    fn apiVersions(c: *Client, conn: *Conn) !std.AutoHashMapUnmanaged(i16, ApiRange) {
+    fn apiVersions(c: *Client, conn: *Conn) !ApiVersions {
         const Ctx = struct {};
         const body = struct {
             fn f(e: *Encoder, _: Ctx) protocol.ProtoError!void {
@@ -581,8 +591,11 @@ pub const Client = struct {
         }.f;
         const resp = try c.sendRequestWire(c.alloc, conn, protocol.api_key.api_versions, protocol.version.api_versions, Ctx{}, body);
         defer c.alloc.free(resp.frame);
+        return c.parseApiVersions(resp.body);
+    }
 
-        var d = Decoder.init(resp.body);
+    fn parseApiVersions(c: *Client, body: []const u8) !ApiVersions {
+        var d = Decoder.init(body);
         const err_code = try d.i16v();
         if (err_code != 0) {
             c.setErr("ApiVersions: {s}", .{protocol.ErrorCode.name(@fromBackingInt(@intCast(err_code)))});
@@ -590,17 +603,44 @@ pub const Client = struct {
         }
         const n = try d.compactArrayLen();
         if (n < 0) return error.MalformedResponse;
-        var ranges: std.AutoHashMapUnmanaged(i16, ApiRange) = .empty;
-        errdefer ranges.deinit(c.alloc);
+        var versions: ApiVersions = .{};
+        errdefer versions.ranges.deinit(c.alloc);
         var i: i64 = 0;
         while (i < n) : (i += 1) {
             const k = try d.i16v();
             const mn = try d.i16v();
             const mx = try d.i16v();
             try d.tagBuffer();
-            try ranges.put(c.alloc, k, .{ .min = mn, .max = mx });
+            try versions.ranges.put(c.alloc, k, .{ .min = mn, .max = mx });
         }
-        return ranges;
+        _ = try d.i32v(); // throttle_time_ms
+        var tags = try d.uvarint();
+        var finalized_epoch: i64 = -1;
+        while (tags > 0) : (tags -= 1) {
+            const tag = try d.uvarint();
+            const size = std.math.cast(usize, try d.uvarint()) orelse return error.Overflow;
+            const start = d.pos;
+            try d.skip(size);
+            var field = Decoder.init(d.data[start..d.pos]);
+            switch (tag) {
+                1 => finalized_epoch = try field.i64v(), // FinalizedFeaturesEpoch
+                2 => { // FinalizedFeatures
+                    var count = try field.compactArrayLen();
+                    if (count < 0) return error.MalformedResponse;
+                    while (count > 0) : (count -= 1) {
+                        const name = (try field.compactString()) orelse return error.MalformedResponse;
+                        const max = try field.i16v();
+                        _ = try field.i16v(); // min_version_level
+                        try field.tagBuffer();
+                        if (std.mem.eql(u8, name, "transaction.version")) versions.txn_version_max = max;
+                    }
+                },
+                else => continue,
+            }
+            if (field.pos != field.data.len) return error.MalformedResponse;
+        }
+        if (finalized_epoch < 0) versions.txn_version_max = 0;
+        return versions;
     }
 
     pub fn checkVersion(c: *Client, key: i16, want: i16) bool {
@@ -1818,7 +1858,8 @@ pub const Client = struct {
     /// coordinator and obtain a producer id + epoch.
     pub fn initTransaction(c: *Client, txn_id: []const u8) !void {
         try c.requireVersion(protocol.api_key.find_coordinator, protocol.version.find_coordinator, "FindCoordinator");
-        c.txn_v2 = c.checkVersion(protocol.api_key.init_producer_id, protocol.version.init_producer_id_tv2) and
+        c.txn_v2 = c.txn_version_max >= 2 and
+            c.checkVersion(protocol.api_key.init_producer_id, protocol.version.init_producer_id_tv2) and
             c.checkVersion(protocol.api_key.produce, protocol.version.produce_tv2) and
             c.checkVersion(protocol.api_key.end_txn, protocol.version.end_txn_tv2);
         if (!c.txn_v2) {
@@ -3746,16 +3787,18 @@ test "transaction negotiation and epoch fencing on the wire" {
     const Case = struct {
         tv2: bool,
         commit: bool,
+        new_apis: bool = false,
+        feature_level: ?i16 = null,
         end_code: protocol.ErrorCode = .none,
         bump_code: protocol.ErrorCode = .none,
     };
     const Broker = struct {
-        fn reply(peer: std.Io.net.Stream, corr: i32, body: []const u8) !void {
+        fn reply(peer: std.Io.net.Stream, corr: i32, body: []const u8, header_tags: bool) !void {
             var buf: [256]u8 = undefined;
             var writer = peer.writer(io, &buf);
-            try writer.interface.writeInt(u32, @intCast(body.len + 5), .big);
+            try writer.interface.writeInt(u32, @intCast(body.len + 4 + @as(usize, @intFromBool(header_tags))), .big);
             try writer.interface.writeInt(i32, corr, .big);
-            try writer.interface.writeByte(0); // response header tags
+            if (header_tags) try writer.interface.writeByte(0);
             try writer.interface.writeAll(body);
             try writer.interface.flush();
         }
@@ -3783,13 +3826,57 @@ test "transaction negotiation and epoch fencing on the wire" {
             }
             try e.tagBuffer();
         }
+
+        fn apiVersions(e: *Encoder, ca: Case) !void {
+            e.reset();
+            const new_apis = ca.tv2 or ca.new_apis;
+            const apis = [_][2]i16{
+                .{ keys.metadata, 12 },
+                .{ keys.find_coordinator, 6 },
+                .{ keys.init_producer_id, if (new_apis) 5 else 4 },
+                .{ keys.produce, if (new_apis) 12 else 11 },
+                .{ keys.end_txn, if (new_apis) 5 else 4 },
+                .{ keys.add_partitions_to_txn, 3 },
+            };
+            try e.i16v(0);
+            const advertised = apis[0 .. apis.len - @as(usize, @intFromBool(ca.tv2))];
+            try e.compactArrayLen(advertised.len);
+            for (advertised) |api| {
+                try e.i16v(api[0]);
+                try e.i16v(0);
+                try e.i16v(api[1]);
+                try e.tagBuffer();
+            }
+            try e.i32v(0);
+            const level = ca.feature_level orelse return e.tagBuffer();
+            var features = Encoder.init(alloc);
+            defer features.deinit();
+            try features.compactArrayLen(1);
+            try features.compactString("transaction.version");
+            try features.i16v(level);
+            try features.i16v(0);
+            try features.tagBuffer();
+            try e.uvarint(3); // tagged fields
+            try e.uvarint(1); // FinalizedFeaturesEpoch
+            try e.uvarint(8);
+            try e.i64v(1);
+            try e.uvarint(2); // FinalizedFeatures
+            try e.uvarint(features.written().len);
+            try e.raw(features.written());
+            try e.uvarint(3); // ZkMigrationReady
+            try e.uvarint(1);
+            try e.boolean(true);
+        }
     };
 
     const cases: []const Case = &.{
-        .{ .tv2 = true, .commit = true },
-        .{ .tv2 = true, .commit = false },
-        .{ .tv2 = true, .commit = false, .end_code = .invalid_txn_state },
+        .{ .tv2 = true, .commit = true, .feature_level = 2 },
+        .{ .tv2 = true, .commit = false, .feature_level = 3 },
+        .{ .tv2 = true, .commit = false, .end_code = .invalid_txn_state, .feature_level = 2 },
         .{ .tv2 = false, .commit = true },
+        .{ .tv2 = false, .commit = true, .feature_level = 2 },
+        .{ .tv2 = false, .commit = true, .new_apis = true },
+        .{ .tv2 = false, .commit = true, .new_apis = true, .feature_level = 0 },
         .{ .tv2 = false, .commit = false },
         .{ .tv2 = false, .commit = false, .bump_code = .transactional_id_authorization_failed },
     };
@@ -3806,12 +3893,6 @@ test "transaction negotiation and epoch fencing on the wire" {
     for (cases) |ca| {
         var c = Client.init(alloc, io, &env, &cfg);
         defer c.deinit();
-        try c.api_ranges.put(alloc, keys.find_coordinator, .{ .min = 0, .max = 6 });
-        try c.api_ranges.put(alloc, keys.init_producer_id, .{ .min = 0, .max = if (ca.tv2) 5 else 4 });
-        try c.api_ranges.put(alloc, keys.produce, .{ .min = 0, .max = if (ca.tv2) 12 else 11 });
-        try c.api_ranges.put(alloc, keys.end_txn, .{ .min = 0, .max = if (ca.tv2) 5 else 4 });
-        if (!ca.tv2) try c.api_ranges.put(alloc, keys.add_partitions_to_txn, .{ .min = 0, .max = 3 });
-
         const coord_conn = try transport.connect(io, alloc, &env, "127.0.0.1", port, null, null);
         try c.conns.put(alloc, Client.connKey(1, Client.txn_coord_slot), coord_conn);
         c.txn_coordinator_node = 1;
@@ -3829,8 +3910,17 @@ test "transaction negotiation and epoch fencing on the wire" {
         try c.partitions.append(alloc, .{ .index = 0, .leader = 1 });
 
         var corr = protocol.lastCorrelationId() + 1;
+        try Broker.apiVersions(&body, ca);
+        const response = body.written();
+        try std.testing.expectError(error.Truncated, c.parseApiVersions(response[0 .. response.len - 1]));
+        try Broker.reply(coord_peer, corr, body.written(), false);
+        try c.postConnect(coord_conn, .control);
+        _ = try Broker.request(&coord_reader.interface, &req, keys.api_versions, 3, corr);
+        try std.testing.expectEqual(ca.feature_level orelse 0, c.txn_version_max);
+
+        corr += 1;
         try Broker.txnResponse(&body, .none, .{ .id = 7, .epoch = 2 });
-        try Broker.reply(coord_peer, corr, body.written());
+        try Broker.reply(coord_peer, corr, body.written(), true);
         try c.initTransaction("txn");
         _ = try Broker.request(&coord_reader.interface, &req, keys.init_producer_id, if (ca.tv2) 5 else 4, corr);
         try std.testing.expect(!c.hasActiveTxn());
@@ -3840,7 +3930,7 @@ test "transaction negotiation and epoch fencing on the wire" {
         corr += 1;
         if (!ca.tv2) {
             const add_ok = "\x00\x00\x00\x00\x02\x06topic\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00";
-            try Broker.reply(coord_peer, corr, add_ok);
+            try Broker.reply(coord_peer, corr, add_ok, true);
             corr += 1;
         }
         const records: []const []const protocol.Record = &.{&.{.{ .value = "value" }}};
@@ -3857,7 +3947,7 @@ test "transaction negotiation and epoch fencing on the wire" {
         if (ca.commit) {
             body.reset();
             try encodeProduceResponse(&body, 0, .none, 0);
-            try Broker.reply(produce_peer, corr, body.written());
+            try Broker.reply(produce_peer, corr, body.written(), true);
             try c.produceDrain("topic");
             try std.testing.expectEqual(1, c.acked_records);
         } else {
@@ -3868,10 +3958,10 @@ test "transaction negotiation and epoch fencing on the wire" {
         corr += 1;
         const new_identity: protocol.ProducerIdentity = .{ .id = 9, .epoch = 3 };
         try Broker.txnResponse(&body, ca.end_code, if (!ca.tv2) null else if (ca.end_code == .none) new_identity else .{ .id = -1, .epoch = -1 });
-        try Broker.reply(coord_peer, corr, body.written());
+        try Broker.reply(coord_peer, corr, body.written(), true);
         if (!ca.tv2 and !ca.commit) {
             try Broker.txnResponse(&body, ca.bump_code, new_identity);
-            try Broker.reply(coord_peer, corr + 1, body.written());
+            try Broker.reply(coord_peer, corr + 1, body.written(), true);
         }
         try c.endTransaction(ca.commit, null);
         var end_txn = try Broker.request(&coord_reader.interface, &req, keys.end_txn, if (ca.tv2) 5 else 4, corr);
