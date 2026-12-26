@@ -302,6 +302,24 @@ got=$(zig-out/bin/kite consume -q -B -n 2 --idle 3s --format value "$CREATE_TOPI
 [ "$got" = $'hello\nstrict' ] || fail "produce require-existing: did not write to the existing topic"
 echo "PASS produce require-existing: refuses missing topics and writes to existing topics"
 
+no_auto_create="$TMP/no-auto-create.properties"
+printf 'bootstrap.servers=%s\nallow.auto.create.topics=false\n' "$BOOTSTRAP_SERVERS" >"$no_auto_create"
+rc=0
+printf 'hello\n' | zig-out/bin/kite produce --config "$no_auto_create" "$CREATE_TOPIC-explicit" \
+    2>"$TMP/create-disabled.err" || rc=$?
+[ "$rc" -eq 1 ] || fail "produce auto-creation disabled: exited $rc, want 1"
+grep -Fq "topic '$CREATE_TOPIC-explicit' does not exist" "$TMP/create-disabled.err" \
+    || fail "produce auto-creation disabled: missing error"
+topics=$(zig-out/bin/kite topic list)
+if grep -Fxq "$CREATE_TOPIC-explicit" <<<"$topics"; then
+    fail "produce auto-creation disabled: created a missing topic"
+fi
+printf 'hello\n' | zig-out/bin/kite produce -q --config "$no_auto_create" --create "$CREATE_TOPIC-explicit" \
+    2>"$TMP/create-explicit.err" || fail "produce --create: explicit creation failed"
+got=$(zig-out/bin/kite consume -q -B -n 1 --idle 3s --format value "$CREATE_TOPIC-explicit")
+[ "$got" = hello ] || fail "produce --create: did not write to the created topic"
+echo "PASS produce creation config: opt-out refuses missing topics; --create overrides opt-out"
+
 # Invalid UTF-8 in record fields must survive a jq pass and a JSON produce.
 B64_SRC="kite-b64-src-$(date +%s)-$RANDOM"
 B64_DST="kite-b64-dst-$(date +%s)-$RANDOM"

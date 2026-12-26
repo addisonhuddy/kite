@@ -101,8 +101,10 @@ grep -Fq -- 'kite produce --format value events' "$TMP/produce-help.out" &&
     echo "FAIL produce help omits raw JSON or JSON envelope example"; exit 1
 }
 for text in 'If stderr is a terminal and /dev/tty is available' \
-    '(including redirected stderr), kite creates the topic without prompting.' \
+    '(including redirected stderr), kite requests creation without prompting.' \
     'Creation happens before stdin is read, even if input is empty or invalid.' \
+    'Set allow.auto.create.topics=false to disable this request.' \
+    '--create             Explicitly create a missing topic' \
     '--require-existing   Fail if the topic does not exist'; do
     grep -Fq -- "$text" "$TMP/produce-help.out" || {
         echo "FAIL produce help omits '$text'"
@@ -210,6 +212,9 @@ run_case key-without-csv 1 empty "kite: --key requires --format csv" produce --k
 run_case missing-txn 1 empty "kite: --txn requires a value" produce --txn
 run_case empty-txn 1 empty "kite: --txn must not be empty" produce --txn= demo
 run_case txn-in-consume 1 empty "kite: '--txn' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --txn tx1 demo
+run_case create-no-topic 1 empty "kite: missing TOPIC" produce --create
+run_case create-in-consume 1 empty "kite: '--create' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --create demo
+run_case create-require-existing-conflict 1 empty "kite: --create conflicts with --require-existing" produce --create --require-existing demo
 run_case require-existing-no-topic 1 empty "kite: missing TOPIC" produce --require-existing
 run_case require-existing-in-consume 1 empty "kite: '--require-existing' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --require-existing demo
 run_case extra-topic 1 empty "kite: unexpected argument 'b'" produce a b

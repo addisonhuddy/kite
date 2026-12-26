@@ -868,7 +868,11 @@ pub const Client = struct {
     /// Fetch metadata for `topic` over the control connection; refreshes the
     /// broker map and the topic's partition->leader table.
     pub fn refreshMetadata(c: *Client, topic: []const u8) !void {
-        const resp = try c.metadataRequest(topic);
+        return c.refreshMetadataWithAutoCreate(topic, false);
+    }
+
+    pub fn refreshMetadataWithAutoCreate(c: *Client, topic: []const u8, allow_auto_topic_creation: bool) !void {
+        const resp = try c.metadataRequest(.{ .topic = topic, .allow_auto_topic_creation = allow_auto_topic_creation });
         defer c.alloc.free(resp.frame);
 
         var d = Decoder.init(resp.body);
@@ -1621,9 +1625,14 @@ pub const Client = struct {
         internal: bool,
     };
 
-    /// Metadata request body: `t` names one topic, null asks for all.
-    fn metadataBody(e: *Encoder, t: ?[]const u8) protocol.ProtoError!void {
-        if (t) |name| {
+    /// A null topic asks for all topics.
+    const MetadataReq = struct {
+        topic: ?[]const u8,
+        allow_auto_topic_creation: bool = false,
+    };
+
+    fn metadataBody(e: *Encoder, req: MetadataReq) protocol.ProtoError!void {
+        if (req.topic) |name| {
             try e.compactArrayLen(1);
             try e.raw(&@as([16]u8, @splat(0))); // topic_id: zero uuid
             try e.compactString(name);
@@ -1631,16 +1640,16 @@ pub const Client = struct {
         } else {
             try e.uvarint(0); // topics: null = all topics
         }
-        try e.boolean(false); // allow_auto_topic_creation
+        try e.boolean(req.topic != null and req.allow_auto_topic_creation);
         try e.boolean(false); // include_topic_authorized_operations
         try e.tagBuffer();
     }
 
     /// Metadata on the control connection, falling back to discovered and
     /// configured addresses until one answers.
-    fn metadataRequest(c: *Client, t: ?[]const u8) !Resp {
+    fn metadataRequest(c: *Client, req: MetadataReq) !Resp {
         if (c.control) |conn| {
-            if (c.sendRequest(conn, protocol.api_key.metadata, protocol.version.metadata, t, metadataBody)) |resp| {
+            if (c.sendRequest(conn, protocol.api_key.metadata, protocol.version.metadata, req, metadataBody)) |resp| {
                 return resp;
             } else |err| {
                 c.vlog("metadata request failed — reconnecting control connection", .{});
@@ -1650,14 +1659,14 @@ pub const Client = struct {
         }
         var brokers = c.brokers.valueIterator();
         while (brokers.next()) |addr| {
-            return c.connectMetadata(t, addr.*) catch |err| {
+            return c.connectMetadata(req, addr.*) catch |err| {
                 if (err == error.WaitHookAborted) return err;
                 continue;
             };
         }
         for (c.cfg.bootstrap_servers) |server| {
             const addr = parseBootstrapServer(server) catch continue;
-            return c.connectMetadata(t, addr) catch |err| {
+            return c.connectMetadata(req, addr) catch |err| {
                 if (err == error.WaitHookAborted) return err;
                 continue;
             };
@@ -1666,7 +1675,7 @@ pub const Client = struct {
         return error.MetadataFailed;
     }
 
-    fn connectMetadata(c: *Client, t: ?[]const u8, addr: BrokerAddr) !Resp {
+    fn connectMetadata(c: *Client, req: MetadataReq, addr: BrokerAddr) !Resp {
         const conn = try c.connectOne(addr.host, addr.port, .control);
         errdefer {
             conn.close();
@@ -1675,7 +1684,7 @@ pub const Client = struct {
         const prev_control_busy = c.control_busy;
         c.control_busy = true;
         defer c.control_busy = prev_control_busy;
-        const resp = try c.sendRequest(conn, protocol.api_key.metadata, protocol.version.metadata, t, metadataBody);
+        const resp = try c.sendRequest(conn, protocol.api_key.metadata, protocol.version.metadata, req, metadataBody);
         c.dropControl();
         c.control = conn;
         c.vlog("control connected {s}:{d}", .{ addr.host, addr.port });
@@ -1687,7 +1696,7 @@ pub const Client = struct {
     /// map/controller id like refreshMetadata but leaves `partitions` alone.
     /// Names are duped into c.alloc — the response frame is freed.
     pub fn listTopics(c: *Client) ![]TopicInfo {
-        const resp = try c.metadataRequest(null);
+        const resp = try c.metadataRequest(.{ .topic = null });
         defer c.alloc.free(resp.frame);
 
         var d = Decoder.init(resp.body);
@@ -4348,11 +4357,21 @@ test "bootstrap server parser rejects invalid explicit ports" {
 test "Metadata v12 has only two flags before the tag buffer" {
     var e = Encoder.init(std.testing.allocator);
     defer e.deinit();
-    try Client.metadataBody(&e, null);
+    try Client.metadataBody(&e, .{ .topic = null });
     try std.testing.expectEqualStrings("\x00\x00\x00\x00", e.written());
     e.reset();
-    try Client.metadataBody(&e, "t");
+    try Client.metadataBody(&e, .{ .topic = "t" });
     try std.testing.expectEqualStrings("\x02" ++ @as([16]u8, @splat(0)) ++ "\x02t\x00\x00\x00\x00", e.written());
+}
+
+test "Metadata v12 only allows auto-creation for a named topic" {
+    var e = Encoder.init(std.testing.allocator);
+    defer e.deinit();
+    try Client.metadataBody(&e, .{ .topic = "t", .allow_auto_topic_creation = true });
+    try std.testing.expectEqualStrings("\x02" ++ @as([16]u8, @splat(0)) ++ "\x02t\x00\x01\x00\x00", e.written());
+    e.reset();
+    try Client.metadataBody(&e, .{ .topic = null, .allow_auto_topic_creation = true });
+    try std.testing.expectEqualStrings("\x00\x00\x00\x00", e.written());
 }
 
 test "group APIs check versions lazily and coordinator cache is group scoped" {
