@@ -1864,6 +1864,7 @@ fn runGroup(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
             exit_error = err;
             break;
         };
+        if (paused) session.last_record = loop_now;
         if (session.idleExpired(loop_now)) {
             idle_stopped = true;
             break;
