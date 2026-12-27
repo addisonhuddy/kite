@@ -2449,15 +2449,20 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, cluster: cli
         };
         var verifier = client.Client.init(alloc, io, env, &cfg);
         defer verifier.deinit();
+        var hinted = false;
         while (true) {
             verifier.verifyBootstrap() catch |err| {
                 if (minted != null and err == error.SaslAuthFailed) {
-                    note("new Kafka API keys can take a few minutes to activate", .{});
+                    if (!hinted) {
+                        note("new Kafka API keys can take a few minutes to activate; if you abandon setup:", .{});
+                        revokeConfluentKey(minted);
+                        hinted = true;
+                    }
                     if (ask(r, alloc, "Retry verification? [y/N] ", .{})) |answer| {
                         if (answeredYes(answer)) continue;
                     }
                 }
-                revokeConfluentKey(minted);
+                if (!hinted) revokeConfluentKey(minted);
                 fatal("{s} ({s})", .{ confluentVerificationMessage(err), @errorName(err) });
             };
             break;

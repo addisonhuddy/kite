@@ -436,7 +436,8 @@ print("PASS confluent discovery, TLS/SASL verification and environment-only prof
 stderr = exchange("\ny\ny\n", [58], 1, "@Test-Cloud")
 assert "SASL authentication failed" in stderr, stderr
 assert "Retry verification? [y/N]" in stderr, stderr
-assert "confluent api-key delete TESTKEY" in stderr, stderr
+assert stderr.count("confluent api-key delete TESTKEY") == 1, stderr
+assert stderr.index("confluent api-key delete TESTKEY") < stderr.index("Retry verification? [y/N]"), stderr
 assert path.read_bytes() == profile and current.read_bytes() == selection
 print("PASS confluent authentication failure preserves profile and current, with revoke hint")
 
@@ -453,7 +454,8 @@ print("PASS confluent manual fallback requires credentials before saving")
 
 stderr = exchange("\ny\ny\ny\ny\n", [58, 58, 0], 0, "@Test-Cloud")
 assert stderr.count("Retry verification? [y/N]") == 2, stderr
-assert "verified Confluent Cloud connection" in stderr and "api-key delete" not in stderr, stderr
+assert "verified Confluent Cloud connection" in stderr, stderr
+assert stderr.count("confluent api-key delete TESTKEY") == 1, stderr
 assert b"sasl.password: " + secret.encode() in path.read_bytes()
 assert current.read_bytes() == selection
 print("PASS confluent retries verification of a newly created key until it activates")

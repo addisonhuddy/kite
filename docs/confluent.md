@@ -22,8 +22,9 @@ When Kite discovers a Kafka cluster, you can explicitly confirm creation of a
 new Kafka API key through the Confluent CLI. That option stores the secret in
 the profile; use an existing key for environment-only credentials. New keys
 can take a few minutes to become usable. If authentication fails, you can
-wait for the key to activate and retry verification. If you stop retrying
-or the profile write fails, Kite prints the key ID and the command to revoke it.
+wait for the key to activate and retry verification. Kite shows the key ID
+and revoke command before asking you to retry, so you can revoke the key if
+you abandon setup. Kite also shows the revoke command if the profile write fails.
 
 Kite checks the broker connection, TLS certificate, and SASL authentication
 before writing anything. A failed check leaves your existing profiles and
