@@ -373,7 +373,7 @@ def run(answers, status, env, *args):
     assert result.returncode == status, result.stderr
     return result.stderr
 
-def exchange(answers, auth_code, status, *args):
+def exchange(answers, auth_codes, status, *args):
     errors = []
     with socket.create_server(("127.0.0.1", 0)) as listener:
         listener.settimeout(8)
@@ -382,7 +382,7 @@ def exchange(answers, auth_code, status, *args):
             {"id": "lkc-test", "name": "Test Cloud", "endpoint": endpoint}
         ]))
 
-        def broker():
+        def verify(auth_code):
             try:
                 with listener.accept()[0] as conn, ctx.wrap_socket(conn, server_side=True) as tls:
                     tls.settimeout(5)
@@ -407,6 +407,12 @@ def exchange(answers, auth_code, status, *args):
             except Exception as exc:
                 errors.append(exc)
 
+        def broker():
+            for code in auth_codes:
+                verify(code)
+                if errors:
+                    break
+
         thread = Thread(target=broker)
         thread.start()
         try:
@@ -416,7 +422,7 @@ def exchange(answers, auth_code, status, *args):
             assert not errors, errors
         return stderr
 
-stderr = exchange("\n\nTESTKEY\n\n", 0, 0)
+stderr = exchange("\n\nTESTKEY\n\n", [0], 0)
 assert "verified Confluent Cloud connection" in stderr, stderr
 assert "Choose a Confluent" not in stderr, stderr
 profile = path.read_bytes()
@@ -427,17 +433,30 @@ selection = current.read_bytes()
 assert selection == b"Test-Cloud\n", selection
 print("PASS confluent discovery, TLS/SASL verification and environment-only profile")
 
-stderr = exchange("\ny\ny\n", 58, 1, "@Test-Cloud")
+stderr = exchange("\ny\ny\n", [58], 1, "@Test-Cloud")
 assert "SASL authentication failed" in stderr, stderr
+assert "Retry verification? [y/N]" in stderr, stderr
 assert "confluent api-key delete TESTKEY" in stderr, stderr
 assert path.read_bytes() == profile and current.read_bytes() == selection
 print("PASS confluent authentication failure preserves profile and current, with revoke hint")
+
+stderr = exchange("\ny\n\nTESTKEY\n\n", [58], 1, "@Test-Cloud")
+assert "SASL authentication failed" in stderr and "Retry verification?" not in stderr, stderr
+assert path.read_bytes() == profile and current.read_bytes() == selection
+print("PASS confluent existing key authentication failure does not prompt for retry")
 
 manual_env = dict(base_env, PATH=str(cli_dir / "missing"), SASL_PASSWORD="")
 stderr = run("\nlocalhost:9092\nTESTKEY\n\n", 1, manual_env)
 assert "Confluent CLI not found" in stderr and "set SASL_PASSWORD" in stderr, stderr
 assert path.read_bytes() == profile and current.read_bytes() == selection
 print("PASS confluent manual fallback requires credentials before saving")
+
+stderr = exchange("\ny\ny\ny\ny\n", [58, 58, 0], 0, "@Test-Cloud")
+assert stderr.count("Retry verification? [y/N]") == 2, stderr
+assert "verified Confluent Cloud connection" in stderr and "api-key delete" not in stderr, stderr
+assert b"sasl.password: " + secret.encode() in path.read_bytes()
+assert current.read_bytes() == selection
+print("PASS confluent retries verification of a newly created key until it activates")
 PY
 )
 # Piped answers: a SASL_SSL cluster lands in a fresh file, mode 600, made

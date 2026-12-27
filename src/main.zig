@@ -2448,12 +2448,20 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, cluster: cli
             fatal("cannot resolve the new Confluent cluster profile ({s})", .{@errorName(err)});
         };
         var verifier = client.Client.init(alloc, io, env, &cfg);
-        const verified = verifier.verifyBootstrap();
-        verifier.deinit();
-        verified catch |err| {
-            revokeConfluentKey(minted);
-            fatal("{s} ({s})", .{ confluentVerificationMessage(err), @errorName(err) });
-        };
+        defer verifier.deinit();
+        while (true) {
+            verifier.verifyBootstrap() catch |err| {
+                if (minted != null and err == error.SaslAuthFailed) {
+                    note("new Kafka API keys can take a few minutes to activate", .{});
+                    if (ask(r, alloc, "Retry verification? [y/N] ", .{})) |answer| {
+                        if (answeredYes(answer)) continue;
+                    }
+                }
+                revokeConfluentKey(minted);
+                fatal("{s} ({s})", .{ confluentVerificationMessage(err), @errorName(err) });
+            };
+            break;
+        }
         if (!common.quiet) done("verified Confluent Cloud connection", .{});
     }
     if (username.len > 0 and password == null and !common.quiet)
