@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/main/install.sh |
 kite --version
 ```
 
-To pin v0.6.2, pass `--version v0.6.2` after `sh -s --`.
+To pin v0.7.0, pass `--version v0.7.0` after `sh -s --`.
 The installer verifies release checksums. Binaries are available for Linux
 and macOS on x86_64 and arm64. See [Releases](https://github.com/addisonhuddy/kite/releases)
 and [installation options](https://github.com/addisonhuddy/kite/wiki/Installation) for pinned installs,
@@ -66,6 +66,19 @@ Diagnostics and summaries go to stderr. `-o start` reads existing records;
 `-n 1` caps the record count and `--idle 3s` stops the read if no record arrives.
 
 ![Kite v0.6.0 demo: peek at recent events, replay history as TSV, and tail a live stream with a sticky sparkline, partition heatstrip, and keyboard controls](examples/demo.gif)
+
+### Confluent Cloud
+
+With Kite v0.7.0 or later, use the setup wizard to verify and save a named cluster:
+
+```sh
+kite cluster init --confluent @cloud
+kite topic list @cloud
+```
+
+The wizard can discover clusters through the Confluent CLI or use a Kafka
+bootstrap server you enter. See the [Confluent Cloud guide](docs/confluent.md)
+for API key setup and `client.properties` reuse.
 
 ## Commands
 

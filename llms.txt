@@ -23,7 +23,7 @@ Use one isolation mode per group. Mixing the default with --read-uncommitted can
 ## Install
 
 curl -fsSL https://raw.githubusercontent.com/addisonhuddy/kite/main/install.sh | sh
-Options: --bin-dir DIR (or KITE_BIN_DIR), --version v0.6.2 to pin v0.6.2 (or KITE_VERSION). Release checksums (SHA256SUMS) are verified.
+Options: --bin-dir DIR (or KITE_BIN_DIR), --version v0.7.0 to pin v0.7.0 (or KITE_VERSION). Release checksums (SHA256SUMS) are verified.
 From source: zig build (Zig 0.17.1).
 
 Help: `kite --help` shows the overview. `kite help COMMAND`, `kite --help COMMAND`, and `kite COMMAND --help` show Core and Advanced/Protocol command options. `kite topic create --help` and `kite group describe --help` show action-specific help. Leading -h/--help never runs the command. `kite --version` / `kite -V` takes no extra arguments.
@@ -45,8 +45,11 @@ kite cluster                    interactive picker (TTY) or the same output as `
 kite cluster list [--format json] list clusters, `*` marks the effective one; never connects
 kite cluster set NAME           store NAME as current (below KITE_TARGET, above `default:`)
 kite cluster init [@NAME]       wizard: add a cluster; prompt defaults to @NAME or KITE_TARGET
+kite cluster init --confluent [@NAME]  wizard (v0.7.0+): discover or enter a Confluent Cloud Kafka endpoint and verify it before saving
 kite topic list -v              verbose: prints which config sources were used
 kite update [VERSION]           replace this binary with the latest (or VERSION) GitHub release
+
+For Confluent Cloud, use a Kafka API key and secret. Leave the secret prompt blank to read it from `SASL_PASSWORD` at setup and when using the profile. See [Confluent Cloud setup](https://github.com/addisonhuddy/kite/blob/main/docs/confluent.md).
 
 ## Produce
 

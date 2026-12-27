@@ -2,6 +2,8 @@
 
 ## Save a named cluster
 
+`kite cluster init --confluent` is available since v0.7.0.
+
 ```sh
 kite cluster init --confluent @cloud
 kite topic list @cloud
