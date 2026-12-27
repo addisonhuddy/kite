@@ -90,6 +90,7 @@ Kite supports PLAINTEXT, TLS (including mutual TLS), and SASL (PLAIN, SCRAM-SHA-
 - [Consuming](docs/consuming.md): offsets, live controls, limits, and recovery.
 - [Connecting and CLI reference](docs/reference.md): broker connections, protocol requirements, and command notes.
 - [Confluent Cloud](docs/confluent.md): discover and verify a cloud cluster or reuse client.properties.
+- [Design Decisions and Tradeoffs](docs/design-decisions.md): why Kite uses one command loop, streams to stdout, and targets modern Kafka.
 - [GitHub wiki](https://github.com/addisonhuddy/kite/wiki): setup, configuration, recipes, and troubleshooting.
 - [Architecture](https://github.com/addisonhuddy/kite/wiki/Architecture) and [code paths](https://github.com/addisonhuddy/kite/wiki/Code-Paths): how kite works.
 - [Agent reference](llms.txt): concise command and output contracts.
