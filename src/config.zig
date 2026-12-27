@@ -364,6 +364,12 @@ fn docFromYaml(alloc: std.mem.Allocator, text: []const u8, diag: *yaml.Diag) err
     return doc;
 }
 
+pub fn resolveYamlCluster(alloc: std.mem.Allocator, env: *std.process.Environ.Map, text: []const u8, name: []const u8) !Config {
+    var source: Source = .{};
+    const doc = try docFromYaml(alloc, text, &source.diag);
+    return applyProps(alloc, env, doc, .{ .target = name }, &source);
+}
+
 /// Copy scalar entries of a yaml map into a Props table. Nested maps are
 /// rejected with the unknown-key warning, prefixed by `ctx` when set.
 fn collectProps(m: yaml.Map, props: *Props, ctx: []const u8) error{OutOfMemory}!void {

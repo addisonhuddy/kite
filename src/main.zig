@@ -14,6 +14,7 @@ const consumer = @import("consumer.zig");
 const term = @import("term.zig");
 const stats_mod = @import("stats.zig");
 const json = @import("json.zig");
+const confluent = @import("confluent.zig");
 
 // unused-import anchors so `zig build test` covers every module
 comptime {
@@ -1512,7 +1513,7 @@ fn runCluster(init: std.process.Init, args: []const []const u8, alloc: std.mem.A
         .ok => |value| value,
     };
     const common = cluster.common;
-    if (cluster.action == .init) runClusterInit(init, alloc, common);
+    if (cluster.action == .init) runClusterInit(init, alloc, cluster);
 
     var source: config.Source = .{};
     const targets = config.listTargets(init.io, alloc, init.environ_map, .{
@@ -2318,7 +2319,8 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
 /// `kite cluster init`: interactive wizard that asks questions on stderr,
 /// reads answers line-by-line from stdin (TTY or piped), and splices the
 /// resulting cluster into kite.yaml. Does not need an existing config file.
-fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args.Common) noreturn {
+fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, cluster: cli_args.ClusterArgs) noreturn {
+    const common = cluster.common;
     const io = init.io;
     const env = init.environ_map;
     term.color.enabled = term.detect(io, std.Io.File.stderr(), env);
@@ -2358,13 +2360,17 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
     var stdin_reader = std.Io.File.stdin().reader(io, &stdin_buf);
     const r = &stdin_reader.interface;
 
+    const cloud = if (cluster.confluent) discoverConfluent(io, alloc, r) else null;
+    const base_name = if (cluster.confluent)
+        confluent.defaultName(alloc, if (cloud) |c| c.cluster.name else "") catch oom()
+    else
+        "local";
     const name = name_blk: {
         var n: usize = 2;
-        var default_buf: [64]u8 = undefined;
-        var default = requested_name orelse "local";
+        var default = requested_name orelse base_name;
         if (requested_name == null) {
             while (hasName(known.items, default)) {
-                default = std.fmt.bufPrint(&default_buf, "local-{d}", .{n}) catch unreachable;
+                default = std.fmt.allocPrint(alloc, "{s}-{d}", .{ base_name, n }) catch oom();
                 n += 1;
             }
         }
@@ -2384,6 +2390,13 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
     };
 
     const bootstrap = bootstrap_blk: {
+        if (cloud) |c| if (c.cluster.endpoint.len > 0)
+            break :bootstrap_blk confluent.normalizeEndpoint(c.cluster.endpoint);
+        if (cluster.confluent) {
+            const answer = ask(r, alloc, "Confluent Cloud bootstrap server (HOST:PORT): ", .{}) orelse fatal("aborted", .{});
+            if (answer.len == 0) fatal("a Confluent Cloud bootstrap server is required", .{});
+            break :bootstrap_blk confluent.normalizeEndpoint(answer);
+        }
         while (true) {
             const answer = ask(r, alloc, "Bootstrap servers (localhost:9092): ", .{}) orelse fatal("aborted", .{});
             if (answer.len == 0) break :bootstrap_blk @as([]const u8, "localhost:9092");
@@ -2391,16 +2404,27 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
         }
     };
 
-    // A SASL username means a Confluent Cloud-style SASL_SSL/PLAIN
-    // cluster; anything else is edited into kite.yaml by hand.
-    const username = ask(r, alloc, "SASL username (empty for a PLAINTEXT cluster): ", .{}) orelse fatal("aborted", .{});
+    const minted = if (cloud) |c| maybeCreateConfluentKey(io, alloc, r, c) else null;
+    const username = if (minted) |key| key.api_key else if (cluster.confluent)
+        ask(r, alloc, "Kafka API key: ", .{}) orelse fatal("aborted", .{})
+    else
+        ask(r, alloc, "SASL username (empty for a PLAINTEXT cluster): ", .{}) orelse fatal("aborted", .{});
+    if (cluster.confluent and username.len == 0) fatal("a Kafka API key is required", .{});
     var password: ?[]const u8 = null;
-    if (username.len > 0) {
-        const secret = askSecret(r, alloc, "SASL password (empty to leave it out and use $SASL_PASSWORD): ", .{}) orelse
-            fatal("aborted", .{});
+    if (minted) |key| {
+        password = key.api_secret;
+    } else if (username.len > 0) {
+        const secret = if (cluster.confluent)
+            askSecret(r, alloc, "Kafka API secret (empty to use $SASL_PASSWORD): ", .{}) orelse fatal("aborted", .{})
+        else
+            askSecret(r, alloc, "SASL password (empty to leave it out and use $SASL_PASSWORD): ", .{}) orelse fatal("aborted", .{});
         password = if (secret.len == 0) null else secret;
-        if (password == null and !common.quiet)
-            note("sasl.password left unset; set SASL_PASSWORD when using '{s}'", .{name});
+    }
+    if (cluster.confluent and (!singleLine(bootstrap) or !singleLine(username) or
+        (password != null and !singleLine(password.?))))
+    {
+        revokeConfluentKey(minted);
+        fatal("Confluent bootstrap server and credentials must be nonempty single-line values", .{});
     }
 
     var block = std.Io.Writer.Allocating.init(alloc);
@@ -2415,14 +2439,43 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
     }
 
     const new_text = spliceCluster(alloc, existing, name, block.written()) catch oom();
-    if (std.fs.path.dirname(path)) |dir|
-        std.Io.Dir.cwd().createDirPath(io, dir) catch |err|
-            fatal("cannot create {s} ({s})", .{ dir, @errorName(err) });
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = new_text }) catch |err|
+    if (cluster.confluent) {
+        const env_password = env.get("SASL_PASSWORD") orelse "";
+        if (password == null and env_password.len == 0)
+            fatal("set SASL_PASSWORD or enter the Kafka API secret to verify the profile before saving", .{});
+        const cfg = config.resolveYamlCluster(alloc, env, new_text, name) catch |err| {
+            revokeConfluentKey(minted);
+            fatal("cannot resolve the new Confluent cluster profile ({s})", .{@errorName(err)});
+        };
+        var verifier = client.Client.init(alloc, io, env, &cfg);
+        defer verifier.deinit();
+        var hinted = false;
+        while (true) {
+            verifier.verifyBootstrap() catch |err| {
+                if (minted != null and err == error.SaslAuthFailed) {
+                    if (!hinted) {
+                        note("new Kafka API keys can take a few minutes to activate; if you abandon setup:", .{});
+                        revokeConfluentKey(minted);
+                        hinted = true;
+                    }
+                    if (ask(r, alloc, "Retry verification? [y/N] ", .{})) |answer| {
+                        if (answeredYes(answer)) continue;
+                    }
+                }
+                if (!hinted) revokeConfluentKey(minted);
+                fatal("{s} ({s})", .{ confluentVerificationMessage(err), @errorName(err) });
+            };
+            break;
+        }
+        if (!common.quiet) done("verified Confluent Cloud connection", .{});
+    }
+    if (username.len > 0 and password == null and !common.quiet)
+        note("sasl.password left unset; set SASL_PASSWORD when using '{s}'", .{name});
+
+    writeClusterProfile(alloc, .cwd(), io, path, new_text) catch |err| {
+        revokeConfluentKey(minted);
         fatal("cannot write {s} ({s})", .{ path, @errorName(err) });
-    if (password != null)
-        std.Io.Dir.cwd().setFilePermissions(io, path, .fromMode(0o600), .{}) catch |err|
-            fatal("cannot set permissions on {s} ({s})", .{ path, @errorName(err) });
+    };
 
     // Defensive: the file we just wrote must parse and list cleanly.
     var src2: config.Source = .{};
@@ -2440,6 +2493,199 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, common: cli_
         note("try: kite consume -B @{s} TOPIC", .{name});
     }
     std.process.exit(0);
+}
+
+fn singleLine(value: []const u8) bool {
+    if (value.len == 0) return false;
+    for (value) |byte| if (std.ascii.isControl(byte)) return false;
+    return true;
+}
+
+fn confluentVerificationMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.InvalidBootstrapServer => "invalid Confluent bootstrap server; use the Kafka HOST:PORT from Confluent Cloud",
+        error.TlsCaLoadFailed, error.TlsHandshakeAuthFailed => "Confluent broker certificate verification failed; check the endpoint hostname and trusted CA certificates",
+        error.TlsFailed, error.TlsClientAuthFailed, error.TlsClientIdentityLoadFailed => "Confluent broker TLS handshake failed; check that the endpoint and port accept TLS",
+        error.SaslAuthFailed, error.SaslHandshakeFailed => "Confluent broker SASL authentication failed; check that the Kafka API key and secret are valid for this cluster",
+        error.HostNotFound, error.ConnectFailed, error.ConnectionRefused, error.ConnectTimedOut, error.GroupDeadlineExceeded, error.IoFailed, error.IoTimedOut, error.EndOfStream => "could not reach or communicate with the Confluent broker; check the bootstrap server, network and firewall",
+        else => "could not verify the Confluent broker's Kafka handshake; check that the endpoint is a supported Kafka broker",
+    };
+}
+
+fn writeClusterProfile(alloc: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, path: []const u8, contents: []const u8) !void {
+    var resolved: ?[]u8 = null;
+    defer if (resolved) |owned| alloc.free(owned);
+    var target_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    for (0..40) |_| {
+        const candidate = resolved orelse path;
+        const len = dir.readLink(io, candidate, &target_buffer) catch |err| switch (err) {
+            error.NotLink, error.FileNotFound => break,
+            else => return err,
+        };
+        if (len == target_buffer.len) return error.NameTooLong;
+        const target = target_buffer[0..len];
+        const next = if (!std.fs.path.isAbsolute(target) and std.fs.path.dirname(candidate) != null)
+            try std.fs.path.join(alloc, &.{ std.fs.path.dirname(candidate).?, target })
+        else
+            try alloc.dupe(u8, target);
+        if (resolved) |owned| alloc.free(owned);
+        resolved = next;
+    } else return error.SymLinkLoop;
+
+    var atomic = try dir.createFileAtomic(io, resolved orelse path, .{
+        .permissions = .fromMode(0o600),
+        .replace = true,
+        .make_path = true,
+    });
+    defer atomic.deinit(io);
+    try atomic.file.setPermissions(io, .fromMode(0o600));
+    try atomic.file.writeStreamingAll(io, contents);
+    try atomic.replace(io);
+}
+
+test "cluster profile is atomically replaced with owner-only permissions" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "kite.yaml", .data = "old profile" });
+    const old = try tmp.dir.openFile(io, "kite.yaml", .{});
+    defer old.close(io);
+    try writeClusterProfile(std.testing.allocator, tmp.dir, io, "kite.yaml", "new profile");
+    var previous: [11]u8 = undefined;
+    try std.testing.expectEqual(previous.len, try old.readPositionalAll(io, &previous, 0));
+    try std.testing.expectEqualStrings("old profile", &previous);
+    const updated = try tmp.dir.readFileAlloc(io, "kite.yaml", std.testing.allocator, .limited(100));
+    defer std.testing.allocator.free(updated);
+    try std.testing.expectEqualStrings("new profile", updated);
+    try std.testing.expectEqual(@as(u32, 0o600), (try tmp.dir.statFile(io, "kite.yaml", .{})).permissions.toMode() & 0o777);
+    try std.testing.expectError(error.NotDir, writeClusterProfile(std.testing.allocator, tmp.dir, io, "kite.yaml/other.yaml", ""));
+}
+
+test "cluster profile save follows relative symlinks and preserves them" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    try tmp.dir.createDirPath(io, "config");
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile.yaml", .data = "old profile" });
+    try tmp.dir.symLink(io, "../profile.yaml", "config/shared.yaml", .{});
+    try tmp.dir.symLink(io, "shared.yaml", "config/kite.yaml", .{});
+    try writeClusterProfile(alloc, tmp.dir, io, "config/kite.yaml", "new profile");
+
+    var target: [64]u8 = undefined;
+    const first = try tmp.dir.readLink(io, "config/kite.yaml", &target);
+    try std.testing.expectEqualStrings("shared.yaml", target[0..first]);
+    const second = try tmp.dir.readLink(io, "config/shared.yaml", &target);
+    try std.testing.expectEqualStrings("../profile.yaml", target[0..second]);
+    const updated = try tmp.dir.readFileAlloc(io, "profile.yaml", alloc, .limited(100));
+    defer alloc.free(updated);
+    try std.testing.expectEqualStrings("new profile", updated);
+    try std.testing.expectEqual(@as(u32, 0o600), (try tmp.dir.statFile(io, "profile.yaml", .{})).permissions.toMode() & 0o777);
+
+    try tmp.dir.symLink(io, "loop.yaml", "loop.yaml", .{});
+    try std.testing.expectError(error.SymLinkLoop, writeClusterProfile(alloc, tmp.dir, io, "loop.yaml", "unused"));
+}
+
+test "Confluent verification distinguishes network, certificate and authentication failures" {
+    try std.testing.expect(std.mem.startsWith(u8, confluentVerificationMessage(error.ConnectTimedOut), "could not reach"));
+    try std.testing.expect(std.mem.startsWith(u8, confluentVerificationMessage(error.TlsHandshakeAuthFailed), "Confluent broker certificate"));
+    try std.testing.expect(std.mem.startsWith(u8, confluentVerificationMessage(error.SaslAuthFailed), "Confluent broker SASL"));
+}
+
+const ConfluentCluster = struct {
+    environment: confluent.Resource,
+    cluster: confluent.Resource,
+};
+
+fn discoverConfluent(io: std.Io, alloc: std.mem.Allocator, r: *std.Io.Reader) ?ConfluentCluster {
+    const env_cmd = &.{ "confluent", "environment", "list", "-o", "json" };
+    var envs = confluent.run(alloc, io, env_cmd) catch |err| {
+        if (err == error.FileNotFound)
+            note("Confluent CLI not found; enter the bootstrap server manually", .{})
+        else
+            note("could not run the Confluent CLI; enter the bootstrap server manually", .{});
+        return null;
+    };
+    if (!confluent.succeeded(envs.term) and confluent.loginRequired(envs.stderr)) {
+        if (!(std.Io.File.stdin().isTty(io) catch false)) {
+            note("Confluent CLI login required; run 'confluent login' in a terminal to enable discovery", .{});
+            return null;
+        }
+        const answer = ask(r, alloc, "Confluent CLI login required. Run 'confluent login'? [y/N] ", .{}) orelse return null;
+        if (!answeredYes(answer)) return null;
+        const logged_in = login: {
+            var child = std.process.spawn(io, .{
+                .argv = &.{ "confluent", "login" },
+                .stdout = .{ .file = .stderr() },
+            }) catch break :login false;
+            defer child.kill(io);
+            break :login confluent.succeeded(child.wait(io) catch break :login false);
+        };
+        if (!logged_in) {
+            note("Confluent CLI login failed; enter the bootstrap server manually", .{});
+            return null;
+        }
+        envs = confluent.run(alloc, io, env_cmd) catch {
+            note("could not list Confluent environments; enter the bootstrap server manually", .{});
+            return null;
+        };
+    }
+    const environment = pickConfluent(io, alloc, r, "environment", envs) orelse return null;
+    const clusters = confluent.run(alloc, io, &.{ "confluent", "kafka", "cluster", "list", "--environment", environment.id, "-o", "json" }) catch {
+        note("could not list Confluent Kafka clusters; enter the bootstrap server manually", .{});
+        return null;
+    };
+    const selected = pickConfluent(io, alloc, r, "Kafka cluster", clusters) orelse return null;
+    return .{ .environment = environment, .cluster = selected };
+}
+
+fn pickConfluent(io: std.Io, alloc: std.mem.Allocator, r: *std.Io.Reader, kind: []const u8, result: std.process.RunResult) ?confluent.Resource {
+    const resources = if (confluent.succeeded(result.term))
+        confluent.parseResources(alloc, result.stdout) catch &.{}
+    else
+        &.{};
+    if (resources.len == 0) {
+        note("no Confluent {s} could be discovered; enter the bootstrap server manually", .{kind});
+        return null;
+    }
+    if (resources.len == 1) return resources[0];
+
+    const items = alloc.alloc([]const u8, resources.len) catch oom();
+    for (resources, items) |resource, *item|
+        item.* = std.fmt.allocPrint(alloc, "{f} ({s})", .{ term.escaped(resource.name), resource.id }) catch oom();
+    if ((std.Io.File.stdin().isTty(io) catch false) and (std.Io.File.stderr().isTty(io) catch false)) {
+        note("choose a Confluent {s}", .{kind});
+        const choice = term.pick(io, alloc, items, 0) catch return null;
+        return if (choice) |idx| resources[idx] else null;
+    }
+    for (items, 1..) |item, i| out("  {d}. {s}\n", .{ i, item });
+    while (true) {
+        const answer = ask(r, alloc, "Choose a Confluent {s} (number, empty for manual setup): ", .{kind}) orelse return null;
+        if (answer.len == 0) return null;
+        const idx = std.fmt.parseInt(usize, answer, 10) catch 0;
+        if (idx > 0 and idx <= resources.len) return resources[idx - 1];
+    }
+}
+
+fn maybeCreateConfluentKey(io: std.Io, alloc: std.mem.Allocator, r: *std.Io.Reader, cloud: ConfluentCluster) ?confluent.ApiKey {
+    if (!std.mem.startsWith(u8, cloud.cluster.id, "lkc-")) return null;
+    const answer = ask(r, alloc, "Create a new Kafka API key for {s} instead of using an existing key? [y/N] ", .{cloud.cluster.id}) orelse
+        fatal("aborted", .{});
+    if (!answeredYes(answer)) return null;
+    const result = confluent.run(alloc, io, &.{ "confluent", "api-key", "create", "--resource", cloud.cluster.id, "--environment", cloud.environment.id, "-o", "json" }) catch
+        fatal("could not complete Confluent API key creation; check 'confluent api-key list' before retrying", .{});
+    const key = confluent.parseApiKey(alloc, result.stdout) catch
+        fatal("could not read the result of Confluent API key creation; check 'confluent api-key list' before retrying", .{});
+    if (!confluent.succeeded(result.term) or key.api_secret.len == 0) {
+        revokeConfluentKey(key);
+        fatal("Confluent CLI did not return a usable API key", .{});
+    }
+    return key;
+}
+
+fn revokeConfluentKey(key: ?confluent.ApiKey) void {
+    if (key) |created|
+        note("revoke the newly created API key with: confluent api-key delete {s}", .{created.api_key});
 }
 
 fn oom() noreturn {

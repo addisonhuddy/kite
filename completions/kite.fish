@@ -121,6 +121,7 @@ complete -c kite -n '__kite_context "consume c tail peek replay"' -l read-uncomm
 complete -c kite -n "__kite_context cluster ''" -f -a 'list set init'
 complete -c kite -n '__kite_context cluster list' -l format -d 'Output shape' -xa 'json'
 complete -c kite -n '__kite_context cluster set' -f -a '(__kite_cluster_names)'
+complete -c kite -n '__kite_context cluster init' -l confluent -d 'Set up a Confluent Cloud cluster'
 
 # topic.
 complete -c kite -n "__kite_context topic ''" -f -a 'list create delete update'

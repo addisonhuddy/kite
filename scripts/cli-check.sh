@@ -325,6 +325,142 @@ run_case topic-no-broker 1 empty "no broker configured" topic list
 run_case init-extra 1 empty "kite: unexpected argument 'extra'" cluster init extra
 run_case init-json 1 empty "kite: --json is only valid with kite cluster list" cluster init --json
 run_case init-props 1 empty "is a properties file (use --config kite.yaml)" cluster init --config x.properties
+run_case list-confluent 1 empty "kite: --confluent is only valid with kite cluster init" cluster list --confluent
+(cd "$TMP/work" && HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg-confluent" python3 - "$BIN" <<'PY'
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+from threading import Thread
+
+bin_path = sys.argv[1]
+path = Path("confluent-test.yaml")
+current = Path(os.environ["XDG_CONFIG_HOME"]) / "kite/current"
+secret = "test-api-secret"
+cli_dir = Path("mock-cli").absolute()
+cli_dir.mkdir()
+cli = cli_dir / "confluent"
+cli.write_text("""#!/bin/sh
+case "$*" in
+  'environment list -o json') echo '[{"id":"env-test","name":"Sandbox"}]' ;;
+  'kafka cluster list --environment env-test -o json') printf '%s\\n' "$MOCK_CLUSTERS" ;;
+  'api-key create --resource lkc-test --environment env-test -o json')
+    echo '{"api_key":"TESTKEY","api_secret":"test-api-secret"}' ;;
+  *) echo "unexpected Confluent CLI invocation" >&2; exit 2 ;;
+esac
+""")
+cli.chmod(0o700)
+base_env = dict(os.environ, PATH=str(cli_dir), SASL_PASSWORD=secret,
+                SSL_TRUSTSTORE_LOCATION=str(Path("mock-ca.pem").absolute()))
+subprocess.run(
+    ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "mock-key.pem",
+     "-out", "mock-ca.pem", "-subj", "/CN=localhost", "-addext", "basicConstraints=CA:TRUE",
+     "-addext", "subjectAltName=DNS:localhost", "-days", "1"],
+    check=True, capture_output=True,
+)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain("mock-ca.pem", "mock-key.pem")
+
+def run(answers, status, env, *args):
+    result = subprocess.run([bin_path, "cluster", "init", "--confluent",
+                             "--config", str(path), *args], input=answers, env=env,
+                            capture_output=True, text=True, timeout=10)
+    assert secret not in result.stderr and secret not in result.stdout, "secret appeared in output"
+    assert result.returncode == status, result.stderr
+    return result.stderr
+
+def exchange(answers, auth_codes, status, *args):
+    errors = []
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(8)
+        endpoint = f"SASL_SSL://localhost:{listener.getsockname()[1]}"
+        env = dict(base_env, MOCK_CLUSTERS=json.dumps([
+            {"id": "lkc-test", "name": "Test Cloud", "endpoint": endpoint}
+        ]))
+
+        def verify(auth_code):
+            try:
+                with listener.accept()[0] as conn, ctx.wrap_socket(conn, server_side=True) as tls:
+                    tls.settimeout(5)
+                    with tls.makefile("rb") as reader:
+                        def reply(expected_api, body):
+                            length = reader.read(4)
+                            assert len(length) == 4, f"missing Kafka request {expected_api}"
+                            size, = struct.unpack(">i", length)
+                            request = reader.read(size)
+                            api, _, correlation = struct.unpack_from(">hhi", request)
+                            assert api == expected_api, api
+                            if api == 36:
+                                assert (b"\0TESTKEY\0" + secret.encode()) in request, "wrong PLAIN token"
+                            header = struct.pack(">i", correlation) + (b"\0" if api == 36 else b"")
+                            tls.sendall(struct.pack(">i", len(header) + len(body)) + header + body)
+
+                        ranges = b"".join(struct.pack(">hhhB", api, low, high, 0)
+                                          for api, low, high in [(3, 12, 12), (17, 1, 1), (36, 2, 2)])
+                        reply(18, b"\0\0\x04" + ranges + b"\0" * 5)
+                        reply(17, struct.pack(">hih", 0, 1, 5) + b"PLAIN")
+                        reply(36, struct.pack(">hBBqB", auth_code, 0, 1, 0, 0))
+            except Exception as exc:
+                errors.append(exc)
+
+        def broker():
+            for code in auth_codes:
+                verify(code)
+                if errors:
+                    break
+
+        thread = Thread(target=broker)
+        thread.start()
+        try:
+            stderr = run(answers, status, env, *args)
+        finally:
+            thread.join()
+            assert not errors, errors
+        return stderr
+
+stderr = exchange("\n\nTESTKEY\n\n", [0], 0)
+assert "verified Confluent Cloud connection" in stderr, stderr
+assert "Choose a Confluent" not in stderr, stderr
+profile = path.read_bytes()
+assert b"  Test-Cloud:" in profile and b"SASL_SSL://" not in profile, profile
+assert b"sasl.username: TESTKEY" in profile and b"sasl.password:" not in profile, profile
+assert path.stat().st_mode & 0o777 == 0o600
+selection = current.read_bytes()
+assert selection == b"Test-Cloud\n", selection
+print("PASS confluent discovery, TLS/SASL verification and environment-only profile")
+
+stderr = exchange("\ny\ny\n", [58], 1, "@Test-Cloud")
+assert "SASL authentication failed" in stderr, stderr
+assert "Retry verification? [y/N]" in stderr, stderr
+assert stderr.count("confluent api-key delete TESTKEY") == 1, stderr
+assert stderr.index("confluent api-key delete TESTKEY") < stderr.index("Retry verification? [y/N]"), stderr
+assert path.read_bytes() == profile and current.read_bytes() == selection
+print("PASS confluent authentication failure preserves profile and current, with revoke hint")
+
+stderr = exchange("\ny\n\nTESTKEY\n\n", [58], 1, "@Test-Cloud")
+assert "SASL authentication failed" in stderr and "Retry verification?" not in stderr, stderr
+assert path.read_bytes() == profile and current.read_bytes() == selection
+print("PASS confluent existing key authentication failure does not prompt for retry")
+
+manual_env = dict(base_env, PATH=str(cli_dir / "missing"), SASL_PASSWORD="")
+stderr = run("\nlocalhost:9092\nTESTKEY\n\n", 1, manual_env)
+assert "Confluent CLI not found" in stderr and "set SASL_PASSWORD" in stderr, stderr
+assert path.read_bytes() == profile and current.read_bytes() == selection
+print("PASS confluent manual fallback requires credentials before saving")
+
+stderr = exchange("\ny\ny\ny\ny\n", [58, 58, 0], 0, "@Test-Cloud")
+assert stderr.count("Retry verification? [y/N]") == 2, stderr
+assert "verified Confluent Cloud connection" in stderr, stderr
+assert stderr.count("confluent api-key delete TESTKEY") == 1, stderr
+assert b"sasl.password: " + secret.encode() in path.read_bytes()
+assert current.read_bytes() == selection
+print("PASS confluent retries verification of a newly created key until it activates")
+PY
+)
 # Piped answers: a SASL_SSL cluster lands in a fresh file, mode 600, made
 # the current cluster.
 set +e
