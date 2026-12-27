@@ -29,7 +29,19 @@ pub fn succeeded(status: std.process.Child.Term) bool {
 }
 
 pub fn loginRequired(stderr: []const u8) bool {
-    for ([_][]const u8{ "not logged in", "session expired", "session has expired", "expired token", "token is expired", "token has expired", "token expired" }) |message| {
+    for ([_][]const u8{
+        "not logged in",
+        "must log in",
+        "please log in",
+        "run 'confluent login'",
+        "run `confluent login`",
+        "session expired",
+        "session has expired",
+        "expired token",
+        "token is expired",
+        "token has expired",
+        "token expired",
+    }) |message| {
         if (std.ascii.findIgnoreCase(stderr, message) != null) return true;
     }
     return false;
@@ -124,6 +136,10 @@ test "Confluent CLI key JSON and login detection" {
     try std.testing.expectEqualStrings("", (try parseApiKey(alloc, "{\"api_key\":\"TESTKEY\"}")).api_secret);
     try std.testing.expectError(error.Malformed, parseApiKey(alloc, "{}"));
     try std.testing.expect(loginRequired("Error: not logged in"));
+    try std.testing.expect(loginRequired("Error: you must log in to Confluent Cloud"));
+    try std.testing.expect(loginRequired("Please log in to Confluent Cloud"));
+    try std.testing.expect(loginRequired("Run 'confluent login' to continue"));
+    try std.testing.expect(loginRequired("Run `confluent login` to continue"));
     try std.testing.expect(loginRequired("Error: Session has expired"));
     try std.testing.expect(loginRequired("Error: expired token"));
     try std.testing.expect(!loginRequired("Error: permission denied"));
