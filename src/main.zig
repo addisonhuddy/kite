@@ -2467,7 +2467,7 @@ fn runClusterInit(init: std.process.Init, alloc: std.mem.Allocator, cluster: cli
     if (username.len > 0 and password == null and !common.quiet)
         note("sasl.password left unset; set SASL_PASSWORD when using '{s}'", .{name});
 
-    writeClusterProfile(.cwd(), io, path, new_text) catch |err| {
+    writeClusterProfile(alloc, .cwd(), io, path, new_text) catch |err| {
         revokeConfluentKey(minted);
         fatal("cannot write {s} ({s})", .{ path, @errorName(err) });
     };
@@ -2507,8 +2507,27 @@ fn confluentVerificationMessage(err: anyerror) []const u8 {
     };
 }
 
-fn writeClusterProfile(dir: std.Io.Dir, io: std.Io, path: []const u8, contents: []const u8) !void {
-    var atomic = try dir.createFileAtomic(io, path, .{
+fn writeClusterProfile(alloc: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, path: []const u8, contents: []const u8) !void {
+    var resolved: ?[]u8 = null;
+    defer if (resolved) |owned| alloc.free(owned);
+    var target_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    for (0..40) |_| {
+        const candidate = resolved orelse path;
+        const len = dir.readLink(io, candidate, &target_buffer) catch |err| switch (err) {
+            error.NotLink, error.FileNotFound => break,
+            else => return err,
+        };
+        if (len == target_buffer.len) return error.NameTooLong;
+        const target = target_buffer[0..len];
+        const next = if (!std.fs.path.isAbsolute(target) and std.fs.path.dirname(candidate) != null)
+            try std.fs.path.join(alloc, &.{ std.fs.path.dirname(candidate).?, target })
+        else
+            try alloc.dupe(u8, target);
+        if (resolved) |owned| alloc.free(owned);
+        resolved = next;
+    } else return error.SymLinkLoop;
+
+    var atomic = try dir.createFileAtomic(io, resolved orelse path, .{
         .permissions = .fromMode(0o600),
         .replace = true,
         .make_path = true,
@@ -2526,7 +2545,7 @@ test "cluster profile is atomically replaced with owner-only permissions" {
     try tmp.dir.writeFile(io, .{ .sub_path = "kite.yaml", .data = "old profile" });
     const old = try tmp.dir.openFile(io, "kite.yaml", .{});
     defer old.close(io);
-    try writeClusterProfile(tmp.dir, io, "kite.yaml", "new profile");
+    try writeClusterProfile(std.testing.allocator, tmp.dir, io, "kite.yaml", "new profile");
     var previous: [11]u8 = undefined;
     try std.testing.expectEqual(previous.len, try old.readPositionalAll(io, &previous, 0));
     try std.testing.expectEqualStrings("old profile", &previous);
@@ -2534,7 +2553,32 @@ test "cluster profile is atomically replaced with owner-only permissions" {
     defer std.testing.allocator.free(updated);
     try std.testing.expectEqualStrings("new profile", updated);
     try std.testing.expectEqual(@as(u32, 0o600), (try tmp.dir.statFile(io, "kite.yaml", .{})).permissions.toMode() & 0o777);
-    try std.testing.expectError(error.NotDir, writeClusterProfile(tmp.dir, io, "kite.yaml/other.yaml", ""));
+    try std.testing.expectError(error.NotDir, writeClusterProfile(std.testing.allocator, tmp.dir, io, "kite.yaml/other.yaml", ""));
+}
+
+test "cluster profile save follows relative symlinks and preserves them" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    try tmp.dir.createDirPath(io, "config");
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile.yaml", .data = "old profile" });
+    try tmp.dir.symLink(io, "../profile.yaml", "config/shared.yaml", .{});
+    try tmp.dir.symLink(io, "shared.yaml", "config/kite.yaml", .{});
+    try writeClusterProfile(alloc, tmp.dir, io, "config/kite.yaml", "new profile");
+
+    var target: [64]u8 = undefined;
+    const first = try tmp.dir.readLink(io, "config/kite.yaml", &target);
+    try std.testing.expectEqualStrings("shared.yaml", target[0..first]);
+    const second = try tmp.dir.readLink(io, "config/shared.yaml", &target);
+    try std.testing.expectEqualStrings("../profile.yaml", target[0..second]);
+    const updated = try tmp.dir.readFileAlloc(io, "profile.yaml", alloc, .limited(100));
+    defer alloc.free(updated);
+    try std.testing.expectEqualStrings("new profile", updated);
+    try std.testing.expectEqual(@as(u32, 0o600), (try tmp.dir.statFile(io, "profile.yaml", .{})).permissions.toMode() & 0o777);
+
+    try tmp.dir.symLink(io, "loop.yaml", "loop.yaml", .{});
+    try std.testing.expectError(error.SymLinkLoop, writeClusterProfile(alloc, tmp.dir, io, "loop.yaml", "unused"));
 }
 
 test "Confluent verification distinguishes network, certificate and authentication failures" {
