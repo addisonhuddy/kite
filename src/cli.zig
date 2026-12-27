@@ -92,6 +92,7 @@ pub const ClusterAction = enum { pick, list, set, init };
 pub const ClusterArgs = struct {
     action: ClusterAction = .pick,
     name: ?[]const u8 = null,
+    confluent: bool = false,
     common: Common = .{},
 };
 
@@ -628,7 +629,7 @@ pub const topic_help =
     config_help;
 
 pub const cluster_usage =
-    "Usage: kite cluster [list|set NAME|init [@NAME]] [OPTIONS]\n" ++
+    "Usage: kite cluster [list|set NAME|init [--confluent] [@NAME]] [OPTIONS]\n" ++
     "Try 'kite cluster --help' for details.\n";
 
 pub const cluster_help =
@@ -638,10 +639,11 @@ pub const cluster_help =
     "  kite cluster                  Interactive picker (terminals only).\n" ++
     "  kite cluster list             Print the clusters in kite.yaml.\n" ++
     "  kite cluster set NAME         Make NAME the current cluster.\n" ++
-    "  kite cluster init [@NAME]     Add a cluster by answering questions.\n" ++
+    "  kite cluster init [--confluent] [@NAME]  Add a cluster by answering questions.\n" ++
     "\n" ++
     "Core:\n" ++
     "  --format json         JSON output (list only).\n" ++
+    "  --confluent           Set up and verify a Confluent Cloud cluster (init only).\n" ++
     "  -h, --help            Show this help and exit.\n\n" ++
     "Advanced/Protocol:\n" ++
     "  --config FILE         Read this config file instead of searching.\n" ++
@@ -979,6 +981,10 @@ pub fn parseCluster(alloc: std.mem.Allocator, args: []const []const u8) Result(C
                 .ok => continue,
             }
         }
+        if (std.mem.eql(u8, arg, "--confluent")) {
+            parsed.confluent = true;
+            continue;
+        }
         if (arg.len > 0 and arg[0] == '-')
             return .{ .err = unknownOption(alloc, .cluster, arg) };
         switch (parsed.action) {
@@ -1001,6 +1007,8 @@ pub fn parseCluster(alloc: std.mem.Allocator, args: []const []const u8) Result(C
             },
         }
     }
+    if (parsed.confluent and parsed.action != .init)
+        return .{ .err = "--confluent is only valid with kite cluster init" };
     if (parsed.common.bootstrap != null)
         return errorResult(ClusterArgs, alloc, "--bootstrap is not valid with kite cluster", .{});
     switch (parsed.action) {
@@ -1638,6 +1646,20 @@ test "cluster command split and parsing" {
     try expectErr(ClusterArgs, parseCluster(alloc, &.{ "set", "prod", "--json" }), "--json is only valid with kite cluster list");
     try expectErr(ClusterArgs, parseCluster(alloc, &.{"--json"}), "--json is only valid with kite cluster list");
     try expectErr(ClusterArgs, parseCluster(alloc, &.{"--csv"}), "unknown option '--csv'");
+}
+
+test "Confluent option belongs only to cluster init" {
+    const alloc = std.testing.allocator;
+    switch (parseCluster(alloc, &.{ "init", "--confluent", "@prod" })) {
+        .ok => |a| {
+            try std.testing.expectEqual(ClusterAction.init, a.action);
+            try std.testing.expect(a.confluent);
+            try std.testing.expectEqualStrings("prod", a.common.target.?);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    for ([_][]const []const u8{ &.{"--confluent"}, &.{ "list", "--confluent" }, &.{ "set", "prod", "--confluent" } }) |args|
+        try expectErr(ClusterArgs, parseCluster(alloc, args), "--confluent is only valid with kite cluster init");
 }
 
 test "@NAME positional selects the cluster" {

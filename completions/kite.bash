@@ -170,6 +170,7 @@ _kite() {
             case "$sub" in
                 "") opts="list set init $opts" ;;
                 list) opts="--format $opts" ;;
+                init) opts="--confluent $opts" ;;
                 set)
                     if [[ $cur != -* ]]; then
                         COMPREPLY=($(compgen -W "$(_kite_cluster_names "$config_path" "")" -- "$cur"))

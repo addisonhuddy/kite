@@ -5,6 +5,7 @@
 Use brackets for IPv6 brokers, as in `kite topic list -b '[::1]:9092'`.
 For TLS, use a DNS name covered by the broker certificate.
 Named cluster settings override matching environment variables before validation.
+For Confluent Cloud, see [cluster setup and client.properties reuse](confluent.md).
 
 kite supports PLAINTEXT, TLS, and SASL (PLAIN, SCRAM-SHA-256/512, and OAUTHBEARER).
 SCRAM requires the broker to advertise at least 4096 PBKDF2 iterations.

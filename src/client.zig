@@ -441,6 +441,31 @@ pub const Client = struct {
         return error.AllBootstrapFailed;
     }
 
+    pub fn verifyBootstrap(c: *Client) !void {
+        c.group_deadline = std.Io.Timestamp.now(c.io, .awake).addDuration(.fromMilliseconds(5000));
+        defer c.group_deadline = null;
+        const tls_options = try c.loadTlsOptions();
+        var first_error: ?anyerror = null;
+        for (c.cfg.bootstrap_servers) |server| {
+            c.verifyEndpoint(tls_options, server) catch |err| {
+                if (first_error == null) first_error = err;
+                continue;
+            };
+            return;
+        }
+        return first_error orelse error.InvalidBootstrapServer;
+    }
+
+    fn verifyEndpoint(c: *Client, tls_options: transport.TlsOptions, server: []const u8) !void {
+        const addr = try parseBootstrapServer(server);
+        const conn = try transport.connect(c.io, c.alloc, c.env, addr.host, addr.port, tls_options, try c.groupRemainingMs());
+        defer c.alloc.destroy(conn);
+        defer conn.close();
+        conn.debug = false;
+        conn.setReadDeadline(c.group_deadline);
+        try c.postConnect(conn, .control);
+    }
+
     /// Negotiate APIs before SASL on every fresh connection.
     fn postConnect(c: *Client, conn: *Conn, role: ConnectionRole) !void {
         var versions = try c.apiVersions(conn);

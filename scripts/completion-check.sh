@@ -96,7 +96,7 @@ cases=(
     'kite cluster list --format |json'
     'kite cluster set --|--config --help --quiet --verbose'
     'kite cluster set local-|local-a local-b'
-    'kite cluster init --|--config --help --quiet --verbose'
+    'kite cluster init --|--config --confluent --help --quiet --verbose'
 )
 lines=()
 for test_case in "${cases[@]}"; do
@@ -187,6 +187,8 @@ if command -v bash >/dev/null; then
         _kite && printf "%s\n" "${COMPREPLY[@]}"
         COMP_WORDS=(kite cluster i); COMP_CWORD=2; COMP_LINE="kite cluster i"; COMP_POINT=${#COMP_LINE}
         _kite && printf "%s\n" "${COMPREPLY[@]}"
+        COMP_WORDS=(kite cluster init --confl); COMP_CWORD=3; COMP_LINE="kite cluster init --confl"; COMP_POINT=${#COMP_LINE}
+        _kite && printf "%s\n" "${COMPREPLY[@]}"
         COMP_WORDS=(kite topic create --part); COMP_CWORD=3; COMP_LINE="kite topic create --part"; COMP_POINT=${#COMP_LINE}
         _kite && printf "%s\n" "${COMPREPLY[@]}"
         COMP_WORDS=(kite top); COMP_CWORD=1; COMP_LINE="kite top"; COMP_POINT=${#COMP_LINE}
@@ -196,7 +198,7 @@ if command -v bash >/dev/null; then
         COMP_WORDS=(kite help ""); COMP_CWORD=2; COMP_LINE="kite help "; COMP_POINT=${#COMP_LINE}
         _kite && printf "%s\n" "${COMPREPLY[@]}" >"$1"
     ' _ "$TMP/bash-help-targets") || fail "bash: completion script did not load"
-    expect bash "$out" --offset --group --read-uncommitted --format --txn --create --require-existing consume @local-b cluster set init --partitions topic help
+    expect bash "$out" --offset --group --read-uncommitted --format --txn --create --require-existing consume @local-b cluster set init --confluent --partitions topic help
     expect_help_targets bash "$(cat "$TMP/bash-help-targets")"
     for help_flag in -h --help; do
         out=$(HOME=$H bash --noprofile --norc -c '

@@ -98,6 +98,7 @@ _kite() {
                 "") _arguments -s $shared '1:action:(list set init)' ;;
                 list) _arguments -s $shared $list_format '1:action:' ;;
                 set) _arguments -s $shared '1:action:' '2:cluster: _kite_clusters ""' ;;
+                init) _arguments -s $shared '--confluent[set up a Confluent Cloud cluster]' '1:action:' ;;
                 *) _arguments -s $shared '1:action:' ;;
             esac
             ;;
