@@ -3344,6 +3344,9 @@ fn flushAll(c: *client.Client, topic: []const u8, pend: []Pending, arena: *std.h
 fn produceFatal(c: *client.Client, err: anyerror) noreturn {
     if (err == error.Interrupted and active_txn != null) abortInterrupted();
     if (err == error.CommandDeadlineExceeded or c.commandDeadlineExpired()) {
+        if (c.txn_commit_dispatched) {
+            fatalKind(.runtime, null, "transaction commit timed out; outcome unknown (broker may have committed)", .{});
+        }
         fatalKind(.timeout, null, "command timed out", .{});
     }
     switch (err) {
