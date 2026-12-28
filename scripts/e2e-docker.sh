@@ -488,8 +488,8 @@ expect_json_produce_error() {
     printf '%s\n' "$input" | zig-out/bin/kite produce --json "$B64_SRC" >"$TMP/$label.out" 2>"$TMP/$label.err"
     rc=$?
     set -e
-    [ "$rc" -eq 1 ] && grep -Fq "$expected" "$TMP/$label.err" || {
-        echo "FAIL $label: expected status 1 and '$expected'"
+    [ "$rc" -eq 2 ] && grep -Fq "$expected" "$TMP/$label.err" || {
+        echo "FAIL $label: expected status 2 and '$expected'"
         cat "$TMP/$label.err"
         exit 1
     }
