@@ -3001,6 +3001,7 @@ pub const Client = struct {
         while (done < c.outstanding.items.len and
             (c.producer_reset_pending or retry.items.len > 0 or c.drainStopActive(stop, done)))
         {
+            try c.checkCommandDeadline();
             const o = &c.outstanding.items[done];
             const queued = o.queued orelse std.Io.Timestamp.now(c.io, .awake);
             if (o.corr >= 0 and c.cfg.acks == .none) {
@@ -3049,8 +3050,9 @@ pub const Client = struct {
                         c.produceErr(topic, f.pidx, f.result, f.batch_len);
                         return error.ProduceFailed;
                     }
-                } else |_| {
+                } else |err| {
                     c.dropConn(o.ckey);
+                    if (err == error.CommandDeadlineExceeded or c.commandDeadlineExpired()) return error.CommandDeadlineExceeded;
                 }
             }
             if (idle and c.producer_reset_pending) return;
@@ -3068,6 +3070,7 @@ pub const Client = struct {
         if (retry.items.len == 0) return;
         var budget: Retry = .{ .window_ms = c.cfg.delivery_timeout_ms };
         while (retry.items.len > 0) {
+            try c.checkCommandDeadline();
             // Each batch has its own delivery deadline; wait no longer than
             // the earliest one still pending.
             var oldest = retry.items[0].queued;
@@ -3473,7 +3476,12 @@ pub const Client = struct {
         results: *std.AutoHashMapUnmanaged(i32, ProduceResult),
         ack: ?ProduceAck,
     ) ![]u8 {
-        const resp = try transport.recv(conn, c.alloc, corr, true);
+        conn.setReadCancellation(c.produce_stop, c.effectiveDeadline());
+        defer conn.setReadCancellation(null, null);
+        const resp = transport.recv(conn, c.alloc, corr, true) catch |err| {
+            if (err == error.IoTimedOut and c.commandDeadlineExpired()) return error.CommandDeadlineExceeded;
+            return err;
+        };
         errdefer c.alloc.free(resp.frame);
         try c.parseProduceResponse(resp.body, results, ack);
         return resp.frame;
