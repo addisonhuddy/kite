@@ -3491,8 +3491,16 @@ pub const Client = struct {
         results: *std.AutoHashMapUnmanaged(i32, ProduceResult),
         ack: ?ProduceAck,
     ) ![]u8 {
-        conn.setReadCancellation(c.produce_stop, c.effectiveDeadline());
-        defer conn.setReadCancellation(null, null);
+        const prev_cancel = conn.net_reader.cancellation;
+        if (c.command_deadline) |cmd_dl| {
+            const stop = if (prev_cancel) |pc| pc.stop else c.produce_stop;
+            const dl: std.Io.Timestamp = if (prev_cancel) |pc|
+                .{ .nanoseconds = @min(pc.deadline.nanoseconds, cmd_dl.nanoseconds) }
+            else
+                cmd_dl;
+            conn.setReadCancellation(stop, dl);
+        }
+        defer conn.net_reader.cancellation = prev_cancel;
         const resp = transport.recv(conn, c.alloc, corr, true) catch |err| {
             if (err == error.IoTimedOut and c.commandDeadlineExpired()) return error.CommandDeadlineExceeded;
             return err;

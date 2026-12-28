@@ -410,6 +410,7 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                 // the entire recovery allowance.
                 retry.started = .now(c.io, .awake);
             } else if (!retry.pause(c)) {
+                if (c.commandDeadlineExpired()) return error.CommandDeadlineExceeded;
                 if (c.group_deadline != null) break;
                 c.setErr("fetch to broker {d}: recovery timed out after 30s", .{node});
                 return error.FetchFailed;

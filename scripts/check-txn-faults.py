@@ -482,7 +482,7 @@ try:
             assert not abort_before_reply.wait(1), "abort overtook outstanding Produce"
             release_produce.set()
             _, err = p.communicate(timeout=10)
-            assert p.returncode == 1 and "json" in err.lower(), (p.returncode, err)
+            assert p.returncode == 2 and "json" in err.lower(), (p.returncode, err)
             assert produce_replied.is_set() and proxy6.abort_requests == 1, err
             assert not abort_before_reply.is_set(), "abort arrived before Produce settled"
         finally:

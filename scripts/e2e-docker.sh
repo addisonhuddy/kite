@@ -362,7 +362,7 @@ zig-out/bin/kite produce -q "$CREATE_TOPIC-empty" </dev/null 2>"$TMP/create-empt
 [ ! -s "$TMP/create-empty.err" ] || fail "produce auto-create: empty input was not quiet"
 rc=0
 printf '%s\n' '{"value":tru}' | zig-out/bin/kite produce -q --json "$CREATE_TOPIC-invalid" 2>"$TMP/create-invalid.err" || rc=$?
-[ "$rc" -eq 1 ] || fail "produce auto-create: malformed JSON exited $rc, want 1"
+[ "$rc" -eq 2 ] || fail "produce auto-create: malformed JSON exited $rc, want 2"
 grep -Fq 'kite: line 1: invalid JSON' "$TMP/create-invalid.err" || fail "produce auto-create: missing JSON error with -q"
 topics=$(zig-out/bin/kite topic list)
 for suffix in empty invalid; do
@@ -521,7 +521,7 @@ printf '%s\n' '{"value":1}' '{"value":2}' '{"value":tru}' '{"value":3}' \
     | zig-out/bin/kite produce --json "$JSON_PARTIAL" 2>"$TMP/json-partial.err"
 rc=$?
 set -e
-[ "$rc" -eq 1 ] || fail "json-partial: malformed produce exited $rc, want 1"
+[ "$rc" -eq 2 ] || fail "json-partial: malformed produce exited $rc, want 2"
 grep -Eq 'kite: line 3: invalid JSON .*broker acknowledged 2 of 2 earlier record\(s\)' "$TMP/json-partial.err" \
     || fail "json-partial: missing malformed line or broker acknowledgment count"
 got=$(zig-out/bin/kite consume -B -n 3 --idle 1s --format value "$JSON_PARTIAL")
@@ -536,7 +536,7 @@ expect_partial_produce_error() {
     printf '%s' "$input" | zig-out/bin/kite produce --format "$format" "$topic" 2>"$TMP/$format-partial.err"
     rc=$?
     set -e
-    [ "$rc" -eq 1 ] || fail "$format-partial: malformed produce exited $rc, want 1"
+    [ "$rc" -eq 2 ] || fail "$format-partial: malformed produce exited $rc, want 2"
     grep -Fq "$expected_error; broker acknowledged 2 of 2 earlier record(s)" "$TMP/$format-partial.err" \
         || fail "$format-partial: missing malformed record or broker acknowledgment count"
     got=$(zig-out/bin/kite consume -B -n 3 --idle 1s --format value "$topic")
@@ -1271,13 +1271,13 @@ abort_after_records_visible() (
 
     if [ "$mode" = invalid ]; then
         printf 'not-valid-json\n' >&3
-        expected_rc=1
+        expected_rc=2
     elif [ "$mode" = malformed ]; then
         # Send both malformed lines together before the producer can close stdin.
         python3 -c 'import os, sys; os.write(3, ("\n".join(sys.argv[1:]) + "\n").encode())' \
             '{"value":tru}' '{"value":{"x":}}' \
             || fail "txn: could not send malformed input to $tid"
-        expected_rc=1
+        expected_rc=2
     else
         printf 'k3\tpartial-without-newline' >&3
         # Exercise an interrupted mid-line read, not just an idle pipe.

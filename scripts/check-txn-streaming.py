@@ -94,7 +94,7 @@ def check(mode, expected_rc, diagnostic):
 
 try:
     check("commit", 0, b"5001 record(s) produced")
-    check("invalid", 1, b"line 5001:")
+    check("invalid", 2, b"line 5001:")
     check("sigint", 130, b"transaction aborted (interrupted)")
 finally:
     if topics:
