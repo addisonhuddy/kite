@@ -2560,7 +2560,22 @@ pub const Client = struct {
     pub fn abortTransactionBestEffort(c: *Client) bool {
         if (!c.hasActiveTxn()) return true;
         const saved_err = c.err_ctx;
-        defer c.err_ctx = saved_err;
+        const saved_kind = c.err_kind;
+        const saved_kafka = c.err_kafka_code;
+        const saved_cmd_deadline = c.command_deadline;
+        const saved_group_deadline = c.group_deadline;
+        defer {
+            c.err_ctx = saved_err;
+            c.err_kind = saved_kind;
+            c.err_kafka_code = saved_kafka;
+            c.command_deadline = saved_cmd_deadline;
+            c.group_deadline = saved_group_deadline;
+        }
+        // Grant a short bounded window so abort can still be sent after --timeout expires.
+        if (c.commandDeadlineExpired()) {
+            c.command_deadline = null;
+            c.group_deadline = std.Io.Timestamp.now(c.io, .awake).addDuration(.fromMilliseconds(5000));
+        }
         const txn_id = c.txn_id.?;
         c.endTransaction(false, null) catch {
             const detail = c.errDetail();
