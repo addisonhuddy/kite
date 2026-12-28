@@ -45,23 +45,83 @@ var live_input: ?*term.LiveInput = null;
 
 /// Active transactional client to abort before exiting on a fatal error.
 var active_txn: ?*client.Client = null;
+var error_format: cli_args.ErrorFormat = .text;
 
-fn fatalExit(code: u8, comptime fmt: []const u8, args: anytype) noreturn {
+fn initErrorFormat(env: *std.process.Environ.Map, args: []const []const u8) void {
+    if (env.get("KITE_ERROR_FORMAT")) |val| {
+        if (std.mem.eql(u8, val, "json")) error_format = .json else if (std.mem.eql(u8, val, "text")) error_format = .text;
+    }
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--error-format") and i + 1 < args.len) {
+            if (std.mem.eql(u8, args[i + 1], "json")) error_format = .json else if (std.mem.eql(u8, args[i + 1], "text")) error_format = .text;
+            i += 1;
+        } else if (std.mem.startsWith(u8, arg, "--error-format=")) {
+            const val = arg["--error-format=".len..];
+            if (std.mem.eql(u8, val, "json")) error_format = .json else if (std.mem.eql(u8, val, "text")) error_format = .text;
+        }
+    }
+}
+
+fn writeErrorLine(kind: client.ErrorKind, kafka_code: ?protocol.ErrorCode, message: []const u8) void {
+    if (error_format == .json) {
+        var buf: [2048]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        w.writeAll("{\"error\":{\"code\":") catch {};
+        json.writeString(&w, kind.codeName()) catch {};
+        w.print(",\"retryable\":{s},\"message\":", .{if (kind.retryable()) "true" else "false"}) catch {};
+        json.writeString(&w, message) catch {};
+        if (kafka_code) |kc| {
+            w.writeAll(",\"kafka_code\":") catch {};
+            json.writeString(&w, kc.name()) catch {};
+        }
+        w.writeAll("}}\n") catch {};
+        out("{s}", .{w.buffered()});
+        return;
+    }
+    if (term.color.enabled)
+        out(term.red ++ "kite:" ++ term.reset ++ " {s}\n", .{message})
+    else
+        out("kite: {s}\n", .{message});
+}
+
+fn fatalKind(kind: client.ErrorKind, kafka_code: ?protocol.ErrorCode, comptime fmt: []const u8, args: anytype) noreturn {
     restoreLiveInput();
     if (live_stats) |s| s.clearLine();
     if (active_txn) |c| {
         active_txn = null;
         _ = c.abortTransactionBestEffort();
     }
-    if (term.color.enabled)
-        out(term.red ++ "kite:" ++ term.reset ++ " " ++ fmt ++ "\n", args)
-    else
-        out("kite: " ++ fmt ++ "\n", args);
+    var msg_buf: [1024]u8 = undefined;
+    const message = std.fmt.bufPrint(&msg_buf, fmt, args) catch msg_buf[0..];
+    writeErrorLine(kind, kafka_code, message);
+    std.process.exit(kind.exitCode());
+}
+
+fn fatalExit(code: u8, comptime fmt: []const u8, args: anytype) noreturn {
+    const kind: client.ErrorKind = switch (code) {
+        2 => .usage,
+        3 => .unreachable_broker,
+        4 => .auth,
+        124 => .timeout,
+        130 => .interrupted,
+        else => .runtime,
+    };
+    restoreLiveInput();
+    if (live_stats) |s| s.clearLine();
+    if (active_txn) |c| {
+        active_txn = null;
+        _ = c.abortTransactionBestEffort();
+    }
+    var msg_buf: [1024]u8 = undefined;
+    const message = std.fmt.bufPrint(&msg_buf, fmt, args) catch msg_buf[0..];
+    writeErrorLine(kind, null, message);
     std.process.exit(code);
 }
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
-    fatalExit(1, fmt, args);
+    fatalKind(.runtime, null, fmt, args);
 }
 
 fn abortInterrupted() noreturn {
@@ -88,10 +148,21 @@ fn errLine(comptime fmt: []const u8, args: anytype) void {
 
 fn fatalErr(c: *const client.Client, comptime fmt: []const u8) noreturn {
     const detail = c.errDetail();
+    const kind = c.errKind();
+    const kc = c.errKafkaCode();
     if (detail.len > 0)
-        fatal(fmt ++ ": {s}", .{detail})
+        fatalKind(kind, kc, fmt ++ ": {s}", .{detail})
     else
-        fatal(fmt, .{});
+        fatalKind(kind, kc, fmt, .{});
+}
+
+fn bootstrapFatal(c: *const client.Client) noreturn {
+    switch (c.errKind()) {
+        .auth => fatalErr(c, "authentication failed"),
+        .timeout => fatalErr(c, "command timed out"),
+        .config => fatalErr(c, "invalid bootstrap configuration"),
+        else => fatalErr(c, "could not reach any bootstrap server"),
+    }
 }
 
 fn writeText(init: std.process.Init, file: std.Io.File, text: []const u8) void {
@@ -102,6 +173,10 @@ fn writeText(init: std.process.Init, file: std.Io.File, text: []const u8) void {
 }
 
 fn parseFatal(init: std.process.Init, message: []const u8, usage_text: []const u8) noreturn {
+    if (error_format == .json) {
+        writeErrorLine(.usage, null, message);
+        std.process.exit(client.ErrorKind.usage.exitCode());
+    }
     var buf: [4096]u8 = undefined;
     var w = std.Io.File.stderr().writer(init.io, &buf);
     if (term.color.enabled)
@@ -109,7 +184,7 @@ fn parseFatal(init: std.process.Init, message: []const u8, usage_text: []const u
     else
         w.interface.print("kite: {s}\n{s}", .{ message, usage_text }) catch {};
     w.interface.flush() catch {};
-    std.process.exit(1);
+    std.process.exit(client.ErrorKind.usage.exitCode());
 }
 
 /// Parse one stdin line into a record. First TAB-field = key (empty = null),
@@ -230,6 +305,7 @@ fn run(init: std.process.Init) !void {
     term.color = .{ .enabled = term.detect(io, std.Io.File.stderr(), init.environ_map) };
 
     const args = init.minimal.args.toSlice(alloc) catch fatal("out of memory", .{});
+    initErrorFormat(init.environ_map, args[1..]);
     const split = cli_args.splitCommand(alloc, args[1..]);
     const command_args = switch (split) {
         .err => |message| parseFatal(init, message, cli_args.overview_usage),
@@ -285,8 +361,9 @@ fn run(init: std.process.Init) !void {
     var source: config.Source = .{};
     var cfg = loadConfig(init, alloc, produce.common, &source);
     if (produce.txn != null and !cfg.enable_idempotence)
-        fatal("--txn requires enable.idempotence=true", .{});
+        fatalKind(.config, null, "--txn requires enable.idempotence=true", .{});
     var cli = client.Client.init(std.heap.page_allocator, io, init.environ_map, &cfg);
+    if (produce.common.timeout_ms) |ms| cli.setCommandDeadline(ms);
     cli.operation = .produce;
     const error_target = ErrorTarget.init(&source, produce.common, init.environ_map);
     const missing: MissingTopic = if (produce.require_existing)
@@ -329,17 +406,17 @@ fn run(init: std.process.Init) !void {
         const hdr = csv.nextRow(r, alloc) catch {
             if (produce.txn != null and interrupted.load(.acquire)) abortInterrupted();
             fatal("failed reading stdin", .{});
-        } orelse fatal("empty csv input (no header row)", .{});
-        cols = csv.splitHeader(alloc, hdr) catch fatal("malformed csv header row", .{});
+        } orelse fatalKind(.input, null, "empty csv input (no header row)", .{});
+        cols = csv.splitHeader(alloc, hdr) catch fatalKind(.input, null, "malformed csv header row", .{});
         var names: std.StringHashMapUnmanaged(usize) = .empty;
         defer names.deinit(alloc);
         for (cols, 0..) |name, index| {
             const entry = names.getOrPut(alloc, name) catch oom();
-            if (entry.found_existing) fatal("duplicate csv column '{s}'", .{name});
+            if (entry.found_existing) fatalKind(.input, null, "duplicate csv column '{s}'", .{name});
             entry.value_ptr.* = index;
         }
         if (csv_key_col) |kc| {
-            key_idx = names.get(kc) orelse fatal("--key '{s}': no such csv column", .{kc});
+            key_idx = names.get(kc) orelse fatalKind(.input, null, "--key '{s}': no such csv column", .{kc});
         }
     }
 
@@ -425,7 +502,7 @@ fn run(init: std.process.Init) !void {
         var rec = switch (parsed_record) {
             .record => |record| record,
             .invalid => |message| {
-                if (produce.txn != null) fatal("{s} {d}: {s}", .{ input_location, input_lineno, message });
+                if (produce.txn != null) fatalKind(.input, null, "{s} {d}: {s}", .{ input_location, input_lineno, message });
                 input_error = alloc.dupe(u8, message) catch oom();
                 break :read_loop;
             },
@@ -464,7 +541,7 @@ fn run(init: std.process.Init) !void {
     if (produce.txn != null and interrupted.load(.acquire))
         abortInterrupted();
     if (input_error) |message| {
-        if (total == 0) fatal("{s} {d}: {s}", .{ input_location, input_lineno, message });
+        if (total == 0) fatalKind(.input, null, "{s} {d}: {s}", .{ input_location, input_lineno, message });
     }
     const flushed: anyerror!void = blk: {
         flushAll(&cli, topic, pend, &batch_arena, &sticky) catch |err| break :blk err;
@@ -480,7 +557,7 @@ fn run(init: std.process.Init) !void {
         produceFatal(&cli, err);
     };
     if (input_error) |message| {
-        fatal("{s} {d}: {s}; broker acknowledged {d} of {d} earlier record(s)", .{
+        fatalKind(.input, null, "{s} {d}: {s}; broker acknowledged {d} of {d} earlier record(s)", .{
             input_location, input_lineno, message, cli.acked_records, total,
         });
     }
@@ -927,29 +1004,33 @@ fn loadConfig(init: std.process.Init, alloc: std.mem.Allocator, common: cli_args
         .config_path = common.config_path,
         .target = common.target,
     }, source) catch |err| switch (err) {
-        error.ConfigNotFound => fatal(
+        error.ConfigNotFound => fatalKind(
+            .config,
+            null,
             "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or run 'kite cluster init' to create a kite.yaml (searched {s})",
             .{search_path_hint},
         ),
-        error.ConfigFileNotFound => fatal("config file '{f}' not found", .{term.escaped(source.requested.?)}),
-        error.ConfigFileUnreadable => fatal("cannot read config file '{f}'", .{term.escaped(source.requested orelse source.file.?)}),
-        error.MissingBootstrapServers => fatal(
+        error.ConfigFileNotFound => fatalKind(.config, null, "config file '{f}' not found", .{term.escaped(source.requested.?)}),
+        error.ConfigFileUnreadable => fatalKind(.config, null, "cannot read config file '{f}'", .{term.escaped(source.requested orelse source.file.?)}),
+        error.MissingBootstrapServers => fatalKind(
+            .config,
+            null,
             "'{f}' has no bootstrap.servers; add it, or pass -b HOST:PORT / set BOOTSTRAP_SERVERS",
             .{term.escaped(source.file.?)},
         ),
-        error.InvalidSecurityProtocol => fatal("invalid security.protocol (want PLAINTEXT, SSL, SASL_SSL, or SASL_PLAINTEXT)", .{}),
-        error.InvalidSaslMechanism => fatal("invalid sasl.mechanism (want PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, or OAUTHBEARER)", .{}),
-        error.MissingSaslMechanism => fatal("security.protocol=SASL_* requires sasl.mechanism", .{}),
-        error.MissingSaslCredentials => fatal("sasl.mechanism set but sasl.username/sasl.password missing", .{}),
-        error.MissingSaslOauthBearerToken => fatal("sasl.mechanism=OAUTHBEARER requires sasl.oauthbearer.token", .{}),
-        error.MissingSslKeystoreLocation => fatal("ssl.keystore.key requires ssl.keystore.location", .{}),
+        error.InvalidSecurityProtocol => fatalKind(.config, null, "invalid security.protocol (want PLAINTEXT, SSL, SASL_SSL, or SASL_PLAINTEXT)", .{}),
+        error.InvalidSaslMechanism => fatalKind(.config, null, "invalid sasl.mechanism (want PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, or OAUTHBEARER)", .{}),
+        error.MissingSaslMechanism => fatalKind(.config, null, "security.protocol=SASL_* requires sasl.mechanism", .{}),
+        error.MissingSaslCredentials => fatalKind(.config, null, "sasl.mechanism set but sasl.username/sasl.password missing", .{}),
+        error.MissingSaslOauthBearerToken => fatalKind(.config, null, "sasl.mechanism=OAUTHBEARER requires sasl.oauthbearer.token", .{}),
+        error.MissingSslKeystoreLocation => fatalKind(.config, null, "ssl.keystore.key requires ssl.keystore.location", .{}),
         error.TargetWithoutFile => {
             const target = source.target.?;
             if (!config.validTargetName(target))
-                fatal("'{f}' is not a valid cluster name (letters, digits, '-' and '_' only)", .{term.escaped(target)});
-            fatal("cluster '{s}' requires a config file (searched {s}); run 'kite cluster init @{s}' to create a kite.yaml", .{ target, search_path_hint, target });
+                fatalKind(.config, null, "'{f}' is not a valid cluster name (letters, digits, '-' and '_' only)", .{term.escaped(target)});
+            fatalKind(.config, null, "cluster '{s}' requires a config file (searched {s}); run 'kite cluster init @{s}' to create a kite.yaml", .{ target, search_path_hint, target });
         },
-        error.ConfigSyntax => fatal("{f}:{d}: {s}", .{ term.escaped(source.file.?), source.diag.line, source.diag.msg }),
+        error.ConfigSyntax => fatalKind(.config, null, "{f}:{d}: {s}", .{ term.escaped(source.file.?), source.diag.line, source.diag.msg }),
         error.UnknownTarget => unknownTargetFatal(alloc, source),
         error.OutOfMemory => fatal("out of memory", .{}),
     };
@@ -981,11 +1062,11 @@ fn unknownTargetFatal(alloc: std.mem.Allocator, source: *config.Source) noreturn
     const target = term.escaped(source.target.?);
     const file = term.escaped(source.file.?);
     if (source.file_kind == .properties)
-        fatal("no cluster '{f}' in {f} (properties files define a single cluster; use kite.yaml for several)", .{ target, file });
+        fatalKind(.config, null, "no cluster '{f}' in {f} (properties files define a single cluster; use kite.yaml for several)", .{ target, file });
     if (source.targets.len == 0)
-        fatal("no cluster '{f}' in {f} (file defines no clusters)", .{ target, file });
+        fatalKind(.config, null, "no cluster '{f}' in {f} (file defines no clusters)", .{ target, file });
     const names = std.mem.join(alloc, ", ", source.targets) catch fatal("out of memory", .{});
-    fatal("no cluster '{f}' in {f} (available: {s})", .{ target, file, names });
+    fatalKind(.config, null, "no cluster '{f}' in {f} (available: {s})", .{ target, file, names });
 }
 
 const ErrorTarget = struct {
@@ -1117,7 +1198,9 @@ fn createAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []cons
     // TopicAlreadyExists counts as success: someone else won the race.
     _ = cli.createTopic(topic, .{}) catch |err| switch (err) {
         error.TopicAlreadyExists => client.Client.CreateResult{ .partitions = -1, .replication_factor = -1 },
-        error.TopicAuthorizationFailed => fatal(
+        error.TopicAuthorizationFailed => fatalKind(
+            .unauthorized,
+            .topic_authorization_failed,
             "not authorized to create topic '{s}' (check ACLs for this principal)",
             .{topic},
         ),
@@ -1146,7 +1229,9 @@ fn waitForTopic(cli: *client.Client, topic: []const u8, access: []const u8, quie
                     note("waiting for the cluster to publish metadata for '{s}' (up to {d} ms) ...", .{ topic, max_attempts * retry_ms });
                 cli.sleep(retry_ms);
             },
-            error.TopicAuthorizationFailed => fatal(
+            error.TopicAuthorizationFailed => fatalKind(
+                .unauthorized,
+                .topic_authorization_failed,
                 "not authorized to {s} topic '{s}' (check ACLs for this principal; on managed clusters this is also what a missing topic looks like)",
                 .{ access, topic },
             ),
@@ -1194,7 +1279,9 @@ fn resolveTopic(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8
                     continue;
                 },
             },
-            error.TopicAuthorizationFailed => fatal(
+            error.TopicAuthorizationFailed => fatalKind(
+                .unauthorized,
+                .topic_authorization_failed,
                 "not authorized to {s} topic '{s}' (check ACLs for this principal; on managed clusters this is also what a missing topic looks like)",
                 .{ access, topic },
             ),
@@ -1206,7 +1293,7 @@ fn resolveTopic(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8
 
 /// Bootstrap and fetch topic metadata, exiting with a mode-aware message.
 fn connectAndResolve(cli: *client.Client, alloc: std.mem.Allocator, topic: []const u8, access: []const u8, target: ErrorTarget, missing: MissingTopic) void {
-    cli.bootstrap() catch fatalErr(cli, "could not reach any bootstrap server");
+    cli.bootstrap() catch bootstrapFatal(cli);
     resolveTopic(cli, alloc, topic, access, target, missing);
 }
 
@@ -1283,9 +1370,10 @@ fn runConsume(init: std.process.Init, command: cli_args.Command, args: []const [
     else
         alloc;
     var cli = client.Client.init(client_alloc, init.io, init.environ_map, &cfg);
+    if (consume.common.timeout_ms) |ms| cli.setCommandDeadline(ms);
     cli.operation = .consume;
     const target = ErrorTarget.init(&dummy_source, consume.common, init.environ_map);
-    cli.bootstrap() catch fatalErr(&cli, "could not reach any bootstrap server");
+    cli.bootstrap() catch bootstrapFatal(&cli);
     if (consume.topic_regex == null) {
         if (consume.topics.len > 1) {
             for (consume.topics[1..]) |topic| resolveTopic(&cli, alloc, topic, "read", target, .fail);
@@ -1399,6 +1487,7 @@ fn runConsume(init: std.process.Init, command: cli_args.Command, args: []const [
             }
             fatal("cannot write stdout: {s}", .{@errorName(write_err)});
         },
+        error.CommandDeadlineExceeded => fatalErr(&cli, "command timed out"),
         error.FetchFailed => fatalErr(&cli, "consume failed"),
         error.FinalCommitFailed => fatalErr(&cli, "final commit failed"),
         else => fatalErr(&cli, "consume failed"),
@@ -1687,7 +1776,7 @@ fn showHelpPage(init: std.process.Init, alloc: std.mem.Allocator, text: []const 
 fn updateErr(cli: *client.Client, alloc: std.mem.Allocator, target: ErrorTarget, name: []const u8, err: anyerror) noreturn {
     switch (err) {
         error.TopicNotFound => fatal("{s}", .{missingTopic(alloc, target, name, cli.errDetail(), "")}),
-        error.TopicAuthorizationFailed => fatal("{s}", .{cli_args.errCat(alloc, &.{ "not authorized to alter topic '", name, "' (check ACLs for this principal)" })}),
+        error.TopicAuthorizationFailed => fatalKind(.unauthorized, .topic_authorization_failed, "{s}", .{cli_args.errCat(alloc, &.{ "not authorized to alter topic '", name, "' (check ACLs for this principal)" })}),
         else => fatalErr(cli, "could not update topic"),
     }
 }
@@ -1704,8 +1793,9 @@ fn runGroup(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
     var cfg = loadConfig(init, alloc, opts.common, &dummy_source);
     const target = ErrorTarget.init(&dummy_source, opts.common, init.environ_map);
     var c = client.Client.init(alloc, init.io, init.environ_map, &cfg);
+    if (opts.common.timeout_ms) |ms| c.setCommandDeadline(ms);
     c.operation = if (opts.action == .list) .list_groups else .describe_group;
-    c.bootstrap() catch fatalErr(&c, "could not reach any bootstrap server");
+    c.bootstrap() catch bootstrapFatal(&c);
     var buf: [4096]u8 = undefined;
     var writer = std.Io.File.stdout().writer(init.io, &buf);
     const outw = &writer.interface;
@@ -2152,6 +2242,7 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
 
     const target = ErrorTarget.init(&source, topic.common, init.environ_map);
     var cli = client.Client.init(alloc, init.io, init.environ_map, &cfg);
+    if (topic.common.timeout_ms) |ms| cli.setCommandDeadline(ms);
     cli.operation = switch (topic.action) {
         .list => .metadata,
         .create => .create,
@@ -2161,7 +2252,7 @@ fn runTopic(init: std.process.Init, args: []const []const u8, alloc: std.mem.All
             .configs = topic.set.len + topic.unset.len > 0,
         } },
     };
-    cli.bootstrap() catch fatalErr(&cli, "could not reach any bootstrap server");
+    cli.bootstrap() catch bootstrapFatal(&cli);
 
     switch (topic.action) {
         .list => {
@@ -3168,6 +3259,7 @@ const ProduceStdin = struct {
         const c = self.client;
         while (true) {
             if (c.produce_stop) |stop| if (stop.load(.acquire)) return error.ReadFailed;
+            if (c.commandDeadlineExpired()) produceFatal(c, error.CommandDeadlineExceeded);
             const waiting = if (c.outstanding_bytes != 0)
                 c.produceIdle(self.topic) catch |err| produceFatal(c, err)
             else
@@ -3177,12 +3269,16 @@ const ProduceStdin = struct {
                 if (left <= 0) return false;
                 break :blk @intCast(std.math.divCeil(i96, left, std.time.ns_per_ms) catch unreachable);
             } else std.math.maxInt(i32);
+            if (c.commandRemainingMs() catch produceFatal(c, error.CommandDeadlineExceeded)) |cmd_rem| {
+                timeout = @min(timeout, @as(i32, @intCast(@min(cmd_rem, std.math.maxInt(i32)))));
+            }
             // Probe without blocking on incomplete broker frames or idle stdin.
             if (waiting) timeout = @min(timeout, 5);
             if (c.produce_stop != null) timeout = @min(timeout, 100);
             var fds = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
             const nready = std.posix.poll(&fds, timeout) catch return error.ReadFailed;
             if (c.produce_stop) |stop| if (stop.load(.acquire)) return error.ReadFailed;
+            if (c.commandDeadlineExpired()) produceFatal(c, error.CommandDeadlineExceeded);
             if (nready != 0) return true;
         }
     }
@@ -3247,12 +3343,15 @@ fn flushAll(c: *client.Client, topic: []const u8, pend: []Pending, arena: *std.h
 
 fn produceFatal(c: *client.Client, err: anyerror) noreturn {
     if (err == error.Interrupted and active_txn != null) abortInterrupted();
+    if (err == error.CommandDeadlineExceeded or c.commandDeadlineExpired()) {
+        fatalKind(.timeout, null, "command timed out", .{});
+    }
     switch (err) {
         error.ProduceFailed, error.MetadataFailed, error.AdminFailed => {
             const detail = c.errDetail();
-            if (detail.len > 0) fatal("{s}", .{detail});
-            fatal("produce failed", .{});
+            if (detail.len > 0) fatalKind(c.errKind(), c.errKafkaCode(), "{s}", .{detail});
+            fatalKind(c.errKind(), c.errKafkaCode(), "produce failed", .{});
         },
-        else => fatal("produce failed: {s}", .{@errorName(err)}),
+        else => fatalKind(c.errKind(), c.errKafkaCode(), "produce failed: {s}", .{@errorName(err)}),
     }
 }

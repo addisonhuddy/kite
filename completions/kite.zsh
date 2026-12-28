@@ -40,6 +40,8 @@ _kite() {
 
     shared=(
         '--config=[read this properties file]:file:_files'
+        '--error-format=[stderr error format]:format:(text json)'
+        '--timeout=[wall-clock command deadline]:duration:'
         '(-q --quiet)'{-q,--quiet}'[suppress summary and progress lines]'
         '(-v --verbose)'{-v,--verbose}'[diagnostics on stderr]'
         '(-h --help)'{-h,--help}'[show help]'
@@ -69,7 +71,7 @@ _kite() {
         case "$word" in
             --config) (( i++ )); config_path=${(Q)words[i]} ;;
             --config=*) config_path=${(Q)${word#*=}} ;;
-            --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset | -g | --group | -H | --key | --txn | -o | --offset | --partition | -n | --max | -t | --idle) (( i++ )) ;;
+            --format | --error-format | --timeout | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset | -g | --group | -H | --key | --txn | -o | --offset | --partition | -n | --max | -t | --idle) (( i++ )) ;;
             -* | @*) ;;
             *) if [[ -z $action ]]; then action=$word; fi ;;
         esac

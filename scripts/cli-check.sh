@@ -128,16 +128,16 @@ for verb in tail peek replay; do
     grep -q '^Advanced/Protocol:' "$TMP/$verb-help.out"
     ! grep -Eq -- '(^| )(-B|--json|--csv|--from-beginning|-t)( |,|$)' "$TMP/$verb-help.out"
 done
-run_case group-missing-name 1 empty "missing GROUP" group describe
-run_case group-unknown-action 1 empty "want list or describe" group reset
-run_case group-describe-all 1 empty "kite: --all is only valid for group list" group describe g --all
-run_case consume-group-offset 1 empty "kite: --group cannot be combined with --offset" consume -g g --offset 0 t
-run_case consume-group-partition 1 empty "kite: --group cannot be combined with --partition" consume --partition 0 --group=g t
-run_case consume-group-empty 1 empty "kite: --group must not be empty" consume --group= t
+run_case group-missing-name 2 empty "missing GROUP" group describe
+run_case group-unknown-action 2 empty "want list or describe" group reset
+run_case group-describe-all 2 empty "kite: --all is only valid for group list" group describe g --all
+run_case consume-group-offset 2 empty "kite: --group cannot be combined with --offset" consume -g g --offset 0 t
+run_case consume-group-partition 2 empty "kite: --group cannot be combined with --partition" consume --partition 0 --group=g t
+run_case consume-group-empty 2 empty "kite: --group must not be empty" consume --group= t
 run_case update-help 0 nonempty empty update --help
-run_case update-bad-tag 1 empty "kite: 'main' is not a release tag (want e.g. v0.3.0)" update main
-run_case update-extra 1 empty "kite: unexpected argument 'v2'" update v1 v2
-run_case update-unknown 1 empty "kite: unknown option '--bogus'" update --bogus
+run_case update-bad-tag 2 empty "kite: 'main' is not a release tag (want e.g. v0.3.0)" update main
+run_case update-extra 2 empty "kite: unexpected argument 'v2'" update v1 v2
+run_case update-unknown 2 empty "kite: unknown option '--bogus'" update --bogus
 run_case topic-short-help 0 nonempty empty topic -h
 cmp -s "$TMP/topic-help.out" "$TMP/topic-short-help.out" || {
     echo "FAIL topic help differs between -h and --help"
@@ -145,9 +145,9 @@ cmp -s "$TMP/topic-help.out" "$TMP/topic-short-help.out" || {
 }
 run_case help-consume 0 nonempty empty help consume
 cmp "$TMP/consume-help.out" "$TMP/help-consume.out"
-run_case help-unknown-command 1 empty "unknown command 'comsume'; did you mean 'consume'? Usage: kite help COMMAND" help comsume
-run_case help-target-flag 1 empty "unknown command '--target' (usage: kite help COMMAND)" help --target prod
-run_case help-target-cluster 1 empty "unknown command '@prod' (usage: kite help COMMAND)" help @prod
+run_case help-unknown-command 2 empty "unknown command 'comsume'; did you mean 'consume'? Usage: kite help COMMAND" help comsume
+run_case help-target-flag 2 empty "unknown command '--target' (usage: kite help COMMAND)" help --target prod
+run_case help-target-cluster 2 empty "unknown command '@prod' (usage: kite help COMMAND)" help @prod
 run_case help-bare 0 nonempty empty help
 cmp "$TMP/root-help.out" "$TMP/help-bare.out"
 run_case leading-help-unknown-command 0 nonempty empty --help comsume
@@ -178,7 +178,7 @@ cmp "$TMP/root-help.out" "$TMP/leading-help-unknown-command.out"
                     cmp "$TMP/$help_page-help.out" "$TMP/$name.out"
                     ;;
                 -V|--version)
-                    run_case "$name" 1 empty "kite: --version does not take arguments" "$flag" "${command[@]}"
+                    run_case "$name" 2 empty "kite: --version does not take arguments" "$flag" "${command[@]}"
                     ;;
             esac
         done
@@ -196,136 +196,139 @@ for page in "$TMP/root-help.out" "$TMP/consume-help.out" "$TMP/produce-help.out"
     fi
 done
 
-run_case consume-no-args 1 empty "kite: missing TOPIC" consume
-run_case produce-no-args 1 empty "kite: missing TOPIC" produce
-run_case alias-produce-no-args 1 empty "kite: missing TOPIC" p
-run_case alias-consume-no-args 1 empty "kite: missing TOPIC" c
-run_case empty-topic 1 empty "kite: TOPIC must not be empty" produce ""
-run_case unknown-command 1 empty "kite: unknown command 'events' (kite now needs a command: kite produce events)" events
-run_case unknown-command-suggest 1 empty "kite: unknown command 'produse'; did you mean 'produce'?" produse
-run_case unknown-option-first 1 empty "kite: unknown option '--bogus'" --bogus
-run_case unknown-option 1 empty "kite: unknown option '--bogus'" produce --bogus
-run_case missing-header 1 empty "kite: -H requires a value" produce -H
-run_case malformed-header 1 empty "kite: malformed header 'nocolon'" produce -H nocolon demo
-run_case missing-key 1 empty "kite: --key requires a value" produce --key
-run_case key-without-csv 1 empty "kite: --key requires --format csv" produce --key id demo
-run_case missing-txn 1 empty "kite: --txn requires a value" produce --txn
-run_case empty-txn 1 empty "kite: --txn must not be empty" produce --txn= demo
-run_case txn-in-consume 1 empty "kite: '--txn' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --txn tx1 demo
-run_case create-no-topic 1 empty "kite: missing TOPIC" produce --create
-run_case create-in-consume 1 empty "kite: '--create' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --create demo
-run_case create-require-existing-conflict 1 empty "kite: --create conflicts with --require-existing" produce --create --require-existing demo
-run_case require-existing-no-topic 1 empty "kite: missing TOPIC" produce --require-existing
-run_case require-existing-in-consume 1 empty "kite: '--require-existing' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --require-existing demo
-run_case extra-topic 1 empty "kite: unexpected argument 'b'" produce a b
-run_case offset-text 1 empty "kite: --offset: invalid position 'abc'" consume --offset abc demo
-run_case offset-negative 1 empty "kite: --offset: invalid position '-1x'" consume --offset -1x demo
-run_case offset-overflow 1 empty "kite: --offset: invalid position '99999999999999999999'" consume --offset 99999999999999999999 demo
-run_case partition-text 1 empty "kite: --partition: 'x' is not a non-negative integer" consume --partition x demo
-run_case count-text 1 empty "kite: -n: 'x' is not a non-negative integer" consume -n x demo
-run_case timeout-negative 1 empty "kite: -t: '-5' is not a duration (want e.g. 3000, 3s, 500ms, 1m)" consume -t -5 demo
-run_case idle-text 1 empty "kite: --idle: 'abc' is not a duration" consume --idle abc demo
-run_case follow-idle 1 empty "kite: --follow cannot be combined with --idle" consume -f --idle 1s demo
-run_case max-text 1 empty "kite: --max: 'x' is not a non-negative integer" consume --max x demo
-run_case produce-only-in-consume 1 empty "kite: '-H' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume -H 'a: b' demo
-run_case consume-only-in-produce 1 empty "kite: '--offset' is a consume option; use 'kite consume [OPTIONS] TOPIC'" produce --offset 1 demo
-run_case csv-json 1 empty "kite: --csv cannot be combined with --json" produce --csv --json demo
-run_case bootstrap-missing 1 empty "kite: -b requires a value" produce -b
-run_case config-missing 1 empty "kite: --config requires a value" produce --config
-run_case conflict-first 1 empty "kite: --offset cannot be combined with --from-beginning" consume --from-beginning --offset 1 demo
-run_case conflict-second 1 empty "kite: --offset cannot be combined with --from-beginning" consume --offset 1 --from-beginning demo
-run_case consume-unknown 1 empty "kite: unknown option '--bogus'" consume --bogus demo
-run_case consume-extra 1 empty "kite: unexpected argument 'b'" consume a b
-run_case quiet-verbose 1 empty "kite: --quiet cannot be combined with --verbose" produce -q -v demo
-run_case format-bad 1 empty "kite: --format: 'x' is not a format (want value, tsv, json, or csv)" produce --format x demo
-run_case format-conflict 1 empty "kite: --json cannot be combined with --format tsv" produce --json --format tsv demo
-run_case consume-format-csv 1 empty "kite: --format csv is only valid when producing" consume --format csv demo
-run_case typo-suggest 1 empty "did you mean '--from-beginning'?" consume --from-begining demo
+run_case consume-no-args 2 empty "kite: missing TOPIC" consume
+run_case produce-no-args 2 empty "kite: missing TOPIC" produce
+run_case alias-produce-no-args 2 empty "kite: missing TOPIC" p
+run_case alias-consume-no-args 2 empty "kite: missing TOPIC" c
+run_case empty-topic 2 empty "kite: TOPIC must not be empty" produce ""
+run_case unknown-command 2 empty "kite: unknown command 'events' (kite now needs a command: kite produce events)" events
+run_case unknown-command-suggest 2 empty "kite: unknown command 'produse'; did you mean 'produce'?" produse
+run_case unknown-option-first 2 empty "kite: unknown option '--bogus'" --bogus
+run_case unknown-option 2 empty "kite: unknown option '--bogus'" produce --bogus
+run_case missing-header 2 empty "kite: -H requires a value" produce -H
+run_case malformed-header 2 empty "kite: malformed header 'nocolon'" produce -H nocolon demo
+run_case missing-key 2 empty "kite: --key requires a value" produce --key
+run_case key-without-csv 2 empty "kite: --key requires --format csv" produce --key id demo
+run_case missing-txn 2 empty "kite: --txn requires a value" produce --txn
+run_case empty-txn 2 empty "kite: --txn must not be empty" produce --txn= demo
+run_case txn-in-consume 2 empty "kite: '--txn' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --txn tx1 demo
+run_case create-no-topic 2 empty "kite: missing TOPIC" produce --create
+run_case create-in-consume 2 empty "kite: '--create' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --create demo
+run_case create-require-existing-conflict 2 empty "kite: --create conflicts with --require-existing" produce --create --require-existing demo
+run_case require-existing-no-topic 2 empty "kite: missing TOPIC" produce --require-existing
+run_case require-existing-in-consume 2 empty "kite: '--require-existing' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume --require-existing demo
+run_case extra-topic 2 empty "kite: unexpected argument 'b'" produce a b
+run_case offset-text 2 empty "kite: --offset: invalid position 'abc'" consume --offset abc demo
+run_case offset-negative 2 empty "kite: --offset: invalid position '-1x'" consume --offset -1x demo
+run_case offset-overflow 2 empty "kite: --offset: invalid position '99999999999999999999'" consume --offset 99999999999999999999 demo
+run_case partition-text 2 empty "kite: --partition: 'x' is not a non-negative integer" consume --partition x demo
+run_case count-text 2 empty "kite: -n: 'x' is not a non-negative integer" consume -n x demo
+run_case timeout-negative 2 empty "kite: -t: '-5' is not a duration (want e.g. 3000, 3s, 500ms, 1m)" consume -t -5 demo
+run_case idle-text 2 empty "kite: --idle: 'abc' is not a duration" consume --idle abc demo
+run_case follow-idle 2 empty "kite: --follow cannot be combined with --idle" consume -f --idle 1s demo
+run_case max-text 2 empty "kite: --max: 'x' is not a non-negative integer" consume --max x demo
+run_case produce-only-in-consume 2 empty "kite: '-H' is a produce option; use 'kite produce [OPTIONS] TOPIC'" consume -H 'a: b' demo
+run_case consume-only-in-produce 2 empty "kite: '--offset' is a consume option; use 'kite consume [OPTIONS] TOPIC'" produce --offset 1 demo
+run_case csv-json 2 empty "kite: --csv cannot be combined with --json" produce --csv --json demo
+run_case bootstrap-missing 2 empty "kite: -b requires a value" produce -b
+run_case config-missing 2 empty "kite: --config requires a value" produce --config
+run_case conflict-first 2 empty "kite: --offset cannot be combined with --from-beginning" consume --from-beginning --offset 1 demo
+run_case conflict-second 2 empty "kite: --offset cannot be combined with --from-beginning" consume --offset 1 --from-beginning demo
+run_case consume-unknown 2 empty "kite: unknown option '--bogus'" consume --bogus demo
+run_case consume-extra 2 empty "kite: unexpected argument 'b'" consume a b
+run_case quiet-verbose 2 empty "kite: --quiet cannot be combined with --verbose" produce -q -v demo
+run_case format-bad 2 empty "kite: --format: 'x' is not a format (want value, tsv, json, or csv)" produce --format x demo
+run_case format-conflict 2 empty "kite: --json cannot be combined with --format tsv" produce --json --format tsv demo
+run_case consume-format-csv 2 empty "kite: --format csv is only valid when producing" consume --format csv demo
+run_case typo-suggest 2 empty "did you mean '--from-beginning'?" consume --from-begining demo
+run_case cmd-timeout-zero 2 empty "kite: --timeout must be greater than 0" consume --timeout 0 demo
+run_case cmd-timeout-bad 2 empty "kite: --timeout: 'nope' is not a duration" consume --timeout nope demo
+run_case error-format-bad 2 empty "kite: --error-format: 'xml' is not an error format (want text or json)" consume --error-format xml demo
 
 # 0.1 spellings get migration errors, not silent reinterpretation.
-run_case migrate-dash-c 1 empty "kite: '-c' is now a command: kite consume [@CLUSTER] TOPIC" -c demo
-run_case migrate-consume 1 empty "kite: '--consume' is now a command: kite consume [@CLUSTER] TOPIC" --consume demo
-run_case migrate-show-config 1 empty "kite: '--show-config' was removed; use 'kite cluster list' to see the selected cluster" --show-config
-run_case migrate-config 1 empty "kite: 'kite config' was removed; use 'kite cluster list' to see the selected cluster" config
-run_case migrate-targets 1 empty "kite: '--targets' is now: kite cluster list" --targets
-run_case migrate-targets-cmd 1 empty "kite: 'kite targets' is now: kite cluster list" targets
-run_case migrate-target 1 empty "kite: '--target NAME' was replaced by the @NAME positional (e.g. @prod)" --target x produce demo
-run_case migrate-target-eq 1 empty "kite: '--target NAME' was replaced by the @NAME positional (e.g. @prod)" --target=prod
-run_case migrate-target-mid 1 empty "kite: '--target NAME' was replaced by the @NAME positional (e.g. @prod)" produce --target x events
+run_case migrate-dash-c 2 empty "kite: '-c' is now a command: kite consume [@CLUSTER] TOPIC" -c demo
+run_case migrate-consume 2 empty "kite: '--consume' is now a command: kite consume [@CLUSTER] TOPIC" --consume demo
+run_case migrate-show-config 2 empty "kite: '--show-config' was removed; use 'kite cluster list' to see the selected cluster" --show-config
+run_case migrate-config 2 empty "kite: 'kite config' was removed; use 'kite cluster list' to see the selected cluster" config
+run_case migrate-targets 2 empty "kite: '--targets' is now: kite cluster list" --targets
+run_case migrate-targets-cmd 2 empty "kite: 'kite targets' is now: kite cluster list" targets
+run_case migrate-target 2 empty "kite: '--target NAME' was replaced by the @NAME positional (e.g. @prod)" --target x produce demo
+run_case migrate-target-eq 2 empty "kite: '--target NAME' was replaced by the @NAME positional (e.g. @prod)" --target=prod
+run_case migrate-target-mid 2 empty "kite: '--target NAME' was replaced by the @NAME positional (e.g. @prod)" produce --target x events
 
-run_case produce-no-config 1 empty "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or run 'kite cluster init'" produce demo
-run_case consume-no-config 1 empty "no broker configured" consume demo
-run_case config-file-missing 1 empty "kite: config file 'nope.properties' not found" produce --config nope.properties demo
+run_case produce-no-config 2 empty "no broker configured. Pass -b HOST:PORT, set BOOTSTRAP_SERVERS, or run 'kite cluster init'" produce demo
+run_case consume-no-config 2 empty "no broker configured" consume demo
+run_case config-file-missing 2 empty "kite: config file 'nope.properties' not found" produce --config nope.properties demo
 run_case version 0 nonempty empty --version
 run_case version-short 0 nonempty empty -V
-run_case version-extra 1 empty "unknown option '--bogus'" --version --bogus
-run_case option-looking-value 1 empty "requires --format csv" produce --key -c demo
+run_case version-extra 2 empty "unknown option '--bogus'" --version --bogus
+run_case option-looking-value 2 empty "requires --format csv" produce --key -c demo
 
 # -b / BOOTSTRAP_SERVERS bypass the properties-file search entirely and
 # reach the connect step (which fails fast against a closed port).
-run_case bootstrap-flag 1 empty "connection refused by 127.0.0.1:1" produce -b 127.0.0.1:1 demo
-run_case bootstrap-invalid-port 1 empty "invalid bootstrap server '127.0.0.1:notaport'" produce -b 127.0.0.1:notaport demo
+run_case bootstrap-flag 3 empty "connection refused by 127.0.0.1:1" produce -b 127.0.0.1:1 demo
+run_case bootstrap-invalid-port 2 empty "invalid bootstrap server '127.0.0.1:notaport'" produce -b 127.0.0.1:notaport demo
 set +e
 (cd "$TMP/work" && HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg" BOOTSTRAP_SERVERS=127.0.0.1:1 "$BIN" consume demo >"$TMP/bootstrap-env.out" 2>"$TMP/bootstrap-env.err")
 status=$?
 set -e
-[ "$status" -eq 1 ] || { echo "FAIL bootstrap-env: exit $status"; exit 1; }
+[ "$status" -eq 3 ] || { echo "FAIL bootstrap-env: exit $status"; exit 1; }
 grep -Fq "connection refused by 127.0.0.1:1" "$TMP/bootstrap-env.err" || {
     echo "FAIL bootstrap-env: stderr lacks connect error"; cat "$TMP/bootstrap-env.err"; exit 1;
 }
 echo "PASS bootstrap-env"
 printf 'bootstrap.servers=127.0.0.1:2\n' >"$TMP/work/kite.properties"
-run_case flag-over-file 1 empty "connection refused by 127.0.0.1:1" produce -b 127.0.0.1:1 demo
-run_case file-used 1 empty "connection refused by 127.0.0.1:2" produce demo
+run_case flag-over-file 3 empty "connection refused by 127.0.0.1:1" produce -b 127.0.0.1:1 demo
+run_case file-used 3 empty "connection refused by 127.0.0.1:2" produce demo
 printf 'security.protocol=BAD\nbootstrap.servers=127.0.0.1:2\n' >"$TMP/work/kite.properties"
 set +e
 (cd "$TMP/work" && HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg" SECURITY_PROTOCOL=PLAINTEXT "$BIN" produce demo >"$TMP/env-over-invalid-file.out" 2>"$TMP/env-over-invalid-file.err")
 status=$?
 set -e
-[ "$status" -eq 1 ] && grep -Fq "connection refused by 127.0.0.1:2" "$TMP/env-over-invalid-file.err" || {
+[ "$status" -eq 3 ] && grep -Fq "connection refused by 127.0.0.1:2" "$TMP/env-over-invalid-file.err" || {
     echo "FAIL env-over-invalid-file"; cat "$TMP/env-over-invalid-file.err"; exit 1;
 }
 echo "PASS env-over-invalid-file"
 printf 'security.protocol=PLAINTEXT\n' >"$TMP/work/kite.properties"
-run_case file-without-bootstrap 1 empty "has no bootstrap.servers; add it, or pass -b HOST:PORT / set BOOTSTRAP_SERVERS" produce demo
+run_case file-without-bootstrap 2 empty "has no bootstrap.servers; add it, or pass -b HOST:PORT / set BOOTSTRAP_SERVERS" produce demo
 rm "$TMP/work/kite.properties"
 
 # kite cluster: pick, list, or persistently select the current cluster.
 # In a script (no TTY) bare `kite cluster` prints the same list as `list`.
 run_case cluster-no-file 1 empty "kite: no config file found" cluster list
 run_case cluster-picker-no-file 1 empty "run 'kite cluster init' to create a kite.yaml" cluster
-run_case cluster-bad-action 1 empty "kite: unexpected argument 'demo'" cluster demo
-run_case cluster-topic 1 empty "kite: unexpected argument 'demo'" cluster list demo
-run_case cluster-bootstrap 1 empty "kite: --bootstrap is not valid with kite cluster" cluster -b x:1
-run_case cluster-at 1 empty "use 'kite cluster set NAME' to switch clusters" cluster @prod
-run_case cluster-set-missing 1 empty "kite: missing NAME" cluster set
-run_case cluster-set-extra 1 empty "kite: unexpected argument 'b'" cluster set a b
-run_case cluster-json-set 1 empty "kite: --json is only valid with kite cluster list" cluster set prod --json
-run_case cluster-format 1 empty "kite: --format: only json is valid with kite cluster list" cluster list --format tsv
+run_case cluster-bad-action 2 empty "kite: unexpected argument 'demo'" cluster demo
+run_case cluster-topic 2 empty "kite: unexpected argument 'demo'" cluster list demo
+run_case cluster-bootstrap 2 empty "kite: --bootstrap is not valid with kite cluster" cluster -b x:1
+run_case cluster-at 2 empty "use 'kite cluster set NAME' to switch clusters" cluster @prod
+run_case cluster-set-missing 2 empty "kite: missing NAME" cluster set
+run_case cluster-set-extra 2 empty "kite: unexpected argument 'b'" cluster set a b
+run_case cluster-json-set 2 empty "kite: --json is only valid with kite cluster list" cluster set prod --json
+run_case cluster-format 2 empty "kite: --format: only json is valid with kite cluster list" cluster list --format tsv
 
 # kite topic: offline parser validation — all of these fail before any
 # config load or broker connection.
-run_case topic-bad-action 1 empty "kite: unknown topic action 'bogus' (want list, create, delete, or update)" topic bogus
-run_case topic-create-missing 1 empty "kite: missing TOPIC" topic create
-run_case topic-update-missing 1 empty "kite: missing TOPIC" topic update
-run_case topic-delete-missing 1 empty "kite: missing TOPIC" topic delete
-run_case topic-list-extra 1 empty "kite: unexpected argument 'x'" topic list x
-run_case topic-list-partitions 1 empty "kite: '--partitions' is not valid with kite topic list" topic list --partitions 3
-run_case topic-create-all 1 empty "kite: '--all' is not valid with kite topic create" topic create --all x
-run_case topic-update-rf 1 empty "kite: '-r' is not valid with kite topic update" topic update -r 2 x
-run_case topic-update-nothing 1 empty "kite: nothing to update (want --partitions, --set, or --unset)" topic update events
-run_case topic-set-malformed 1 empty "kite: --set: 'nokey' is not KEY=VALUE" topic create --set nokey x
-run_case topic-partitions-zero 1 empty "kite: --partitions: '0' is not a positive integer" topic create -p 0 x
-run_case topic-json-create 1 empty "kite: --json is only valid with kite topic list" topic create --json x
+run_case topic-bad-action 2 empty "kite: unknown topic action 'bogus' (want list, create, delete, or update)" topic bogus
+run_case topic-create-missing 2 empty "kite: missing TOPIC" topic create
+run_case topic-update-missing 2 empty "kite: missing TOPIC" topic update
+run_case topic-delete-missing 2 empty "kite: missing TOPIC" topic delete
+run_case topic-list-extra 2 empty "kite: unexpected argument 'x'" topic list x
+run_case topic-list-partitions 2 empty "kite: '--partitions' is not valid with kite topic list" topic list --partitions 3
+run_case topic-create-all 2 empty "kite: '--all' is not valid with kite topic create" topic create --all x
+run_case topic-update-rf 2 empty "kite: '-r' is not valid with kite topic update" topic update -r 2 x
+run_case topic-update-nothing 2 empty "kite: nothing to update (want --partitions, --set, or --unset)" topic update events
+run_case topic-set-malformed 2 empty "kite: --set: 'nokey' is not KEY=VALUE" topic create --set nokey x
+run_case topic-partitions-zero 2 empty "kite: --partitions: '0' is not a positive integer" topic create -p 0 x
+run_case topic-json-create 2 empty "kite: --json is only valid with kite topic list" topic create --json x
 # delete without --yes refuses before connecting (stderr is a pipe here).
 run_case topic-delete-refuse 1 empty "kite: refusing to delete without --yes when stderr is not a terminal" topic delete events
-run_case topic-no-broker 1 empty "no broker configured" topic list
+run_case topic-no-broker 2 empty "no broker configured" topic list
 
 # kite cluster init: a wizard that writes a cluster into kite.yaml.
-run_case init-extra 1 empty "kite: unexpected argument 'extra'" cluster init extra
-run_case init-json 1 empty "kite: --json is only valid with kite cluster list" cluster init --json
+run_case init-extra 2 empty "kite: unexpected argument 'extra'" cluster init extra
+run_case init-json 2 empty "kite: --json is only valid with kite cluster list" cluster init --json
 run_case init-props 1 empty "is a properties file (use --config kite.yaml)" cluster init --config x.properties
-run_case list-confluent 1 empty "kite: --confluent is only valid with kite cluster init" cluster list --confluent
+run_case list-confluent 2 empty "kite: --confluent is only valid with kite cluster init" cluster list --confluent
 (cd "$TMP/work" && HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg-confluent" python3 - "$BIN" <<'PY'
 import json
 import os
@@ -549,11 +552,11 @@ echo "PASS init-eof"
 rm -f "$TMP/work/init.yaml" "$TMP/work/seed.yaml" "$TMP/work/f.yaml"
 
 # @NAME: named clusters in kite.yaml.
-run_case at-target-no-file 1 empty "run 'kite cluster init @x' to create a kite.yaml" produce @x demo
-run_case at-target-empty 1 empty "'@' must be followed by a cluster name" produce @ demo
-run_case at-target-conflict 1 empty "kite: @prod cannot be combined with @dev" produce @prod @dev demo
-run_case at-target-repeat 1 empty "cluster 'x' requires a config file" produce @x @x demo
-KITE_TARGET=prod run_case env-target-no-file 1 empty "run 'kite cluster init @prod' to create a kite.yaml" produce demo
+run_case at-target-no-file 2 empty "run 'kite cluster init @x' to create a kite.yaml" produce @x demo
+run_case at-target-empty 2 empty "'@' must be followed by a cluster name" produce @ demo
+run_case at-target-conflict 2 empty "kite: @prod cannot be combined with @dev" produce @prod @dev demo
+run_case at-target-repeat 2 empty "cluster 'x' requires a config file" produce @x @x demo
+KITE_TARGET=prod run_case env-target-no-file 2 empty "run 'kite cluster init @prod' to create a kite.yaml" produce demo
 for mode in env selector custom; do
     target=prod
     prompt=prod
@@ -669,7 +672,7 @@ run_case cluster-fallback 0 nonempty empty cluster -q
 printf 'dev\nprod *\n' | cmp -s - "$TMP/cluster-fallback.out" || {
     echo "FAIL cluster-fallback: unexpected stdout"; cat "$TMP/cluster-fallback.out"; exit 1;
 }
-run_case cluster-set-unknown 1 empty "no cluster 'nope' in ./kite.yaml (available: dev, prod)" cluster set nope
+run_case cluster-set-unknown 2 empty "no cluster 'nope' in ./kite.yaml (available: dev, prod)" cluster set nope
 # KITE_TARGET beats the stored current name.
 set +e
 (cd "$TMP/work" && HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg" KITE_TARGET=dev "$BIN" cluster list -q >"$TMP/cluster-env.out" 2>"$TMP/cluster-env.err")
@@ -705,7 +708,7 @@ set +e
 (cd "$TMP/work" && HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg" "$BIN" produce @dev demo </dev/null >"$TMP/at-oneshot.out" 2>"$TMP/at-oneshot.err")
 status=$?
 set -e
-[ "$status" -eq 1 ] \
+[ "$status" -eq 3 ] \
     && [ ! -e "$TMP/xdg/kite/current" ] \
     && ! grep -Fq "now pointing" "$TMP/at-oneshot.err" || {
     echo "FAIL at-oneshot"; cat "$TMP/at-oneshot.err"; exit 1;
@@ -714,7 +717,7 @@ echo "PASS at-oneshot"
 rm -f "$TMP/xdg/kite/current"
 printf 'bootstrap.servers=base:1\n' >"$TMP/work/kite.properties"
 rm "$TMP/work/kite.yaml"
-run_case target-properties-file 1 empty "properties files define a single cluster" produce @dev demo
+run_case target-properties-file 2 empty "properties files define a single cluster" produce @dev demo
 run_case cluster-properties-file 0 empty "defines no clusters" cluster list
 rm "$TMP/work/kite.properties"
 cat >"$TMP/work/kite.yaml" <<'EOF'
@@ -782,7 +785,8 @@ def delete_case(name, args, expected, *, target="", bootstrap="", diagnostic=Non
         os.close(fd)
         _, status = os.waitpid(pid, 0)
     text = output.decode(errors="replace")
-    if (os.waitstatus_to_exitcode(status) != 1 or expected not in text
+    want_code = 1 if prompt else 2
+    if (os.waitstatus_to_exitcode(status) != want_code or expected not in text
             or ("[y/N]" in text) != prompt
             or ("topics were not deleted" in text) != prompt
             or (diagnostic is not None and diagnostic not in text.splitlines())
@@ -826,7 +830,7 @@ delete_case("delete-unreadable-autodiscovered-config", ["orders"],
 PY
 )
 printf 'default: dev\nclusters\n  dev:\n' >"$TMP/work/kite.yaml"
-run_case target-yaml-syntax 1 empty "kite.yaml:2: missing ':'" produce demo
+run_case target-yaml-syntax 2 empty "kite.yaml:2: missing ':'" produce demo
 cat >"$TMP/work/foo.yml" <<'EOF'
 clusters:
   prod:
@@ -858,3 +862,152 @@ for name in topic-bad-action topic-create-missing topic-list-partitions topic-up
     }
 done
 echo "PASS help hints"
+
+# Agent failure-output contract: distinct exit codes, empty stdout, and
+# single-line JSON errors on stderr for unreachable brokers, hung deadlines,
+# invalid SASL credentials, and usage/config errors.
+(cd "$TMP/work" && HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/xdg" python3 - "$BIN" <<'PY'
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+from threading import Thread
+
+binary = sys.argv[1]
+base_env = {k: v for k, v in os.environ.items() if not k.startswith(("BOOTSTRAP_", "SECURITY_", "SASL_", "SSL_", "KAFKA_", "KITE_"))}
+
+
+def run(args, env=None):
+    merged = dict(base_env)
+    if env:
+        merged.update(env)
+    return subprocess.run(
+        [binary, *args],
+        env=merged,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+
+def assert_json_err(res, want_exit, want_code, want_retryable, want_substr="", want_kafka=None):
+    assert res.returncode == want_exit, f"exit {res.returncode} != {want_exit}: {res.stderr!r}"
+    assert res.stdout == "", f"expected empty stdout, got {res.stdout!r}"
+    lines = [l for l in res.stderr.splitlines() if l.strip()]
+    assert len(lines) == 1, f"expected 1 JSON line on stderr, got {res.stderr!r}"
+    doc = json.loads(lines[0])
+    err = doc["error"]
+    assert err["code"] == want_code, f"code {err['code']!r} != {want_code!r}: {doc}"
+    assert err["retryable"] is want_retryable, f"retryable {err['retryable']!r} != {want_retryable!r}: {doc}"
+    if want_substr:
+        assert want_substr in err["message"], f"{want_substr!r} not in {err['message']!r}"
+    if want_kafka is not None:
+        assert err.get("kafka_code") == want_kafka, f"kafka_code {err.get('kafka_code')!r} != {want_kafka!r}: {doc}"
+
+
+# 1. Usage error via --error-format json and KITE_ERROR_FORMAT=json
+assert_json_err(run(["consume", "--error-format", "json", "--bogus", "demo"]), 2, "invalid_usage", False, "--bogus")
+assert_json_err(run(["--bogus"], env={"KITE_ERROR_FORMAT": "json"}), 2, "invalid_usage", False, "--bogus")
+
+# 2. Invalid config / bootstrap
+assert_json_err(run(["topic", "list", "--error-format=json", "-b", "127.0.0.1:notaport"]), 2, "invalid_config", False, "invalid bootstrap server")
+
+# 3. Unreachable broker (connection refused)
+assert_json_err(run(["topic", "list", "--error-format", "json", "-b", "127.0.0.1:1"]), 3, "broker_unreachable", True, "connection refused")
+
+# 4. Command deadline against a hung TCP server that accepts and never replies
+with socket.create_server(("127.0.0.1", 0)) as listener:
+    port = listener.getsockname()[1]
+    held = []
+
+    def accept_and_hang():
+        listener.settimeout(5)
+        try:
+            conn, _ = listener.accept()
+            held.append(conn)
+            time.sleep(2)
+        except OSError:
+            pass
+
+    t = Thread(target=accept_and_hang, daemon=True)
+    t.start()
+    start = time.monotonic()
+    res = run(["topic", "list", "-b", f"127.0.0.1:{port}", "--timeout", "250ms", "--error-format", "json"])
+    elapsed = time.monotonic() - start
+    for c in held:
+        c.close()
+    t.join(timeout=3)
+    assert elapsed < 3.0, f"--timeout 250ms took {elapsed:.2f}s"
+    assert_json_err(res, 124, "timeout", True, "command timed out")
+
+# 5. Mock SASL_PLAINTEXT broker rejecting credentials with SASL_AUTHENTICATION_FAILED (58)
+with socket.create_server(("127.0.0.1", 0)) as listener:
+    port = listener.getsockname()[1]
+
+    def sasl_reject_server():
+        listener.settimeout(5)
+        for _ in range(2):
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(5)
+                def recv_exact(n):
+                    buf = b""
+                    while len(buf) < n:
+                        chunk = conn.recv(n - len(buf))
+                        if not chunk:
+                            raise EOFError()
+                        buf += chunk
+                    return buf
+                def send_frame(cid, payload, flexible=False):
+                    hdr = struct.pack(">i", cid) + (b"\x00" if flexible else b"")
+                    body = hdr + payload
+                    conn.sendall(struct.pack(">i", len(body)) + body)
+                while True:
+                    try:
+                        size = struct.unpack(">i", recv_exact(4))[0]
+                        req = recv_exact(size)
+                    except EOFError:
+                        break
+                    api_key, api_ver, cid = struct.unpack(">hhi", req[:8])
+                    if api_key == 18:  # ApiVersions v3 (non-flexible response header)
+                        # err=0, compact array len=4 (3 entries): 18(0..3), 17(0..1), 36(0..2), throttle=0, tag=0
+                        entries = b"".join(struct.pack(">hhhB", k, mn, mx, 0) for k, mn, mx in [(18, 0, 3), (17, 0, 1), (36, 0, 2)])
+                        send_frame(cid, struct.pack(">hB", 0, 4) + entries + struct.pack(">iB", 0, 0), flexible=False)
+                    elif api_key == 17:  # SaslHandshake v1
+                        mech = b"PLAIN"
+                        send_frame(cid, struct.pack(">hih", 0, 1, len(mech)) + mech, flexible=False)
+                    elif api_key == 36:  # SaslAuthenticate v2 (flexible)
+                        msg = b"Invalid username or password"
+                        # err=58, compact nullable string msg, compact bytes empty, lifetime=0, tag=0
+                        send_frame(cid, struct.pack(">hB", 58, len(msg) + 1) + msg + b"\x01" + struct.pack(">qB", 0, 0), flexible=True)
+                        break
+
+    t = Thread(target=sasl_reject_server, daemon=True)
+    t.start()
+    sasl_env = {
+        "SECURITY_PROTOCOL": "SASL_PLAINTEXT",
+        "SASL_MECHANISM": "PLAIN",
+        "SASL_USERNAME": "alice",
+        "SASL_PASSWORD": "wrong",
+    }
+    res_json = run(["topic", "list", "-b", f"127.0.0.1:{port}", "--error-format", "json"], env=sasl_env)
+    assert_json_err(res_json, 4, "auth_failed", False, "authentication failed", want_kafka="SASL_AUTHENTICATION_FAILED")
+    assert "could not reach any bootstrap server" not in res_json.stderr
+
+    res_text = run(["consume", "-b", f"127.0.0.1:{port}", "demo"], env=sasl_env)
+    assert res_text.returncode == 4, f"exit {res_text.returncode} != 4: {res_text.stderr!r}"
+    assert res_text.stdout == ""
+    assert "authentication failed" in res_text.stderr, res_text.stderr
+    assert "could not reach any bootstrap server" not in res_text.stderr, res_text.stderr
+    t.join(timeout=3)
+
+print("PASS failure-output contract (usage, config, unreachable, --timeout, SASL auth)")
+PY
+)

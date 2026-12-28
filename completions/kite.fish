@@ -29,7 +29,7 @@ function __kite_context
             continue
         end
         switch "$word"
-            case --config --format -b --bootstrap -p --partitions -r --replication-factor -s --set --unset
+            case --config --format --error-format --timeout -b --bootstrap -p --partitions -r --replication-factor -s --set --unset
                 set skip 1
             case '-*' '@*'
             case '*'
@@ -62,7 +62,7 @@ function __kite_cluster_names
                 set next config
             case '--config=*'
                 set file (string replace -- '--config=' '' "$word")
-            case --format -b --bootstrap -p --partitions -r --replication-factor -s --set --unset -g --group -H --key --txn -o --offset --partition -n --max -t --idle
+            case --format --error-format --timeout -b --bootstrap -p --partitions -r --replication-factor -s --set --unset -g --group -H --key --txn -o --offset --partition -n --max -t --idle
                 set next other
         end
     end
@@ -91,6 +91,8 @@ complete -c kite -n '__kite_context "produce p consume c tail peek replay cluste
 complete -c kite -n '__kite_context "produce p consume c tail peek replay cluster topic group update"' -s h -l help -d 'Show help'
 complete -c kite -n '__kite_context "produce p consume c tail peek replay topic group"' -s b -l bootstrap -d 'Comma-separated host:port brokers' -x
 complete -c kite -n '__kite_context "produce p consume c tail peek replay cluster topic group"' -l config -d 'Read this properties file' -rF
+complete -c kite -n '__kite_context "produce p consume c tail peek replay cluster topic group"' -l error-format -d 'Stderr error format' -xa 'text json'
+complete -c kite -n '__kite_context "produce p consume c tail peek replay cluster topic group"' -l timeout -d 'Wall-clock command deadline' -x
 
 # produce and consume.
 complete -c kite -n '__kite_context "produce p"' -l format -d 'Record shape' -xa 'value tsv json csv'

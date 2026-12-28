@@ -112,8 +112,22 @@ Compatibility aliases still accepted: -B/--from-beginning for -o start, --json a
 
 Group list and describe honor --format tsv on terminals. Listing commands fail on stdout errors such as a full disk.
 
-stdout: data only. stderr: diagnostics and end-of-run summary.
-Exit 0 success; 1 on errors; 130 on interrupted consume or transactional produce. Usage errors include a help hint.
+stdout: data only. stderr: diagnostics, errors, and end-of-run summary.
+Common reliability flags (all commands):
+  --timeout DUR                   wall-clock command deadline (e.g. 5s, 500ms, 1m); exits 124 when exceeded
+  --error-format text|json        stderr error format (default text; or KITE_ERROR_FORMAT=json)
+In JSON error mode, fatal errors emit one JSON line on stderr:
+  {"error":{"code":"auth_failed","retryable":false,"message":"...","kafka_code":"SASL_AUTHENTICATION_FAILED"}}
+  (`kafka_code` is included when a Kafka broker error code was returned.)
+Exit codes:
+  0    success
+  1    general runtime error (not retryable by default)
+  2    CLI usage, invalid config, or malformed input (do not retry)
+  3    unreachable broker or network error (retryable)
+  4    authentication, authorization, or TLS credential failure (do not retry without fixing credentials/ACLs)
+  124  command deadline exceeded via --timeout (retryable)
+  130  interrupted by signal (SIGINT/SIGTERM)
+Usage errors include a help hint in text mode.
 Pass -y for topic delete. Cluster set/init and update write files. NO_COLOR and KITE_COLOR control styling.
 -q suppresses summaries; -v adds connection/retry diagnostics; KITE_DEBUG=1 adds frame/TLS traces.
 

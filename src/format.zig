@@ -12,3 +12,12 @@ pub fn parse(s: []const u8) ?Format {
     if (std.mem.eql(u8, s, "csv")) return .csv;
     return null;
 }
+
+/// Error output format on stderr.
+pub const ErrorFormat = enum { text, json };
+
+pub fn parseErrorFormat(s: []const u8) ?ErrorFormat {
+    if (std.mem.eql(u8, s, "text")) return .text;
+    if (std.mem.eql(u8, s, "json")) return .json;
+    return null;
+}

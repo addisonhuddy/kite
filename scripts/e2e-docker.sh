@@ -161,6 +161,54 @@ awk '/^send [0-9]+B: 00110001/ { handshake++ }
     || fail "SASL did not reauthenticate on a live socket"
 echo "PASS SASL follow reauthenticates without reconnecting"
 
+# Failure-output contract against the live broker:
+# 1) wrong SASL credentials -> exit 4, auth_failed, retryable=false, empty stdout
+# 2) consume --follow --timeout 400ms on an idle topic -> exit 124, timeout, retryable=true, empty stdout
+python3 - "$SASL_TOPIC" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+topic = sys.argv[1]
+base_env = {k: v for k, v in os.environ.items() if not k.startswith(("SECURITY_", "SASL_", "SSL_", "KITE_ERROR_"))}
+
+bad_sasl = subprocess.run(
+    ["zig-out/bin/kite", "topic", "list", "--bootstrap", "127.0.0.1:19092", "--error-format", "json"],
+    env={
+        **base_env,
+        "SECURITY_PROTOCOL": "SASL_PLAINTEXT",
+        "SASL_MECHANISM": "PLAIN",
+        "SASL_USERNAME": "kite_observer",
+        "SASL_PASSWORD": "wrong-password",
+    },
+    stdin=subprocess.DEVNULL,
+    capture_output=True,
+    text=True,
+    timeout=15,
+)
+assert bad_sasl.returncode == 4, f"bad SASL exit {bad_sasl.returncode}: {bad_sasl.stderr!r}"
+assert bad_sasl.stdout == "", f"bad SASL stdout {bad_sasl.stdout!r}"
+err = json.loads(bad_sasl.stderr.strip())["error"]
+assert err["code"] == "auth_failed" and err["retryable"] is False, err
+assert err.get("kafka_code") == "SASL_AUTHENTICATION_FAILED", err
+assert "could not reach any bootstrap server" not in err["message"], err
+
+timed_out = subprocess.run(
+    ["zig-out/bin/kite", "consume", "--bootstrap", "127.0.0.1:9092", "--follow", "--offset", "end", "--timeout", "400ms", "--error-format", "json", topic],
+    env=base_env,
+    stdin=subprocess.DEVNULL,
+    capture_output=True,
+    text=True,
+    timeout=15,
+)
+assert timed_out.returncode == 124, f"timeout exit {timed_out.returncode}: {timed_out.stderr!r}"
+assert timed_out.stdout == "", f"timeout stdout {timed_out.stdout!r}"
+err = json.loads(timed_out.stderr.strip())["error"]
+assert err["code"] == "timeout" and err["retryable"] is True, err
+print("PASS live-broker failure contract (bad SASL -> 4, follow --timeout -> 124)")
+PY
+
 echo "== smoke.sh =="
 scripts/smoke.sh "$topic"
 
