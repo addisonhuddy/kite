@@ -575,10 +575,10 @@ pub const Client = struct {
             };
             const conn = c.connectOne(addr.host, addr.port, .control) catch |err| {
                 if (err == error.CommandDeadlineExceeded or err == error.Interrupted) return err;
-                if (err == error.SaslAuthFailed or err == error.TlsHandshakeAuthFailed or err == error.TlsClientAuthFailed or err == error.TlsCaLoadFailed or err == error.TlsClientIdentityLoadFailed) {
-                    return err;
-                }
-                if (!have_err or (best_kind == .unreachable_broker and c.err_kind == .auth)) {
+                if (err == error.TlsCaLoadFailed or err == error.TlsClientIdentityLoadFailed) return err;
+                const prefer_new = !have_err or
+                    (best_kind == .unreachable_broker and (c.err_kind == .auth or c.err_kind == .unauthorized));
+                if (prefer_new) {
                     @memcpy(&best_err_ctx, &c.err_ctx);
                     best_kind = c.err_kind;
                     best_kafka = c.err_kafka_code;
