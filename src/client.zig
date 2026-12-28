@@ -577,7 +577,8 @@ pub const Client = struct {
                 if (err == error.CommandDeadlineExceeded or err == error.Interrupted) return err;
                 if (err == error.TlsCaLoadFailed or err == error.TlsClientIdentityLoadFailed) return err;
                 const prefer_new = !have_err or
-                    (best_kind == .unreachable_broker and (c.err_kind == .auth or c.err_kind == .unauthorized));
+                    ((best_kind == .unreachable_broker or best_kind == .timeout) and
+                        (c.err_kind == .auth or c.err_kind == .unauthorized));
                 if (prefer_new) {
                     @memcpy(&best_err_ctx, &c.err_ctx);
                     best_kind = c.err_kind;
