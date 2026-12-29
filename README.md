@@ -97,6 +97,8 @@ for API key setup and `client.properties` reuse.
 Run `kite --help` for commands and `kite --version` for the installed version.
 Kite supports PLAINTEXT, TLS (including mutual TLS), and SASL (PLAIN, SCRAM-SHA-256/512, and OAUTHBEARER); use [wing](https://github.com/addisonhuddy/wing) for Confluent Schema Registry with JSON Schema.
 
+For scripts and AI agents, pass `--timeout DUR` to cap total wall-clock runtime and `--error-format json` (or `KITE_ERROR_FORMAT=json`) for single-line JSON errors on stderr (`{"error":{"code","retryable","message","kafka_code"?}}`). Exit codes distinguish retryable failures from stop conditions: `2` usage/config/input, `3` unreachable broker, `4` auth/TLS/ACL failure, `124` timeout, `1` other runtime errors, `130` interrupted. See [CLI reference](docs/reference.md#exit-codes-and-machine-readable-errors) and [llms.txt](llms.txt).
+
 ## Documentation
 
 - [Producing](docs/producing.md): input formats, transactions, and partition changes.

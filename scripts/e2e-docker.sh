@@ -161,6 +161,54 @@ awk '/^send [0-9]+B: 00110001/ { handshake++ }
     || fail "SASL did not reauthenticate on a live socket"
 echo "PASS SASL follow reauthenticates without reconnecting"
 
+# Failure-output contract against the live broker:
+# 1) wrong SASL credentials -> exit 4, auth_failed, retryable=false, empty stdout
+# 2) consume --follow --timeout 400ms on an idle topic -> exit 124, timeout, retryable=true, empty stdout
+python3 - "$SASL_TOPIC" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+topic = sys.argv[1]
+base_env = {k: v for k, v in os.environ.items() if not k.startswith(("SECURITY_", "SASL_", "SSL_", "KITE_ERROR_"))}
+
+bad_sasl = subprocess.run(
+    ["zig-out/bin/kite", "topic", "list", "--bootstrap", "127.0.0.1:19092", "--error-format", "json"],
+    env={
+        **base_env,
+        "SECURITY_PROTOCOL": "SASL_PLAINTEXT",
+        "SASL_MECHANISM": "PLAIN",
+        "SASL_USERNAME": "kite_observer",
+        "SASL_PASSWORD": "wrong-password",
+    },
+    stdin=subprocess.DEVNULL,
+    capture_output=True,
+    text=True,
+    timeout=15,
+)
+assert bad_sasl.returncode == 4, f"bad SASL exit {bad_sasl.returncode}: {bad_sasl.stderr!r}"
+assert bad_sasl.stdout == "", f"bad SASL stdout {bad_sasl.stdout!r}"
+err = json.loads(bad_sasl.stderr.strip())["error"]
+assert err["code"] == "auth_failed" and err["retryable"] is False, err
+assert err.get("kafka_code") == "SASL_AUTHENTICATION_FAILED", err
+assert "could not reach any bootstrap server" not in err["message"], err
+
+timed_out = subprocess.run(
+    ["zig-out/bin/kite", "consume", "--bootstrap", "127.0.0.1:9092", "--follow", "--offset", "end", "--timeout", "400ms", "--error-format", "json", topic],
+    env=base_env,
+    stdin=subprocess.DEVNULL,
+    capture_output=True,
+    text=True,
+    timeout=15,
+)
+assert timed_out.returncode == 124, f"timeout exit {timed_out.returncode}: {timed_out.stderr!r}"
+assert timed_out.stdout == "", f"timeout stdout {timed_out.stdout!r}"
+err = json.loads(timed_out.stderr.strip())["error"]
+assert err["code"] == "timeout" and err["retryable"] is True, err
+print("PASS live-broker failure contract (bad SASL -> 4, follow --timeout -> 124)")
+PY
+
 echo "== smoke.sh =="
 scripts/smoke.sh "$topic"
 
@@ -314,7 +362,7 @@ zig-out/bin/kite produce -q "$CREATE_TOPIC-empty" </dev/null 2>"$TMP/create-empt
 [ ! -s "$TMP/create-empty.err" ] || fail "produce auto-create: empty input was not quiet"
 rc=0
 printf '%s\n' '{"value":tru}' | zig-out/bin/kite produce -q --json "$CREATE_TOPIC-invalid" 2>"$TMP/create-invalid.err" || rc=$?
-[ "$rc" -eq 1 ] || fail "produce auto-create: malformed JSON exited $rc, want 1"
+[ "$rc" -eq 2 ] || fail "produce auto-create: malformed JSON exited $rc, want 2"
 grep -Fq 'kite: line 1: invalid JSON' "$TMP/create-invalid.err" || fail "produce auto-create: missing JSON error with -q"
 topics=$(zig-out/bin/kite topic list)
 for suffix in empty invalid; do
@@ -440,8 +488,8 @@ expect_json_produce_error() {
     printf '%s\n' "$input" | zig-out/bin/kite produce --json "$B64_SRC" >"$TMP/$label.out" 2>"$TMP/$label.err"
     rc=$?
     set -e
-    [ "$rc" -eq 1 ] && grep -Fq "$expected" "$TMP/$label.err" || {
-        echo "FAIL $label: expected status 1 and '$expected'"
+    [ "$rc" -eq 2 ] && grep -Fq "$expected" "$TMP/$label.err" || {
+        echo "FAIL $label: expected status 2 and '$expected'"
         cat "$TMP/$label.err"
         exit 1
     }
@@ -473,7 +521,7 @@ printf '%s\n' '{"value":1}' '{"value":2}' '{"value":tru}' '{"value":3}' \
     | zig-out/bin/kite produce --json "$JSON_PARTIAL" 2>"$TMP/json-partial.err"
 rc=$?
 set -e
-[ "$rc" -eq 1 ] || fail "json-partial: malformed produce exited $rc, want 1"
+[ "$rc" -eq 2 ] || fail "json-partial: malformed produce exited $rc, want 2"
 grep -Eq 'kite: line 3: invalid JSON .*broker acknowledged 2 of 2 earlier record\(s\)' "$TMP/json-partial.err" \
     || fail "json-partial: missing malformed line or broker acknowledgment count"
 got=$(zig-out/bin/kite consume -B -n 3 --idle 1s --format value "$JSON_PARTIAL")
@@ -488,7 +536,7 @@ expect_partial_produce_error() {
     printf '%s' "$input" | zig-out/bin/kite produce --format "$format" "$topic" 2>"$TMP/$format-partial.err"
     rc=$?
     set -e
-    [ "$rc" -eq 1 ] || fail "$format-partial: malformed produce exited $rc, want 1"
+    [ "$rc" -eq 2 ] || fail "$format-partial: malformed produce exited $rc, want 2"
     grep -Fq "$expected_error; broker acknowledged 2 of 2 earlier record(s)" "$TMP/$format-partial.err" \
         || fail "$format-partial: missing malformed record or broker acknowledgment count"
     got=$(zig-out/bin/kite consume -B -n 3 --idle 1s --format value "$topic")
@@ -1223,13 +1271,13 @@ abort_after_records_visible() (
 
     if [ "$mode" = invalid ]; then
         printf 'not-valid-json\n' >&3
-        expected_rc=1
+        expected_rc=2
     elif [ "$mode" = malformed ]; then
         # Send both malformed lines together before the producer can close stdin.
         python3 -c 'import os, sys; os.write(3, ("\n".join(sys.argv[1:]) + "\n").encode())' \
             '{"value":tru}' '{"value":{"x":}}' \
             || fail "txn: could not send malformed input to $tid"
-        expected_rc=1
+        expected_rc=2
     else
         printf 'k3\tpartial-without-newline' >&3
         # Exercise an interrupted mid-line read, not just an idle pipe.

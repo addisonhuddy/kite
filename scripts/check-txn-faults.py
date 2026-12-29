@@ -482,7 +482,7 @@ try:
             assert not abort_before_reply.wait(1), "abort overtook outstanding Produce"
             release_produce.set()
             _, err = p.communicate(timeout=10)
-            assert p.returncode == 1 and "json" in err.lower(), (p.returncode, err)
+            assert p.returncode == 2 and "json" in err.lower(), (p.returncode, err)
             assert produce_replied.is_set() and proxy6.abort_requests == 1, err
             assert not abort_before_reply.is_set(), "abort arrived before Produce settled"
         finally:
@@ -611,7 +611,7 @@ try:
         p.stdin.flush()
         assert state8["produce_captured"].wait(10), "expected linger to dispatch Produce"
         _, err = p.communicate("invalid-json\n", timeout=30)
-        assert p.returncode == 1, (p.returncode, err)
+        assert p.returncode == 2, (p.returncode, err)
         assert state8["init_versions"] == [5], f"expected one InitProducerId v5, got {state8['init_versions']}, {err!r}"
         assert state8["abort_versions"] == [5], f"expected one EndTxn v5 abort, got {state8['abort_versions']}, {err!r}"
         assert "find-hanging" not in err, f"TV2 abort should fence without a find-hanging warning: {err!r}"
@@ -770,7 +770,7 @@ try:
 
                     # Trigger unsettled-Produce cleanup on the stale producer.
                     _, stale_err = stale_p.communicate("invalid-json\n", timeout=30)
-                    assert stale_p.returncode == 1, (stale_p.returncode, stale_err)
+                    assert stale_p.returncode == 2, (stale_p.returncode, stale_err)
                     assert state10_a["init_count"] == 1, f"stale producer must not send KIP-360 InitProducerId after fencing, got init_count={state10_a['init_count']} err={stale_err!r}"
                     assert state10_a["end_txn_aborts"] == 1, f"expected epoch-checked EndTxn(abort) from stale producer, got {state10_a['end_txn_aborts']}"
                     assert "aborted by Kafka" in stale_err, stale_err

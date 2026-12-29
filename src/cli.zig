@@ -4,6 +4,7 @@ const protocol = @import("protocol.zig");
 const format_mod = @import("format.zig");
 
 pub const Format = format_mod.Format;
+pub const ErrorFormat = format_mod.ErrorFormat;
 
 /// Options shared by produce and consume.
 pub const Common = struct {
@@ -12,6 +13,8 @@ pub const Common = struct {
     format: Format = .auto,
     /// First spelling that set `format`, for conflict messages.
     format_spelling: ?[]const u8 = null,
+    error_format: ?ErrorFormat = null,
+    timeout_ms: ?u64 = null,
     bootstrap: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
     /// Cluster selected by the @NAME positional.
@@ -354,6 +357,8 @@ const admin_protocol_help =
     "Advanced/Protocol:\n" ++
     "  -b, --bootstrap HOSTS  Comma-separated host:port brokers.\n" ++
     "  --config FILE          Read this properties file instead of searching.\n" ++
+    "  --timeout DUR          Overall command deadline (e.g. 5s, 500ms, 1m).\n" ++
+    "  --error-format FMT     Stderr error format: text (default) or json.\n" ++
     "  -q, --quiet            Suppress notes on stderr.\n" ++
     "  -v, --verbose          Write diagnostics to stderr.\n" ++
     "  -h, --help             Show this help and exit.\n\n";
@@ -475,6 +480,8 @@ pub const produce_help =
     "  -b, --bootstrap HOSTS\n" ++
     "                        Comma-separated host:port brokers.\n" ++
     "  --config FILE         Read this properties file instead of searching.\n" ++
+    "  --timeout DUR         Overall command deadline (e.g. 5s, 500ms, 1m).\n" ++
+    "  --error-format FMT    Stderr error format: text (default) or json.\n" ++
     "  @NAME                 Use cluster NAME from kite.yaml for this\n" ++
     "                        run only (also $KITE_TARGET).\n" ++
     "  --create             Explicitly create a missing topic with CreateTopics.\n" ++
@@ -549,6 +556,8 @@ const consume_options_help =
     "\nAdvanced/Protocol:\n" ++
     "  -b, --bootstrap HOSTS  Comma-separated host:port brokers.\n" ++
     "  --config FILE         Read this properties file instead of searching.\n" ++
+    "  --timeout DUR         Overall command deadline (e.g. 5s, 500ms, 1m).\n" ++
+    "  --error-format FMT    Stderr error format: text (default) or json.\n" ++
     "  @NAME                 Use cluster NAME from kite.yaml for this run only.\n" ++
     "  -g, --group GROUP     Join a group and commit flushed records.\n" ++
     "                        Only start/end offsets; no --partition.\n" ++
@@ -805,11 +814,11 @@ pub fn parseHeaderArg(s: []const u8) !protocol.Header {
 const produce_only = [_][]const u8{ "-H", "--csv", "--key", "--txn", "--create", "--require-existing" };
 const consume_only = [_][]const u8{ "-g", "--group", "--group-protocol", "--group-instance-id", "--regex", "-B", "--from-beginning", "-o", "--offset", "--partition", "-n", "--max", "-t", "--idle", "-f", "--follow", "--read-uncommitted" };
 
-const produce_options = [_][]const u8{ "--bootstrap", "--config", "--format", "--json", "--csv", "--key", "--txn", "--create", "--require-existing", "--heatstrip", "--quiet", "--verbose", "--help" };
-const consume_options = [_][]const u8{ "--bootstrap", "--config", "--group", "--group-protocol", "--group-instance-id", "--regex", "--from-beginning", "--offset", "--partition", "--max", "--idle", "--follow", "--read-uncommitted", "--format", "--json", "--heatstrip", "--quiet", "--verbose", "--help" };
-const cluster_options = [_][]const u8{ "--config", "--json", "--format", "--quiet", "--verbose", "--help" };
+const produce_options = [_][]const u8{ "--bootstrap", "--config", "--timeout", "--error-format", "--format", "--json", "--csv", "--key", "--txn", "--create", "--require-existing", "--heatstrip", "--quiet", "--verbose", "--help" };
+const consume_options = [_][]const u8{ "--bootstrap", "--config", "--timeout", "--error-format", "--group", "--group-protocol", "--group-instance-id", "--regex", "--from-beginning", "--offset", "--partition", "--max", "--idle", "--follow", "--read-uncommitted", "--format", "--json", "--heatstrip", "--quiet", "--verbose", "--help" };
+const cluster_options = [_][]const u8{ "--config", "--timeout", "--error-format", "--json", "--format", "--quiet", "--verbose", "--help" };
 const update_options = [_][]const u8{"--help"};
-const topic_options = [_][]const u8{ "--bootstrap", "--config", "--format", "--json", "--all", "--partitions", "--replication-factor", "--set", "--unset", "--yes", "--if-exists", "--if-not-exists", "--quiet", "--verbose", "--help" };
+const topic_options = [_][]const u8{ "--bootstrap", "--config", "--timeout", "--error-format", "--format", "--json", "--all", "--partitions", "--replication-factor", "--set", "--unset", "--yes", "--if-exists", "--if-not-exists", "--quiet", "--verbose", "--help" };
 
 /// Damerau-Levenshtein distance (adjacent transposition counts as one edit).
 /// Inputs are capped so the DP matrix lives on the stack.
@@ -838,7 +847,7 @@ fn suggestOption(command: Command, name: []const u8) ?[]const u8 {
         .consume, .tail, .peek, .replay => &consume_options,
         .cluster => &cluster_options,
         .topic => &topic_options,
-        .group => &.{ "--bootstrap", "--config", "--json", "--all", "--quiet", "--verbose", "--help" },
+        .group => &.{ "--bootstrap", "--config", "--timeout", "--error-format", "--format", "--json", "--all", "--quiet", "--verbose", "--help" },
         .update => &update_options,
     };
     var best: ?[]const u8 = null;
@@ -922,6 +931,18 @@ fn parseCommon(alloc: std.mem.Allocator, common: *Common, args: []const []const 
         common.config_path = args[i.*];
     } else if (std.mem.startsWith(u8, arg, "--config=")) {
         common.config_path = arg["--config=".len..];
+    } else if (std.mem.eql(u8, arg, "--timeout")) {
+        i.* += 1;
+        if (i.* >= args.len) return .{ .err = "--timeout requires a value" };
+        if (parseTimeoutArg(alloc, common, args[i.*])) |m| return .{ .err = m };
+    } else if (std.mem.startsWith(u8, arg, "--timeout=")) {
+        if (parseTimeoutArg(alloc, common, arg["--timeout=".len..])) |m| return .{ .err = m };
+    } else if (std.mem.eql(u8, arg, "--error-format")) {
+        i.* += 1;
+        if (i.* >= args.len) return .{ .err = "--error-format requires a value" };
+        if (parseErrorFormatArg(alloc, common, args[i.*])) |m| return .{ .err = m };
+    } else if (std.mem.startsWith(u8, arg, "--error-format=")) {
+        if (parseErrorFormatArg(alloc, common, arg["--error-format=".len..])) |m| return .{ .err = m };
     } else if (std.mem.eql(u8, arg, "--target") or std.mem.startsWith(u8, arg, "--target=")) {
         return .{ .err = "'--target NAME' was replaced by the @NAME positional (e.g. @prod)" };
     } else if (arg.len > 0 and arg[0] == '@') {
@@ -958,6 +979,21 @@ fn parseFormatArg(alloc: std.mem.Allocator, common: *Common, value: []const u8, 
     const format = format_mod.parse(value) orelse
         return errMsg(alloc, "--format: '{s}' is not a format (want value, tsv, json, or csv)", .{value});
     return setFormat(alloc, common, format, spelling);
+}
+
+fn parseTimeoutArg(alloc: std.mem.Allocator, common: *Common, value: []const u8) ?[]const u8 {
+    const ms = parseDurationMs(value) orelse
+        return errMsg(alloc, "--timeout: '{s}' is not a duration (want e.g. 5s, 500ms, 1m)", .{value});
+    if (ms == 0) return "--timeout must be greater than 0";
+    common.timeout_ms = ms;
+    return null;
+}
+
+fn parseErrorFormatArg(alloc: std.mem.Allocator, common: *Common, value: []const u8) ?[]const u8 {
+    const ef = format_mod.parseErrorFormat(value) orelse
+        return errMsg(alloc, "--error-format: '{s}' is not an error format (want text or json)", .{value});
+    common.error_format = ef;
+    return null;
 }
 
 fn finishCommon(common: Common) ?[]const u8 {

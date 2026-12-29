@@ -57,7 +57,7 @@ _kite() {
         case "$w" in
             --config) ((i++)); config_path=${words[i]-} ;;
             --config=*) config_path=${w#*=} ;;
-            --format | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset | -g | --group | --group-protocol | --group-instance-id | --regex | -H | --key | --txn | -o | --offset | --partition | -n | --max | -t | --idle) ((i++)) ;;
+            --format | --error-format | --timeout | -b | --bootstrap | -p | --partitions | -r | --replication-factor | -s | --set | --unset | -g | --group | --group-protocol | --group-instance-id | --regex | -H | --key | --txn | -o | --offset | --partition | -n | --max | -t | --idle) ((i++)) ;;
             -* | @*) ;;
             *) if [[ -z $sub ]]; then sub=$w; fi ;;
         esac
@@ -78,7 +78,7 @@ _kite() {
     esac
 
     case "$cur" in
-        --format=* | --config=* | --offset=* | --group-protocol=*)
+        --format=* | --error-format=* | --config=* | --offset=* | --group-protocol=*)
             prev=${cur%%=*}
             if [[ $COMP_WORDBREAKS != *=* ]]; then
                 value_prefix=$prev=
@@ -87,10 +87,11 @@ _kite() {
             ;;
         *)
             if [[ $cur == = && $rest == = ]]; then
-                case "$prev" in --format | --config | --offset | --group-protocol) cur="" ;; esac
+                case "$prev" in --format | --error-format | --config | --offset | --group-protocol) cur="" ;; esac
             elif [[ $prev == = && $rest != [[:space:]]* ]]; then
                 case "${words[${#words[@]}-1]}" in
                     --format=) prev=--format ;;
+                    --error-format=) prev=--error-format ;;
                     --config=) prev=--config ;;
                     --offset=) prev=--offset ;;
                     --group-protocol=) prev=--group-protocol ;;
@@ -108,6 +109,10 @@ _kite() {
             ;;
         -o | --offset)
             COMPREPLY=($(compgen -P "$value_prefix" -W 'start end' -- "$cur"))
+            return
+            ;;
+        --error-format)
+            COMPREPLY=($(compgen -P "$value_prefix" -W 'text json' -- "$cur"))
             return
             ;;
         --format)
@@ -143,7 +148,7 @@ _kite() {
             done < <(compgen -P "$value_prefix" -f -- "$cur")
             return
             ;;
-        -g | --group | --group-instance-id | --regex | -b | --bootstrap | -H | --key | --txn | --partition | -n | --max | -t | --idle | --set | --unset | -p | --partitions | -r | --replication-factor | -s)
+        -g | --group | --group-instance-id | --regex | -b | --bootstrap | --timeout | -H | --key | --txn | --partition | -n | --max | -t | --idle | --set | --unset | -p | --partitions | -r | --replication-factor | -s)
             return
             ;;
     esac
@@ -161,12 +166,12 @@ _kite() {
     local opts
     case "$cmd" in
         consume | c | tail | peek | replay)
-            opts="-b --bootstrap --config --format \
+            opts="-b --bootstrap --config --format --error-format --timeout \
                 -g --group --group-protocol --group-instance-id --regex -o --offset --partition -n --max --idle \
                 -f --follow --read-uncommitted --heatstrip -q --quiet -v --verbose -h --help"
             ;;
         cluster)
-            opts="--config -q --quiet -v --verbose -h --help"
+            opts="--config --error-format --timeout -q --quiet -v --verbose -h --help"
             case "$sub" in
                 "") opts="list set init $opts" ;;
                 list) opts="--format $opts" ;;
@@ -180,14 +185,14 @@ _kite() {
             esac
             ;;
         produce | p)
-            opts="-b --bootstrap --config --format -H --key --txn \
+            opts="-b --bootstrap --config --format --error-format --timeout -H --key --txn \
                 --create --require-existing --heatstrip -q --quiet -v --verbose -h --help"
             ;;
         update)
             opts="-h --help"
             ;;
         group)
-            opts="-b --bootstrap --config --format -q --quiet -v --verbose -h --help"
+            opts="-b --bootstrap --config --format --error-format --timeout -q --quiet -v --verbose -h --help"
             if [ -z "$sub" ]; then
                 opts="list describe --all -a $opts"
             elif [ "$sub" = list ]; then
@@ -202,7 +207,7 @@ _kite() {
                 delete) opts="-y --yes --if-exists" ;;
                 update) opts="-p --partitions -s --set --unset" ;;
             esac
-            opts="$opts -b --bootstrap --config -q --quiet -v --verbose -h --help"
+            opts="$opts -b --bootstrap --config --error-format --timeout -q --quiet -v --verbose -h --help"
             ;;
         *)
             opts="$commands help -V --version -h --help"

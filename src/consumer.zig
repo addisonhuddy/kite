@@ -294,6 +294,7 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
     var fetch_round: usize = 0;
     fetch_loop: while (true) {
         if (opts.stop) |flag| if (flag.load(.acquire)) break;
+        try c.checkCommandDeadline();
         if (opts.max_records) |max| if (count >= max) break;
         if (opts.sink_closed) |closed| if (closed()) return error.WriteFailed;
         if (opts.controls) |controls| if (controls.poll(opts.stats)) {
@@ -409,6 +410,7 @@ pub fn run(c: *client.Client, opts: Options, out: *std.Io.Writer) !u64 {
                 // the entire recovery allowance.
                 retry.started = .now(c.io, .awake);
             } else if (!retry.pause(c)) {
+                if (c.commandDeadlineExpired()) return error.CommandDeadlineExceeded;
                 if (c.group_deadline != null) break;
                 c.setErr("fetch to broker {d}: recovery timed out after 30s", .{node});
                 return error.FetchFailed;
@@ -2952,7 +2954,7 @@ fn listOffsetsLeaderAt(
     const leader = parts[0].cursor.leader;
     const key = client.Client.connKey(leader, 0);
     const conn = c.connFor(leader, key) catch |err| {
-        if (err == error.OutOfMemory) return err;
+        if (err == error.OutOfMemory or err == error.CommandDeadlineExceeded) return err;
         return error.RetryFetch;
     };
     if (!conn.list_offsets_supported) {
@@ -2966,7 +2968,7 @@ fn listOffsetsLeaderAt(
         .isolation = isolation,
     }, body) catch |err| {
         c.dropConn(key);
-        if (err == error.WaitHookAborted or err == error.OutOfMemory) return err;
+        if (err == error.WaitHookAborted or err == error.OutOfMemory or err == error.CommandDeadlineExceeded) return err;
         return error.RetryFetch;
     };
     var d = Decoder.init(resp.body);
@@ -3589,7 +3591,7 @@ fn fetchBroker(
         sessions.resetBroker(node);
         for (parts) |part| _ = part.cursor.failPreferredReplica(node, c);
         c.dropNode(node);
-        if (err == error.WaitHookAborted or err == error.OutOfMemory) return err;
+        if (err == error.CommandDeadlineExceeded or err == error.WaitHookAborted or err == error.OutOfMemory) return err;
         if (standalone_idle != null) {
             _ = c.groupRemainingMs() catch return error.FetchTimedOut;
         }
@@ -3601,6 +3603,9 @@ fn fetchBroker(
     if (standalone_idle != null) {
         const remaining = c.groupRemainingMs() catch return error.FetchIdleExpired;
         wait_ms = @min(wait_ms, remaining / 2);
+    }
+    if (try c.commandRemainingMs()) |cmd_rem| {
+        wait_ms = @min(wait_ms, cmd_rem);
     }
     var decode_opts = opts;
     if (!conn.fetch_by_id) {
@@ -3628,7 +3633,7 @@ fn fetchBroker(
     });
     const resp = c.sendRequestAlloc(alloc, conn, protocol.api_key.fetch, version, request, encodeFetchBody) catch |err| {
         sessions.resetBroker(node);
-        if (err == error.WaitHookAborted or err == error.FetchIdleExpired) {
+        if (err == error.CommandDeadlineExceeded or err == error.WaitHookAborted or err == error.FetchIdleExpired) {
             c.dropConn(key);
             return err;
         }

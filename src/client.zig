@@ -39,6 +39,60 @@ fn parsePort(port_text: []const u8) !u16 {
     return port;
 }
 
+pub const ErrorKind = enum {
+    runtime,
+    usage,
+    config,
+    input,
+    unreachable_broker,
+    auth,
+    unauthorized,
+    timeout,
+    interrupted,
+
+    pub fn exitCode(k: ErrorKind) u8 {
+        return switch (k) {
+            .runtime => 1,
+            .usage, .config, .input => 2,
+            .unreachable_broker => 3,
+            .auth, .unauthorized => 4,
+            .timeout => 124,
+            .interrupted => 130,
+        };
+    }
+
+    pub fn codeName(k: ErrorKind) []const u8 {
+        return switch (k) {
+            .runtime => "runtime_error",
+            .usage => "invalid_usage",
+            .config => "invalid_config",
+            .input => "invalid_input",
+            .unreachable_broker => "broker_unreachable",
+            .auth => "auth_failed",
+            .unauthorized => "unauthorized",
+            .timeout => "timeout",
+            .interrupted => "interrupted",
+        };
+    }
+
+    pub fn retryable(k: ErrorKind) bool {
+        return switch (k) {
+            .unreachable_broker, .timeout => true,
+            else => false,
+        };
+    }
+
+    pub fn fromKafkaCode(code: protocol.ErrorCode) ErrorKind {
+        return switch (code) {
+            .sasl_authentication_failed, .unsupported_sasl_mechanism, .illegal_sasl_state => .auth,
+            .topic_authorization_failed, .group_authorization_failed, .cluster_authorization_failed, .transactional_id_authorization_failed => .unauthorized,
+            .request_timed_out => .timeout,
+            .broker_not_available, .network_exception, .coordinator_not_available => .unreachable_broker,
+            else => .runtime,
+        };
+    }
+};
+
 pub const Partition = struct { index: i32, leader: i32, epoch: i32 = -1 };
 
 const ApiRange = struct { min: i16, max: i16 };
@@ -68,25 +122,30 @@ pub const Retry = struct {
     }
 
     pub fn pauseOrAbort(r: *Retry, c: *Client) error{WaitHookAborted}!bool {
+        if (c.commandDeadlineExpired()) return false;
         const now = std.Io.Timestamp.now(c.io, .awake);
         const start = r.started orelse now;
         r.started = start;
         const elapsed = start.durationTo(now).toMilliseconds();
         if (c.group_deadline == null and elapsed >= r.window_ms) return false;
-        const remaining = if (c.group_deadline != null) c.groupRemainingMs() catch return false else r.window_ms - @as(u64, @intCast(elapsed));
+        var remaining = if (c.group_deadline != null) c.groupRemainingMs() catch return false else r.window_ms - @as(u64, @intCast(elapsed));
+        if (c.commandRemainingMs() catch return false) |cmd_rem| remaining = @min(remaining, cmd_rem);
         const delay = @min(remaining, r.nextDelay(c));
         if (c.sleepAbortable(delay)) return error.WaitHookAborted;
+        if (c.commandDeadlineExpired()) return false;
         _ = c.groupRemainingMs() catch return false;
         return c.group_deadline != null or start.durationTo(std.Io.Timestamp.now(c.io, .awake)).toMilliseconds() < r.window_ms;
     }
 
     fn pauseUnlessStopped(r: *Retry, c: *Client, stop: ?*const std.atomic.Value(bool)) bool {
+        if (c.commandDeadlineExpired()) return false;
         const now = std.Io.Timestamp.now(c.io, .awake);
         const start = r.started orelse now;
         r.started = start;
         const elapsed = start.durationTo(now).toMilliseconds();
         if (c.group_deadline == null and elapsed >= r.window_ms) return false;
-        const remaining = if (c.group_deadline != null) c.groupRemainingMs() catch return false else r.window_ms - @as(u64, @intCast(elapsed));
+        var remaining = if (c.group_deadline != null) c.groupRemainingMs() catch return false else r.window_ms - @as(u64, @intCast(elapsed));
+        if (c.commandRemainingMs() catch return false) |cmd_rem| remaining = @min(remaining, cmd_rem);
         const delay = @min(remaining, r.nextDelay(c));
         if (stop) |flag| {
             const until = now.addDuration(.fromMilliseconds(@intCast(delay)));
@@ -97,6 +156,7 @@ pub const Retry = struct {
             }
             if (flag.load(.acquire)) return false;
         } else c.sleep(delay);
+        if (c.commandDeadlineExpired()) return false;
         _ = c.groupRemainingMs() catch return false;
         return c.group_deadline != null or start.durationTo(std.Io.Timestamp.now(c.io, .awake)).toMilliseconds() < r.window_ms;
     }
@@ -118,6 +178,7 @@ pub const Client = struct {
         update: struct { partitions: bool, configs: bool },
     } = .metadata,
     group_deadline: ?std.Io.Timestamp = null,
+    command_deadline: ?std.Io.Timestamp = null,
     wait_hook: ?transport.WaitHook = null,
     control_busy: bool = false,
     alloc: std.mem.Allocator,
@@ -147,6 +208,8 @@ pub const Client = struct {
     tls_identity: ?transport.TlsIdentity = null,
     /// diagnostic detail for error messages
     err_ctx: [512]u8,
+    err_kind: ErrorKind = .runtime,
+    err_kafka_code: ?protocol.ErrorCode = null,
     /// Queue of sent-but-unacknowledged ProduceRequests; drained by
     /// produceDrain(). Lets callers keep filling batches while responses fly.
     outstanding: std.ArrayListUnmanaged(Outstanding),
@@ -239,11 +302,47 @@ pub const Client = struct {
         if (c.tls_identity) |*identity| identity.deinit(c.alloc);
     }
 
+    pub fn setCommandDeadline(c: *Client, timeout_ms: u64) void {
+        c.command_deadline = std.Io.Timestamp.now(c.io, .awake).addDuration(.fromMilliseconds(@intCast(timeout_ms)));
+    }
+
+    pub fn commandDeadlineExpired(c: *const Client) bool {
+        const deadline = c.command_deadline orelse return false;
+        return std.Io.Timestamp.now(c.io, .awake).nanoseconds >= deadline.nanoseconds;
+    }
+
+    pub fn commandRemainingMs(c: *Client) error{CommandDeadlineExceeded}!?u64 {
+        const deadline = c.command_deadline orelse return null;
+        const remaining = std.Io.Timestamp.now(c.io, .awake).durationTo(deadline).toMilliseconds();
+        if (remaining <= 0) {
+            c.setErrKind(.timeout, null, "command deadline exceeded", .{});
+            return error.CommandDeadlineExceeded;
+        }
+        return @intCast(remaining);
+    }
+
+    pub fn checkCommandDeadline(c: *Client) error{CommandDeadlineExceeded}!void {
+        _ = try c.commandRemainingMs();
+    }
+
     pub fn setErr(c: *Client, comptime fmt: []const u8, args: anytype) void {
+        c.err_kind = .runtime;
+        c.err_kafka_code = null;
+        _ = std.mem.printSentinel(&c.err_ctx, fmt, args, 0) catch {};
+    }
+    pub fn setErrKind(c: *Client, kind: ErrorKind, kafka_code: ?protocol.ErrorCode, comptime fmt: []const u8, args: anytype) void {
+        c.err_kind = kind;
+        c.err_kafka_code = kafka_code;
         _ = std.mem.printSentinel(&c.err_ctx, fmt, args, 0) catch {};
     }
     pub fn errDetail(c: *const Client) []const u8 {
         return std.mem.sliceTo(&c.err_ctx, 0);
+    }
+    pub fn errKind(c: *const Client) ErrorKind {
+        return c.err_kind;
+    }
+    pub fn errKafkaCode(c: *const Client) ?protocol.ErrorCode {
+        return c.err_kafka_code;
     }
 
     pub const PartOffset = struct { pidx: i32, offset: ?i64 };
@@ -274,11 +373,13 @@ pub const Client = struct {
                 "produce to {s}[{d}]: batch of {s} exceeds the broker's max.message.bytes (split the input or raise the topic/broker limit)",
                 .{ topic, pidx, stats.fmtBytes(batch_len, &size_buf) },
             ),
-            .topic_authorization_failed => c.setErr(
+            .topic_authorization_failed => c.setErrKind(
+                .unauthorized,
+                .topic_authorization_failed,
                 "produce to {s}: not authorized to write (check ACLs for this principal)",
                 .{topic},
             ),
-            else => c.setErr("produce to {s}[{d}]: {s}", .{ topic, pidx, result.code.name() }),
+            else => c.setErrKind(ErrorKind.fromKafkaCode(result.code), result.code, "produce to {s}[{d}]: {s}", .{ topic, pidx, result.code.name() }),
         }
         if (result.message) |message| {
             const hint = if (result.code == .invalid_record and std.ascii.findIgnoreCase(message, "without key") != null)
@@ -321,7 +422,7 @@ pub const Client = struct {
         var bundle: std.crypto.Certificate.Bundle = .empty;
         if (c.cfg.ssl_truststore_location) |path| {
             const f = std.Io.Dir.cwd().openFile(c.io, path, .{}) catch {
-                c.setErr("cannot open ssl.truststore.location '{s}'", .{path});
+                c.setErrKind(.config, null, "cannot open ssl.truststore.location '{s}'", .{path});
                 return error.TlsCaLoadFailed;
             };
             defer f.close(c.io);
@@ -329,12 +430,12 @@ pub const Client = struct {
             var fr = f.reader(c.io, &fbuf);
             const now_sec = std.Io.Timestamp.now(c.io, .real).toSeconds();
             bundle.addCertsFromFile(c.alloc, &fr, now_sec) catch {
-                c.setErr("failed parsing CA bundle '{s}'", .{path});
+                c.setErrKind(.config, null, "failed parsing CA bundle '{s}'", .{path});
                 return error.TlsCaLoadFailed;
             };
         } else {
             bundle.rescan(c.alloc, c.io, .now(c.io, .real)) catch {
-                c.setErr("failed loading system CA bundle", .{});
+                c.setErrKind(.config, null, "failed loading system CA bundle", .{});
                 return error.TlsCaLoadFailed;
             };
         }
@@ -347,7 +448,7 @@ pub const Client = struct {
         if (c.cfg.ssl_keystore_location) |path| {
             if (c.tls_identity == null)
                 c.tls_identity = transport.TlsIdentity.load(c.io, c.alloc, path, c.cfg.ssl_keystore_key) catch |err| {
-                    c.setErr("cannot load TLS client credentials (check ssl.keystore.location and ssl.keystore.key): {s}", .{@errorName(err)});
+                    c.setErrKind(.auth, null, "cannot load TLS client credentials (check ssl.keystore.location and ssl.keystore.key): {s}", .{@errorName(err)});
                     return error.TlsClientIdentityLoadFailed;
                 };
         }
@@ -357,29 +458,54 @@ pub const Client = struct {
     const ConnectionRole = enum { control, broker, group_coordinator };
 
     fn connectOne(c: *Client, host: []const u8, port: u16, role: ConnectionRole) !*Conn {
+        const cmd_rem = try c.commandRemainingMs();
         const remaining = try c.groupRemainingMs();
+        const connect_timeout: ?u64 = if (cmd_rem) |cr|
+            if (c.group_deadline != null) @min(cr, remaining) else cr
+        else if (c.group_deadline != null)
+            remaining
+        else
+            null;
         const tls_options: ?transport.TlsOptions = if (c.cfg.needsTls())
             try c.loadTlsOptions()
         else
             null;
-        const conn = transport.connect(c.io, c.alloc, c.env, host, port, tls_options, if (c.group_deadline != null) remaining else null) catch |err| {
+        const conn = transport.connect(c.io, c.alloc, c.env, host, port, tls_options, connect_timeout) catch |err| {
             switch (err) {
-                error.TlsHandshakeAuthFailed => c.setErr(
-                    "TLS certificate verification failed for {s}:{d} (check ssl.truststore.location)",
-                    .{ host, port },
-                ),
-                error.TlsFailed => c.setErr("TLS handshake failed for {s}:{d}", .{ host, port }),
-                error.TlsClientAuthFailed => c.setErr("TLS client authentication failed for {s}:{d} (requires TLS 1.3 and a supported client key)", .{ host, port }),
-                error.ConnectionRefused => c.setErr(
+                error.TlsHandshakeAuthFailed => {
+                    c.setErrKind(
+                        .auth,
+                        null,
+                        "TLS certificate verification failed for {s}:{d} (check ssl.truststore.location)",
+                        .{ host, port },
+                    );
+                    return error.TlsHandshakeAuthFailed;
+                },
+                error.TlsFailed => c.setErrKind(.auth, null, "TLS handshake failed for {s}:{d}", .{ host, port }),
+                error.TlsClientAuthFailed => {
+                    c.setErrKind(.auth, null, "TLS client authentication failed for {s}:{d} (requires TLS 1.3 and a supported client key)", .{ host, port });
+                    return error.TlsClientAuthFailed;
+                },
+                error.ConnectionRefused => c.setErrKind(
+                    .unreachable_broker,
+                    null,
                     "connection refused by {s}:{d} (is a broker listening there?)",
                     .{ host, port },
                 ),
-                error.ConnectTimedOut => c.setErr(
-                    "cannot reach {s}:{d} (timed out or unreachable; check network/firewall)",
-                    .{ host, port },
-                ),
-                error.HostNotFound => c.setErr("cannot resolve host '{s}'", .{host}),
-                else => c.setErr("cannot connect to {s}:{d}", .{ host, port }),
+                error.ConnectTimedOut => {
+                    if (c.commandDeadlineExpired()) {
+                        c.setErrKind(.timeout, null, "timed out connecting to {s}:{d} (command deadline exceeded)", .{ host, port });
+                        return error.CommandDeadlineExceeded;
+                    }
+                    c.setErrKind(
+                        .unreachable_broker,
+                        null,
+                        "cannot reach {s}:{d} (timed out or unreachable; check network/firewall)",
+                        .{ host, port },
+                    );
+                },
+                error.HostNotFound => c.setErrKind(.unreachable_broker, null, "cannot resolve host '{s}'", .{host}),
+                else => c.setErrKind(.unreachable_broker, null, "cannot connect to {s}:{d}", .{ host, port }),
             }
             return error.AllBootstrapFailed;
         };
@@ -389,22 +515,38 @@ pub const Client = struct {
                 c.alloc.destroy(conn);
                 return error.Interrupted;
             }
-            const dl = c.group_deadline orelse std.Io.Timestamp.now(c.io, .awake).addDuration(.fromMilliseconds(15000));
+            var dl = c.group_deadline orelse std.Io.Timestamp.now(c.io, .awake).addDuration(.fromMilliseconds(15000));
+            if (c.command_deadline) |cdl| if (cdl.nanoseconds < dl.nanoseconds) {
+                dl = cdl;
+            };
             conn.setReadCancellation(flag, dl);
+        } else if (c.command_deadline) |cdl| {
+            conn.setReadDeadline(cdl);
         }
         c.postConnect(conn, role) catch |err| {
             conn.close();
             c.alloc.destroy(conn);
             if (err == error.WaitHookAborted) return error.WaitHookAborted;
             if (c.txn_stop) |flag| if (flag.load(.acquire)) return error.Interrupted;
+            if (err == error.CommandDeadlineExceeded or c.commandDeadlineExpired()) {
+                c.setErrKind(.timeout, null, "handshake {s}:{d}: command deadline exceeded", .{ host, port });
+                return error.CommandDeadlineExceeded;
+            }
             var prev: [512]u8 = undefined;
             const d = c.errDetail();
             const n = @min(d.len, prev.len);
             @memcpy(prev[0..n], d[0..n]);
+            const prev_kafka = c.err_kafka_code;
+            const kind: ErrorKind = switch (err) {
+                error.SaslAuthFailed, error.SaslHandshakeFailed, error.ScramFailed => .auth,
+                error.IoTimedOut => .timeout,
+                else => if (c.err_kind != .runtime) c.err_kind else .unreachable_broker,
+            };
             if (n > 0)
-                c.setErr("handshake {s}:{d}: {s} — {s}", .{ host, port, @errorName(err), prev[0..n] })
+                c.setErrKind(kind, prev_kafka, "handshake {s}:{d}: {s} — {s}", .{ host, port, @errorName(err), prev[0..n] })
             else
-                c.setErr("handshake {s}:{d}: {s}", .{ host, port, @errorName(err) });
+                c.setErrKind(kind, prev_kafka, "handshake {s}:{d}: {s}", .{ host, port, @errorName(err) });
+            if (kind == .auth) return error.SaslAuthFailed;
             return error.AllBootstrapFailed;
         };
         conn.setReadCancellation(null, null);
@@ -414,21 +556,33 @@ pub const Client = struct {
     /// Establish the control connection: try each bootstrap server until one
     /// fully connects (TCP + TLS + ApiVersions + SASL).
     pub fn bootstrap(c: *Client) !void {
-        var first_err_ctx: [512]u8 = undefined;
+        var best_err_ctx: [512]u8 = undefined;
+        var best_kind: ErrorKind = .unreachable_broker;
+        var best_kafka: ?protocol.ErrorCode = null;
         var have_err = false;
         for (c.cfg.bootstrap_servers) |server| {
             if (c.txn_stop) |flag| if (flag.load(.acquire)) return error.Interrupted;
+            try c.checkCommandDeadline();
             const addr = parseBootstrapServer(server) catch {
-                c.setErr("invalid bootstrap server '{s}' (want HOST or HOST:PORT with port 1..65535)", .{server});
+                c.setErrKind(.config, null, "invalid bootstrap server '{s}' (want HOST or HOST:PORT with port 1..65535)", .{server});
                 if (!have_err) {
-                    @memcpy(&first_err_ctx, &c.err_ctx);
+                    @memcpy(&best_err_ctx, &c.err_ctx);
+                    best_kind = c.err_kind;
+                    best_kafka = c.err_kafka_code;
                     have_err = true;
                 }
                 continue;
             };
-            const conn = c.connectOne(addr.host, addr.port, .control) catch {
-                if (!have_err) {
-                    @memcpy(&first_err_ctx, &c.err_ctx);
+            const conn = c.connectOne(addr.host, addr.port, .control) catch |err| {
+                if (err == error.CommandDeadlineExceeded or err == error.Interrupted) return err;
+                if (err == error.TlsCaLoadFailed or err == error.TlsClientIdentityLoadFailed) return err;
+                const prefer_new = !have_err or
+                    ((best_kind == .unreachable_broker or best_kind == .timeout) and
+                        (c.err_kind == .auth or c.err_kind == .unauthorized));
+                if (prefer_new) {
+                    @memcpy(&best_err_ctx, &c.err_ctx);
+                    best_kind = c.err_kind;
+                    best_kafka = c.err_kafka_code;
                     have_err = true;
                 }
                 continue;
@@ -437,7 +591,11 @@ pub const Client = struct {
             c.vlog("bootstrap connected {s}:{d}", .{ addr.host, addr.port });
             return;
         }
-        if (have_err) @memcpy(&c.err_ctx, &first_err_ctx);
+        if (have_err) {
+            @memcpy(&c.err_ctx, &best_err_ctx);
+            c.err_kind = best_kind;
+            c.err_kafka_code = best_kafka;
+        }
         return error.AllBootstrapFailed;
     }
 
@@ -610,14 +768,21 @@ pub const Client = struct {
         const prev_cancel = conn.net_reader.cancellation;
         if (active_hook) |hook| conn.net_reader.wait_hook = hook;
         var idle_cancel = false;
-        if (active_hook != null or c.group_deadline != null or fetch_idle_deadline != null) {
+        var cmd_cancel = false;
+        if (active_hook != null or c.group_deadline != null or c.command_deadline != null or fetch_idle_deadline != null) {
             var dl = c.group_deadline orelse std.Io.Timestamp.now(c.io, .awake).addDuration(.fromMilliseconds(@intCast(timeout)));
+            if (c.command_deadline) |cdl| if (cdl.nanoseconds <= dl.nanoseconds) {
+                dl = cdl;
+                cmd_cancel = true;
+            };
             if (prev_cancel) |pc| if (pc.deadline.nanoseconds < dl.nanoseconds) {
                 dl = pc.deadline;
+                cmd_cancel = false;
             };
             if (fetch_idle_deadline) |deadline| if (deadline.nanoseconds <= dl.nanoseconds) {
                 dl = deadline;
                 idle_cancel = true;
+                cmd_cancel = false;
             };
             const stop = if (prev_cancel) |pc| pc.stop else null;
             conn.setReadCancellation(stop, dl);
@@ -627,13 +792,20 @@ pub const Client = struct {
             conn.net_reader.cancellation = prev_cancel;
         }
         return transport.recv(conn, alloc, protocol.lastCorrelationId(), resp_tags) catch |err| {
+            if (err == error.IoTimedOut and (cmd_cancel or c.commandDeadlineExpired())) {
+                c.setErrKind(.timeout, null, "command deadline exceeded", .{});
+                return error.CommandDeadlineExceeded;
+            }
             if (idle_cancel and err == error.IoTimedOut) return error.FetchIdleExpired;
             return err;
         };
     }
 
     fn requestTimeoutMs(c: *Client, server_wait_ms: u64) !u64 {
-        const timeout = @max(c.cfg.request_timeout_ms, server_wait_ms +| 1000);
+        var timeout = @max(c.cfg.request_timeout_ms, server_wait_ms +| 1000);
+        if (try c.commandRemainingMs()) |cmd_rem| {
+            timeout = @min(timeout, cmd_rem);
+        }
         if (c.group_deadline == null) return timeout;
         const remaining = try c.groupRemainingMs();
         if (remaining <= server_wait_ms) return error.GroupDeadlineExceeded;
@@ -764,7 +936,7 @@ pub const Client = struct {
         const err_code = try d.i16v();
         if (err_code != 0) {
             const ec: protocol.ErrorCode = @fromBackingInt(@intCast(err_code));
-            c.setErr("SaslHandshake mechanism={s}: {s}", .{ mech, ec.name() });
+            c.setErrKind(.auth, ec, "SaslHandshake mechanism={s}: {s}", .{ mech, ec.name() });
             return error.SaslHandshakeFailed;
         }
 
@@ -839,7 +1011,8 @@ pub const Client = struct {
         const r = try c.saslToken(conn, auth_version, token);
         defer c.alloc.free(r.frame);
         if (r.err_code != 0) {
-            c.setErr("SASL PLAIN auth failed: {s}", .{r.err_msg orelse protocol.ErrorCode.name(@fromBackingInt(@intCast(r.err_code)))});
+            const ec: protocol.ErrorCode = @fromBackingInt(@intCast(r.err_code));
+            c.setErrKind(.auth, ec, "SASL PLAIN auth failed: {s}", .{r.err_msg orelse ec.name()});
             return error.SaslAuthFailed;
         }
         return r.lifetime_ms;
@@ -866,6 +1039,8 @@ pub const Client = struct {
     }
 
     fn oauthBearerFailure(c: *Client, bearer: []const u8, detail: []const u8) error{SaslAuthFailed} {
+        c.err_kind = .auth;
+        c.err_kafka_code = .sasl_authentication_failed;
         const safe_detail = if (std.mem.indexOf(u8, detail, bearer) == null) detail else "<redacted>";
         var out = std.Io.Writer.fixed(c.err_ctx[0 .. c.err_ctx.len - 1]);
         out.print("SASL OAUTHBEARER auth failed: {f}", .{term.escaped(safe_detail)}) catch {};
@@ -883,14 +1058,15 @@ pub const Client = struct {
         const r = try c.saslToken(conn, auth_version, first.msg);
         defer c.alloc.free(r.frame);
         if (r.err_code != 0) {
-            c.setErr("SCRAM client-first rejected: {s}", .{r.err_msg orelse ""});
+            const ec: protocol.ErrorCode = @fromBackingInt(@intCast(r.err_code));
+            c.setErrKind(.auth, ec, "SCRAM client-first rejected: {s}", .{r.err_msg orelse ec.name()});
             return error.SaslAuthFailed;
         }
 
         const final_msg = st.serverFirst(c.alloc, r.auth_bytes, c.cfg.sasl_password.?) catch |err| {
             switch (err) {
-                error.IterationsTooLow => c.setErr("SCRAM server iteration count is below the minimum of {d}", .{scram.min_iterations}),
-                else => c.setErr("SCRAM server-first parse failed", .{}),
+                error.IterationsTooLow => c.setErrKind(.auth, null, "SCRAM server iteration count is below the minimum of {d}", .{scram.min_iterations}),
+                else => c.setErrKind(.auth, null, "SCRAM server-first parse failed", .{}),
             }
             return error.ScramFailed;
         };
@@ -899,11 +1075,12 @@ pub const Client = struct {
         const r2 = try c.saslToken(conn, auth_version, final_msg);
         defer c.alloc.free(r2.frame);
         if (r2.err_code != 0) {
-            c.setErr("SCRAM client-final rejected: {s}", .{r2.err_msg orelse ""});
+            const ec: protocol.ErrorCode = @fromBackingInt(@intCast(r2.err_code));
+            c.setErrKind(.auth, ec, "SCRAM client-final rejected: {s}", .{r2.err_msg orelse ec.name()});
             return error.SaslAuthFailed;
         }
         st.serverFinal(r2.auth_bytes) catch {
-            c.setErr("SCRAM server signature verification failed", .{});
+            c.setErrKind(.auth, null, "SCRAM server signature verification failed", .{});
             return error.SaslAuthFailed;
         };
         return r2.lifetime_ms;
@@ -932,7 +1109,7 @@ pub const Client = struct {
         const name = (try d.compactString()) orelse return error.MalformedResponse;
         if (!std.mem.eql(u8, name, topic)) return error.MalformedResponse;
         if (terr != .none) {
-            c.setErr("metadata for topic '{s}': {s}", .{ topic, terr.name() });
+            c.setErrKind(ErrorKind.fromKafkaCode(terr), terr, "metadata for topic '{s}': {s}", .{ topic, terr.name() });
             return switch (terr) {
                 .unknown_topic_or_partition => error.TopicNotFound,
                 .topic_authorization_failed => error.TopicAuthorizationFailed,
@@ -1104,7 +1281,7 @@ pub const Client = struct {
 
     pub fn groupResult(c: *Client, code: protocol.ErrorCode) !void {
         if (code == .none) return;
-        c.setErr("consumer group: {s}", .{code.name()});
+        c.setErrKind(ErrorKind.fromKafkaCode(code), code, "consumer group: {s}", .{code.name()});
         if (code == .fenced_member_epoch) return error.FencedMemberEpoch;
         if (code == .unknown_member_id) return error.UnknownMemberId;
         if (code == .illegal_generation) return error.IllegalGeneration;
@@ -2384,7 +2561,22 @@ pub const Client = struct {
     pub fn abortTransactionBestEffort(c: *Client) bool {
         if (!c.hasActiveTxn()) return true;
         const saved_err = c.err_ctx;
-        defer c.err_ctx = saved_err;
+        const saved_kind = c.err_kind;
+        const saved_kafka = c.err_kafka_code;
+        const saved_cmd_deadline = c.command_deadline;
+        const saved_group_deadline = c.group_deadline;
+        defer {
+            c.err_ctx = saved_err;
+            c.err_kind = saved_kind;
+            c.err_kafka_code = saved_kafka;
+            c.command_deadline = saved_cmd_deadline;
+            c.group_deadline = saved_group_deadline;
+        }
+        // Grant a short bounded window so abort can still be sent after --timeout expires.
+        if (c.commandDeadlineExpired()) {
+            c.command_deadline = null;
+            c.group_deadline = std.Io.Timestamp.now(c.io, .awake).addDuration(.fromMilliseconds(5000));
+        }
         const txn_id = c.txn_id.?;
         c.endTransaction(false, null) catch {
             const detail = c.errDetail();
@@ -2825,6 +3017,7 @@ pub const Client = struct {
         while (done < c.outstanding.items.len and
             (c.producer_reset_pending or retry.items.len > 0 or c.drainStopActive(stop, done)))
         {
+            try c.checkCommandDeadline();
             const o = &c.outstanding.items[done];
             const queued = o.queued orelse std.Io.Timestamp.now(c.io, .awake);
             if (o.corr >= 0 and c.cfg.acks == .none) {
@@ -2873,8 +3066,9 @@ pub const Client = struct {
                         c.produceErr(topic, f.pidx, f.result, f.batch_len);
                         return error.ProduceFailed;
                     }
-                } else |_| {
+                } else |err| {
                     c.dropConn(o.ckey);
+                    if (err == error.CommandDeadlineExceeded or c.commandDeadlineExpired()) return error.CommandDeadlineExceeded;
                 }
             }
             if (idle and c.producer_reset_pending) return;
@@ -2892,6 +3086,7 @@ pub const Client = struct {
         if (retry.items.len == 0) return;
         var budget: Retry = .{ .window_ms = c.cfg.delivery_timeout_ms };
         while (retry.items.len > 0) {
+            try c.checkCommandDeadline();
             // Each batch has its own delivery deadline; wait no longer than
             // the earliest one still pending.
             var oldest = retry.items[0].queued;
@@ -3297,7 +3492,20 @@ pub const Client = struct {
         results: *std.AutoHashMapUnmanaged(i32, ProduceResult),
         ack: ?ProduceAck,
     ) ![]u8 {
-        const resp = try transport.recv(conn, c.alloc, corr, true);
+        const prev_cancel = conn.net_reader.cancellation;
+        if (c.command_deadline) |cmd_dl| {
+            const stop = if (prev_cancel) |pc| pc.stop else c.produce_stop;
+            const dl: std.Io.Timestamp = if (prev_cancel) |pc|
+                .{ .nanoseconds = @min(pc.deadline.nanoseconds, cmd_dl.nanoseconds) }
+            else
+                cmd_dl;
+            conn.setReadCancellation(stop, dl);
+        }
+        defer conn.net_reader.cancellation = prev_cancel;
+        const resp = transport.recv(conn, c.alloc, corr, true) catch |err| {
+            if (err == error.IoTimedOut and c.commandDeadlineExpired()) return error.CommandDeadlineExceeded;
+            return err;
+        };
         errdefer c.alloc.free(resp.frame);
         try c.parseProduceResponse(resp.body, results, ack);
         return resp.frame;

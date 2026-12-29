@@ -54,6 +54,24 @@ Listings report stdout failures. Combined topic updates validate configuration
 before growing partitions. If growth succeeds and applying settings fails,
 retry the settings alone or repeat the same combined command.
 
+## Exit codes and machine-readable errors
+
+All commands accept `--timeout DUR` (e.g. `5s`, `500ms`, `1m`) to enforce a wall-clock deadline and `--error-format text|json` (or `KITE_ERROR_FORMAT=json`) to emit fatal errors as a single JSON line on stderr while keeping stdout data-only:
+
+```json
+{"error":{"code":"auth_failed","retryable":false,"message":"authentication failed: ...","kafka_code":"SASL_AUTHENTICATION_FAILED"}}
+```
+
+| Exit code | Error `code` | Retryable | Meaning |
+| --- | --- | --- | --- |
+| `0` | — | — | Success |
+| `1` | `runtime_error` | `false` | General runtime or I/O error |
+| `2` | `invalid_usage`, `invalid_config`, `invalid_input` | `false` | Bad CLI flags, missing/invalid config, or malformed input |
+| `3` | `broker_unreachable` | `true` | Unreachable broker, refused connection, DNS or network error |
+| `4` | `auth_failed`, `unauthorized` | `false` | SASL/TLS authentication or Kafka ACL authorization failure |
+| `124` | `timeout` | `true` | Command deadline (`--timeout`) or broker request timeout exceeded |
+| `130` | `interrupted` | `false` | Interrupted by `SIGINT` / `SIGTERM` |
+
 ## Scope
 
 Kite doesn't manage ACLs or reset group offsets. For Confluent Schema Registry
