@@ -313,12 +313,12 @@ pub const Client = struct {
 
     pub fn commandRemainingMs(c: *Client) error{CommandDeadlineExceeded}!?u64 {
         const deadline = c.command_deadline orelse return null;
-        const remaining = std.Io.Timestamp.now(c.io, .awake).durationTo(deadline).toMilliseconds();
+        const remaining = std.Io.Timestamp.now(c.io, .awake).durationTo(deadline).nanoseconds;
         if (remaining <= 0) {
             c.setErrKind(.timeout, null, "command deadline exceeded", .{});
             return error.CommandDeadlineExceeded;
         }
-        return @intCast(remaining);
+        return @intCast(std.math.divCeil(i96, remaining, std.time.ns_per_ms) catch unreachable);
     }
 
     pub fn checkCommandDeadline(c: *Client) error{CommandDeadlineExceeded}!void {
@@ -4827,6 +4827,30 @@ test "socket request timeouts exceed long polls and respect the recovery deadlin
     try std.testing.expectError(error.GroupDeadlineExceeded, c.requestTimeoutMs(10000));
     c.group_deadline = std.Io.Timestamp.now(c.io, .awake).addDuration(.fromMilliseconds(-1));
     try std.testing.expectError(error.GroupDeadlineExceeded, c.requestTimeoutMs(0));
+}
+
+test "command deadline rounds positive remaining time up to milliseconds" {
+    var vtable = std.Io.failing.vtable.*;
+    vtable.now = struct {
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .zero;
+        }
+    }.now;
+    var c: Client = undefined;
+    c.io = .{ .userdata = null, .vtable = &vtable };
+    c.command_deadline = null;
+    try std.testing.expectEqual(null, try c.commandRemainingMs());
+
+    c.command_deadline = .fromNanoseconds(std.time.ns_per_ms + 1);
+    try std.testing.expectEqual(@as(?u64, 2), try c.commandRemainingMs());
+    c.command_deadline = .fromNanoseconds(1);
+    try std.testing.expectEqual(@as(?u64, 1), try c.commandRemainingMs());
+    try std.testing.expect(!c.commandDeadlineExpired());
+
+    c.command_deadline = .zero;
+    try std.testing.expectError(error.CommandDeadlineExceeded, c.commandRemainingMs());
+    try std.testing.expect(c.commandDeadlineExpired());
+    try std.testing.expectEqual(ErrorKind.timeout, c.errKind());
 }
 
 test "retry backoff jitters by 20 percent and never exceeds the maximum" {
